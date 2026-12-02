@@ -1,7 +1,8 @@
-// Game-owned D3D9 panel/input. No code-site patch, gameplay packet or secret file.
+// Game-owned D3D9 panels, input, and optional isolated stock menu actions.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define _WIN32_WINNT 0x0601
+#include <cwctype>
 #include <windows.h>
 #include <d3d9.h>
 #include <bcrypt.h>
@@ -9,11 +10,16 @@
 #include <stdio.h>
 #include <string>
 #include <algorithm>
+#include <array>
+#include <cwchar>
+#include <ctime>
+#include <utility>
 #include <vector>
 #include <gdiplus.h>
 #include <share.h>
 #include "native_assist_icon.h"
 #include "native_adventure_icon.h"
+#include "feature_entry_art.h"
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"gdi32.lib")
 #pragma comment(lib,"d3d9.lib")
@@ -30,19 +36,34 @@ static SRWLOCK stateLock=SRWLOCK_INIT;static bool open=false,dirty=true,connecte
 static std::wstring message=L"功能默认关闭",ini,pipe;static BYTE cookie[32];
 static HANDLE wake;static volatile LONG stop=0;static uint32_t pending=0;
 static UINT screenW=800,screenH=600;static RECT panelRect,buttonRect;static bool mouseCaptured=false;
+static std::array<bool,2> batchKeyCaptured{};
+static volatile LONG pollBatchKeys=0;
+struct PresentGeometry { RECT source{}, destination{}, client{}; SIZE back{}, canvas{}; };
+static SRWLOCK geometryLock=SRWLOCK_INIT;
+static PresentGeometry presentGeometry;
+static volatile LONG sizingWindow=0;
 static bool buttonHover=false;
 static bool adventureHover=false,adventureShown=false;
 static RECT adventureButtonRect={},adventureTooltipRect={};
 static IDirect3DTexture9* adventureIcons[2];
 static IDirect3DTexture9* adventureTooltipTexture;
 static const UINT MaintenanceMessage=WM_APP+0x673;
+static const UINT BatchKeyMessage=WM_APP+0x674;
 static bool NativeMenuVisible();
+static volatile LONG nativeMenuBinding = 0;
+static bool NativeMenuBindingReady() {
+ return InterlockedCompareExchange(&nativeMenuBinding,0,0)!=0;
+}
+static bool GameForeground();
+static bool Active();
+static bool Modifier();
 static void MaintainDevice();
 static IDirect3DTexture9* panelTexture;static IDirect3DTexture9* buttonTexture;static IDirect3DDevice9* device;
 static const int intervals[]={50,65,80,100,120,160,200};
 static bool Held[256]={},Captured[256]={},fireDown=false;static WORD fireScan=0;static ULONGLONG fireDue=0;
 static bool firePaused=false;
 static FILE* trace;
+static bool traceWindowInput=false;
 #ifdef ASSIST_TEST
 static bool testActive=true,testEditing=false,testModifier=false,testAlt=false,testOther=false;
 static bool testMenuVisible=true;
@@ -58,7 +79,61 @@ static void Queue(uint32_t action){Lock lock;if(!pending||action!=1)pending=acti
 static bool Inside(RECT r,int x,int y){return x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom;}
 static void Layout(UINT w,UINT h){screenW=w;screenH=h;int x=int(w)/2+164,y=int(h)/2-34;buttonRect={x,y,x+68,y+58};int px=(int(w)-PW)/2,py=std::max(4,(int(h)-PH)/2);panelRect={px,py,px+PW,py+PH};
 }
+static bool PositiveRect(const RECT& r){return r.right>r.left&&r.bottom>r.top;}
+static void ClearPresentGeometry(){
+ AcquireSRWLockExclusive(&geometryLock);
+ presentGeometry={};
+ ReleaseSRWLockExclusive(&geometryLock);
+}
+static void UpdatePresentGeometry(UINT width,UINT height,const RECT* source,const RECT* destination,SIZE canvas={}){
+ PresentGeometry value;
+ if(!GetClientRect(window,&value.client)||!PositiveRect(value.client))return;
+ value.back={LONG(width),LONG(height)};
+ value.canvas=canvas.cx>0&&canvas.cy>0?canvas:value.back;
+ value.source=source?*source:RECT{0,0,LONG(width),LONG(height)};
+ value.destination=destination?*destination:value.client;
+ if(!PositiveRect(value.source)||!PositiveRect(value.destination)){ClearPresentGeometry();return;}
+ AcquireSRWLockExclusive(&geometryLock);
+ presentGeometry=value;
+ ReleaseSRWLockExclusive(&geometryLock);
+}
+static bool ClientToCanvas(HWND hwnd,POINT& point){
+ RECT actual{};
+ if(!GetClientRect(hwnd,&actual)||!PositiveRect(actual))return false;
+ AcquireSRWLockShared(&geometryLock);
+ const auto geometry=presentGeometry;
+ ReleaseSRWLockShared(&geometryLock);
+ if(!EqualRect(&actual,&geometry.client)||!PositiveRect(geometry.destination))return false;
+ if(!Inside(geometry.destination,point.x,point.y))return false;
+ const auto& from=geometry.destination;
+ const auto& to=geometry.source;
+ const auto x=to.left+MulDiv(point.x-from.left,to.right-to.left,from.right-from.left);
+ const auto y=to.top+MulDiv(point.y-from.top,to.bottom-to.top,from.bottom-from.top);
+ point={MulDiv(x,geometry.canvas.cx,geometry.back.cx),MulDiv(y,geometry.canvas.cy,geometry.back.cy)};
+ return true;
+}
+static bool CursorInCanvas(POINT& point){
+ return GetCursorPos(&point)&&ScreenToClient(window,&point)&&ClientToCanvas(window,point);
+}
+static void LogWindowClick(UINT msg,LPARAM lp,const char* route){
+ if(!traceWindowInput||(msg!=WM_LBUTTONDOWN&&msg!=WM_LBUTTONDBLCLK&&msg!=WM_LBUTTONUP))return;
+ POINT from{short(LOWORD(lp)),short(HIWORD(lp))},to=from;
+ const bool mapped=ClientToCanvas(window,to);
+ char line[180]{};
+ sprintf_s(line,"UI click msg=%04x client=%ld,%ld canvas=%ld,%ld mapped=%d route=%s",
+           msg,from.x,from.y,to.x,to.y,mapped,route);
+ Log(line);
+}
 template<class T>static bool Read(uintptr_t address,T& value){SIZE_T n=0;return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(address),&value,sizeof(value),&n)&&n==sizeof(value);}
+static SIZE NativeCanvasSize(SIZE fallback){
+#if !defined(ASSIST_TEST) && !defined(ASSIST_HARNESS)
+ constexpr uintptr_t canvasOffset=0x0412da68-0x00400000;
+ SIZE canvas{};
+ if(Read(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+canvasOffset,canvas)&&
+    canvas.cx>=640&&canvas.cx<=8192&&canvas.cy>=440&&canvas.cy<=8192)return canvas;
+#endif
+ return fallback;
+}
 #include "native_adventure.h"
 struct HudSlot {unsigned index; int width,height;};
 static bool NextTownHudSlot(HudSlot& slot, UINT width, UINT height){
@@ -98,9 +173,7 @@ static bool NextTownHudSlot(HudSlot& slot, UINT width, UINT height){
   cursor=node.next;
  }
  if(cursor!=buttonList.head||active>=33)return false;
- struct {int w,h;} viewport={};
- if(!Read(base+0x0412da68,viewport)||viewport.w<640||viewport.h<440)return false;
- slot={active,viewport.w,viewport.h};
+ slot={active,int(width),int(height)};
  return true;
 #endif
 }
@@ -117,7 +190,7 @@ static void LayoutAdventure(const HudSlot& slot, UINT w, UINT h){
 static bool NativeMenuVisible(){
 #if defined(ASSIST_TEST)
  return testMenuVisible;
-#elif defined(ASSIST_HARNESS)
+#elif defined(ASSIST_HARNESS) || defined(ASSIST_INPUT_REGRESSION)
  return window&&GetPropW(window,L"AssistHarnessMenu")!=nullptr;
 #else
  uintptr_t base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)),manager=0,begin=0,end=0,object=0,vt=0;
@@ -180,13 +253,21 @@ static HBITMAP Paint(bool panel,void** pixels,bool adventure=false){
  if(!panel&&!adventure){constexpr int iw=32,ih=32;for(int y=0;y<ih;++y)for(int x=0;x<iw;++x){uint32_t pixel=NativeAssistArt::Pixels[(y*NativeAssistArt::Height/ih)*NativeAssistArt::Width+x*NativeAssistArt::Width/iw];if(pixel>>24)data[(y+3)*w+x+18]=pixel;}}
  return bitmap;
 }
+#include "collection_help_art.h"
+#include "feature_panels.h"
+#include "native_supervision.h"
+#include "native_menu_binding.h"
+#include "native_box_result.h"
+#include "native_box_entry.h"
+#include "native_upgrade_window.h"
+
 static bool Click(int x,int y){
  bool menu=NativeMenuVisible();
  uint32_t action=0;bool save=false;
  {Lock lock;
   if(!menu&&adventureShown&&Inside(adventureButtonRect,x,y))return true;
   if(!menu)return false;
-  if(Inside(buttonRect,x,y)){open=!open;dirty=true;action=1;}
+  if(!NativeMenuBindingReady()&&Inside(buttonRect,x,y)){open=!open;dirty=true;action=1;}
   else if(!open||!Inside(panelRect,x,y))return false;
   else {
    x-=panelRect.left;y-=panelRect.top;
@@ -203,24 +284,116 @@ static bool Click(int x,int y){
  }
  if(save)Save();if(action)Queue(action);return true;
 }
+static bool QueueBatchShortcut(UINT key,bool polled){
+ const bool sell=key==VK_F9;
+ const auto settings=Snapshot();
+ if(!(sell?settings.sell:settings.disjoint)||!GameForeground()||Modifier())return false;
+ bool textLocked=false;
+#if defined(ASSIST_TEST)
+ textLocked=testEditing;
+#elif defined(ASSIST_INPUT_REGRESSION)
+ textLocked=GetPropW(window,L"AssistHarnessTextLock")!=nullptr;
+#else
+ constexpr uintptr_t textLockAddress=0x02cb5b70;
+ constexpr std::array<BYTE,6> nativeTextLock{0xa0,0x90,0x25,0x32,0x04,0xc3};
+ const auto target=NativeFeatureWindows::Base()+textLockAddress;
+ std::array<BYTE,6> code{};
+ if(NativeFeatureWindows::Enabled()&&Read(target,code)&&
+    (code==nativeTextLock||(code[0]==0xe9&&code[5]==0x90))){
+  // The chat compatibility hook tracks its active text widget on this UI thread.
+  textLocked=reinterpret_cast<BYTE(__cdecl*)()>(target)()!=0;
+ }else{
+  BYTE nativeLocked=0;
+  textLocked=Read(NativeFeatureWindows::Base()+0x04322590,nativeLocked)&&nativeLocked!=0;
+ }
+#endif
+ if(textLocked){
+  if(traceWindowInput)Log(sell?"ASSIST F9 blocked by the native text input lock":"ASSIST F10 blocked by the native text input lock");
+  return false;
+ }
+ Queue(sell?2:3);
+ if(sell)Log(polled?"ASSIST F9 one-click sell queued by foreground fallback":"ASSIST F9 one-click sell queued by window");
+ else Log(polled?"ASSIST F10 one-click disjoint queued by foreground fallback":"ASSIST F10 one-click disjoint queued by window");
+ return true;
+}
+static void PollBatchShortcut(UINT key,SHORT keyState,bool& wasDown){
+ const bool down=(keyState&0x8000)!=0;
+ // The transition bit also catches a tap that started and ended between polls.
+ const bool pressed=down||(keyState&1)!=0;
+ if(!std::exchange(wasDown,down)&&pressed&&GameForeground())
+  PostMessageW(window,BatchKeyMessage,key,0);
+}
 static LRESULT CALLBACK WindowProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+ Install90UsMenuBinding();
  if(msg==MaintenanceMessage){MaintainDevice();return 0;}
+ if(msg==NativeBoxEntry::SelectionMessage){
+  NativeBoxEntry::StartSelection(static_cast<unsigned>(wp),static_cast<unsigned>(lp));
+  return 0;
+ }
+ if(msg==NativeBoxEntry::ReplyMessage){
+  NativeBoxEntry::OnReply(static_cast<unsigned>(wp),static_cast<unsigned>(lp));
+  return 0;
+ }
+ if(msg==NativeSupervision::ReplyMessage){
+  NativeSupervision::OnReply();
+  return 0;
+ }
+ if(NativeSupervision::Input(hwnd,msg,wp,lp))return 0;
+ if(msg==NativeUpgradeWindow::ReplyMessage){
+  NativeUpgradeWindow::OnReply(static_cast<unsigned>(wp),static_cast<unsigned>(lp));
+  return 0;
+ }
+ if(NativeUpgradeWindow::Space(msg,wp,lp))return 0;
+ NativeUpgradeWindow::Input(hwnd,msg,lp);
+ const bool batchKey=wp==VK_F9||wp==VK_F10;
+ if(msg==BatchKeyMessage){
+  if(batchKey)QueueBatchShortcut(static_cast<UINT>(wp),true);
+  return 0;
+ }
+ if(batchKey&&InterlockedCompareExchange(&pollBatchKeys,0,0)==0){
+  auto& captured=batchKeyCaptured[wp-VK_F9];
+  if(msg==WM_KEYUP||msg==WM_SYSKEYUP){
+   if(std::exchange(captured,false))return 0;
+  }else if(msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN){
+   if(captured)return 0;
+   constexpr LPARAM repeatedKey=1L<<30;
+   if(!(lp&repeatedKey)&&QueueBatchShortcut(static_cast<UINT>(wp),false)){
+    captured=true;
+    return 0;
+   }
+  }
+ }
+ if(msg==WM_ENTERSIZEMOVE)InterlockedExchange(&sizingWindow,1);
+ if(msg==WM_EXITSIZEMOVE)InterlockedExchange(&sizingWindow,0);
+ if(msg==WM_SIZE||msg==WM_DPICHANGED||msg==WM_EXITSIZEMOVE){
+  ClearPresentGeometry();
+  Lock l;buttonHover=false;adventureHover=false;dirty=true;
+ }
+ if(msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT && NativeFeatureWindows::Enabled() &&
+    NativeFeatureWindows::ApplyBuffAddingCursor())return TRUE;
+ if(msg==NativeFeatureWindows::CatalogMessage && NativeFeatureWindows::Enabled()){
+  if(wp) NativeFeatureWindows::BuffText(static_cast<unsigned>(wp),static_cast<unsigned>(lp));
+  else NativeFeatureWindows::CatalogText();
+  return 0;
+ }
+ if(msg==WM_CANCELMODE||msg==WM_KILLFOCUS||msg==WM_CAPTURECHANGED){
+  Lock l;mouseCaptured=false;feature.captured=false;feature.scrollDragging=false;
+ }
+ if(msg==WM_KILLFOCUS||msg==WM_CANCELMODE)batchKeyCaptured.fill(false);
  if(msg==WM_MOUSELEAVE){
   Lock l;
   if(buttonHover){buttonHover=false;dirty=true;}
   adventureHover=false;
  }
- if(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONUP||msg==WM_MOUSEMOVE||msg==WM_MOUSEWHEEL){
+ if(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONDBLCLK||msg==WM_LBUTTONUP||msg==WM_MOUSEMOVE||msg==WM_MOUSEWHEEL){
   POINT p={short(LOWORD(lp)),short(HIWORD(lp))};
-  if(msg==WM_MOUSEWHEEL)ScreenToClient(hwnd,&p);
-  RECT c={};GetClientRect(hwnd,&c);
+  const bool mapped=(msg!=WM_MOUSEWHEEL||ScreenToClient(hwnd,&p))&&ClientToCanvas(hwnd,p);
   bool menu=NativeMenuVisible(),hit=false,track=false;
   {
    Lock l;
-   if(c.right&&c.bottom){p.x=MulDiv(p.x,screenW,c.right);p.y=MulDiv(p.y,screenH,c.bottom);}
-   bool hover=menu&&Inside(buttonRect,p.x,p.y);
-   bool compass=!menu&&adventureShown&&Inside(adventureButtonRect,p.x,p.y);
-   hit=hover||compass||(menu&&open&&Inside(panelRect,p.x,p.y));
+   bool hover=mapped&&menu&&!NativeMenuBindingReady()&&Inside(buttonRect,p.x,p.y);
+   bool compass=mapped&&!menu&&adventureShown&&Inside(adventureButtonRect,p.x,p.y);
+   hit=hover||compass||(mapped&&menu&&open&&Inside(panelRect,p.x,p.y));
    if(msg==WM_MOUSEMOVE){
     if(buttonHover!=hover){buttonHover=hover;dirty=true;}
     adventureHover=compass;
@@ -228,11 +401,21 @@ static LRESULT CALLBACK WindowProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
    }
   }
   if(track){TRACKMOUSEEVENT tracking={sizeof(tracking),TME_LEAVE,hwnd,0};TrackMouseEvent(&tracking);}
-  if(msg==WM_LBUTTONDOWN&&hit&&Click(p.x,p.y)){mouseCaptured=true;return 0;}
-  if(msg==WM_LBUTTONUP&&mouseCaptured){mouseCaptured=false;return 0;}
-  if(hit)return 0;
+  if(msg==WM_LBUTTONDOWN&&hit&&Click(p.x,p.y)){
+   mouseCaptured=true;LogWindowClick(msg,lp,"assistant");return 0;
+  }
+  if(msg==WM_LBUTTONDBLCLK&&hit){
+   mouseCaptured=true;LogWindowClick(msg,lp,"assistant");return 0;
+  }
+  if(msg==WM_LBUTTONUP&&std::exchange(mouseCaptured,false)){
+   LogWindowClick(msg,lp,"assistant");return 0;
+  }
+  if(hit&&(msg==WM_MOUSEMOVE||msg==WM_MOUSEWHEEL))return 0;
  }
  if(msg==WM_KEYDOWN&&wp==VK_ESCAPE){Lock l;if(open){open=false;dirty=true;return 0;}}
+ // The assistant panel is drawn in front of the native menu and its entries.
+ if(FeatureInput(hwnd,msg,wp,lp)){LogWindowClick(msg,lp,"feature");return 0;}
+ LogWindowClick(msg,lp,"game");
  return CallWindowProcW(previousProc,hwnd,msg,wp,lp);
 }
 static bool Editing(){
@@ -242,16 +425,21 @@ static bool Editing(){
  DWORD focus=0;SIZE_T n=0;uintptr_t base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));return !ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(base+0x0412bc28-0x00400000),&focus,4,&n)||n!=4||focus!=0;
 #endif
 }
-static bool Active(){
+static bool GameForeground(){
 #ifdef ASSIST_TEST
- return testActive&&!testEditing;
+ return testActive;
+#elif defined(ASSIST_INPUT_REGRESSION)
+ return window&&GetPropW(window,L"AssistHarnessFocused")!=nullptr;
 #else
- return window&&GetForegroundWindow()==window&&!IsIconic(window)&&!Editing();
+ return window&&GetForegroundWindow()==window&&!IsIconic(window);
 #endif
 }
+static bool Active(){return GameForeground()&&!Editing();}
 static bool Modifier(){
 #ifdef ASSIST_TEST
  return testModifier;
+#elif defined(ASSIST_INPUT_REGRESSION)
+ return window&&GetPropW(window,L"AssistHarnessModifier")!=nullptr;
 #else
  return (GetAsyncKeyState(VK_SHIFT)|GetAsyncKeyState(VK_CONTROL)|GetAsyncKeyState(VK_MENU)|GetAsyncKeyState(VK_LWIN)|GetAsyncKeyState(VK_RWIN))&0x8000;
 #endif
@@ -277,13 +465,43 @@ static LRESULT CALLBACK Keyboard(int code,WPARAM kind,LPARAM value){
    alt=testAlt;other=testOther;
 #endif
    if(s.door&&alt&&!other&&key>=VK_LEFT&&key<=VK_DOWN)action=4+(key-VK_LEFT);
-   else if(!Modifier()){if(key==VK_F9&&s.sell)action=2;else if(key==VK_F10&&s.disjoint)action=3;else if(key==UINT(s.key)&&s.fire&&k->scanCode){firePaused=false;fireScan=WORD(k->scanCode);fireDown=true;fireDue=GetTickCount64()+s.interval/2;}}
+   else if(!Modifier()&&key==UINT(s.key)&&s.fire&&k->scanCode){firePaused=false;fireScan=WORD(k->scanCode);fireDown=true;fireDue=GetTickCount64()+s.interval/2;}
    if(action){Captured[key]=true;Queue(action);return 1;}
   }
  }
  return CallNextHookEx(nullptr,code,kind,value);
 }
-static DWORD WINAPI InputLoop(void*){HHOOK hook=SetWindowsHookExW(WH_KEYBOARD_LL,Keyboard,module,0);if(!hook){Log("STOP input hook unavailable");return 1;}SetTimer(nullptr,1,20,nullptr);MSG m;while(!stop&&GetMessageW(&m,nullptr,0,0)>0){if(m.message==WM_TIMER)Pulse();TranslateMessage(&m);DispatchMessageW(&m);}StopFire();UnhookWindowsHookEx(hook);return 0;}
+static DWORD WINAPI InputLoop(void*){
+ HHOOK hook=SetWindowsHookExW(WH_KEYBOARD_LL,Keyboard,module,0);
+ if(!hook){
+  InterlockedExchange(&pollBatchKeys,1);
+  Log("READY F9/F10 foreground fallback after keyboard hook registration failed");
+ }
+ const auto timer=SetTimer(nullptr,0,16,nullptr);
+ if(!timer){
+  InterlockedExchange(&pollBatchKeys,0);
+  if(hook)UnhookWindowsHookEx(hook);
+  return 1;
+ }
+ bool sellWasDown=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
+ bool disjointWasDown=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
+ MSG msg;
+ while(!stop&&GetMessageW(&msg,nullptr,0,0)>0){
+  if(msg.message==WM_TIMER&&msg.wParam==timer){
+   if(hook)Pulse();
+   else{
+    PollBatchShortcut(VK_F9,GetAsyncKeyState(VK_F9),sellWasDown);
+    PollBatchShortcut(VK_F10,GetAsyncKeyState(VK_F10),disjointWasDown);
+   }
+  }
+  TranslateMessage(&msg);
+  DispatchMessageW(&msg);
+ }
+ KillTimer(nullptr,timer);
+ StopFire();
+ if(hook)UnhookWindowsHookEx(hook);
+ return 0;
+}
 static DWORD WINAPI TransportLoop(void*){
  ULONGLONG nextAssist=0;
  while(!stop){
@@ -291,30 +509,58 @@ static DWORD WINAPI TransportLoop(void*){
   if(stop)break;
   Settings s=Snapshot();
   AdventureRequest battlePass{};
+  FeatureRequest featureRequest{};
+  std::string supervisionText;
   uint32_t action=0;
   const auto now=GetTickCount64();
   {
    Lock lock;
    action=pending;pending=0;
+   if(!action&&NativeBoxEntry::pending.action){
+    featureRequest=std::exchange(NativeBoxEntry::pending,{});
+    action=featureRequest.action;
+   }
+   if(!action&&NativeUpgradeWindow::pending.action){
+    featureRequest=std::exchange(NativeUpgradeWindow::pending,{});
+    action=featureRequest.action;
+   }
+   if(!action&&NativeSupervision::Take(featureRequest,supervisionText))
+    action=featureRequest.action;
    if(!action&&now>=nextAssist&&(s.pickup||s.door||s.sell||s.disjoint))action=1;
-   if(action&&adventureRequest.action)SetEvent(wake);
+   if(!action&&(feature.pending.action||buffFeature.pending.action)){
+    auto& pendingFeature=feature.pending.action?feature:buffFeature;
+    featureRequest=std::exchange(pendingFeature.pending,{});
+    action=featureRequest.action;
+   }
+   if(action&&(adventureRequest.action||feature.pending.action||buffFeature.pending.action||NativeBoxEntry::pending.action||NativeUpgradeWindow::pending.action||NativeSupervision::pending.action))
+    SetEvent(wake);
    if(!action&&adventureRequest.action){
     battlePass=adventureRequest;adventureRequest={};
     adventureInFlight=battlePass.action;action=battlePass.action;
    }
   }
   if(!action)continue;
-  if(!battlePass.action)nextAssist=now+3000;
-  if(pipe.empty()&&!battlePass.action){Status(L"等待配套登录器启动连接",false);continue;}
-  BYTE request[48]={};
+  if(!battlePass.action&&!featureRequest.action)nextAssist=now+3000;
+  if(pipe.empty()&&!battlePass.action&&!featureRequest.action){Status(L"等待配套登录器启动连接",false);continue;}
+  BYTE request[64+NativeSupervision::MaxReasonBytes]={};
   memcpy(request,&Magic,4);memcpy(request+4,cookie,32);memcpy(request+36,&action,4);
   uint32_t pickup=battlePass.action?battlePass.selection:(s.pickup?1:0);
   uint32_t mask=battlePass.action?battlePass.token:(action==2?s.sellMask:action==3?s.disjointMask:0);
   memcpy(request+40,&pickup,4);memcpy(request+44,&mask,4);
-  BYTE response[AdventureReplyCapacity]={};DWORD n=0;BOOL completed=FALSE;
+  if(featureRequest.action){
+   memcpy(request+40,&featureRequest.a,4);memcpy(request+44,&featureRequest.b,4);
+   memcpy(request+48,&featureRequest.c,4);memcpy(request+52,&featureRequest.d,4);
+   memcpy(request+56,&featureRequest.instance,8);
+  }
+  DWORD requestSize=featureRequest.action?64:48;
+  if(!supervisionText.empty()){
+   memcpy(request+requestSize,supervisionText.data(),supervisionText.size());
+   requestSize+=static_cast<DWORD>(supervisionText.size());
+  }
+  BYTE response[FeatureReplyCapacity]={};DWORD n=0;BOOL completed=FALSE;
   ULONGLONG deadline=now+5000;
   while(!pipe.empty()&&!stop){
-   completed=CallNamedPipeW(pipe.c_str(),request,48,response,sizeof(response),&n,10000);
+   completed=CallNamedPipeW(pipe.c_str(),request,requestSize,response,sizeof(response),&n,10000);
    if(completed)break;
    DWORD error=GetLastError();
    if((error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PIPE_BUSY)||GetTickCount64()>=deadline)break;
@@ -322,6 +568,17 @@ static DWORD WINAPI TransportLoop(void*){
   }
   // Retry only a connection that never existed/became available. Never replay
   // a request after a broken/uncertain transaction response.
+  if(featureRequest.action){
+   if(featureRequest.action==NativeBoxEntry::PrepareAction||featureRequest.action==NativeBoxEntry::OpenAction)
+    NativeBoxEntry::Reply(featureRequest,completed,response,n);
+   else if(featureRequest.action==NativeUpgradeWindow::PrepareAction||featureRequest.action==NativeUpgradeWindow::ApplyAction)
+    NativeUpgradeWindow::Reply(featureRequest,completed,response,n);
+   else if(featureRequest.action>=NativeSupervision::StatusAction&&featureRequest.action<=NativeSupervision::BalanceAction)
+    NativeSupervision::Reply(featureRequest,completed,response,n);
+   else
+    FeatureReply(featureRequest,completed,response,n);
+   continue;
+  }
   if(battlePass.action){
    uint32_t magic=0,result=0,length=0;
    AdventureState snapshot;
@@ -363,13 +620,118 @@ static bool Texture(IDirect3DDevice9* d,bool panel,IDirect3DTexture9** out,bool 
  DeleteObject(bitmap);
  return uploaded;
 }
-static void Quad(IDirect3DDevice9* d,IDirect3DTexture9* texture,RECT r){if(!texture)return;float x=float(r.left)-.5f,y=float(r.top)-.5f,xx=float(r.right)-.5f,yy=float(r.bottom)-.5f;Vertex v[]={{x,y,0,1,0xffffffff,0,0},{xx,y,0,1,0xffffffff,1,0},{x,yy,0,1,0xffffffff,0,1},{xx,yy,0,1,0xffffffff,1,1}};d->SetTexture(0,texture);d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,v,sizeof(Vertex));}
+static SIZE renderBack{800,600};
+static RECT CanvasToBack(RECT r){
+ return {MulDiv(r.left,renderBack.cx,screenW),MulDiv(r.top,renderBack.cy,screenH),
+         MulDiv(r.right,renderBack.cx,screenW),MulDiv(r.bottom,renderBack.cy,screenH)};
+}
+static void Quad(IDirect3DDevice9* d,IDirect3DTexture9* texture,RECT r){if(!texture)return;r=CanvasToBack(r);float x=float(r.left)-.5f,y=float(r.top)-.5f,xx=float(r.right)-.5f,yy=float(r.bottom)-.5f;Vertex v[]={{x,y,0,1,0xffffffff,0,0},{xx,y,0,1,0xffffffff,1,0},{x,yy,0,1,0xffffffff,0,1},{xx,yy,0,1,0xffffffff,1,1}};d->SetTexture(0,texture);d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,v,sizeof(Vertex));}
+static void QuadWithTipClip(IDirect3DDevice9* d,IDirect3DTexture9* texture,RECT bounds,RECT tip){
+ RECT overlap{};
+ if(!texture||!IntersectRect(&overlap,&bounds,&tip)){Quad(d,texture,bounds);return;}
+ const RECT pieces[]{
+  {bounds.left,bounds.top,bounds.right,overlap.top},
+  {bounds.left,overlap.bottom,bounds.right,bounds.bottom},
+  {bounds.left,overlap.top,overlap.left,overlap.bottom},
+  {overlap.right,overlap.top,bounds.right,overlap.bottom}
+ };
+ d->SetRenderState(D3DRS_SCISSORTESTENABLE,TRUE);
+ for(const auto& area:pieces){
+  const RECT target=CanvasToBack(area);
+  if(!PositiveRect(target))continue;
+  d->SetScissorRect(&target);
+  Quad(d,texture,bounds);
+ }
+ d->SetRenderState(D3DRS_SCISSORTESTENABLE,FALSE);
+}
+static IDirect3DTexture9* featureEntryIcons[std::size(FeatureEntryArt::Frames)]{};
+static IDirect3DTexture9* collectionEntryLabel = nullptr;
+static IDirect3DTexture9* collectionHelpTextures[2]{};
+static IDirect3DTexture9* buffSkillFrameTextures[2]{};
+static IDirect3DTexture9* buffMasteryTexture;
+static IDirect3DTexture9* buffLevelTextures[100]{};
+
+static void PaintUiLabel(IDirect3DDevice9* d,const wchar_t* label,int width,int height,int fontSize,
+                         const wchar_t* face,COLORREF color,IDirect3DTexture9** texture) {
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
+    void* pixels = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return;
+    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (bitmap) {
+        HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+        HFONT font = CreateFontW(-fontSize, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                 DEFAULT_PITCH, face);
+        HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
+        Fill(dc, 0, 0, width, height, RGB(1, 0, 1));
+        SetBkMode(dc, TRANSPARENT);
+        const unsigned flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        RECT shadow{1, 1, width + 1, height + 1}, bounds{0, 0, width, height};
+        SetTextColor(dc, RGB(0, 0, 0));
+        DrawTextW(dc, label, -1, &shadow, flags);
+        SetTextColor(dc, color);
+        DrawTextW(dc, label, -1, &bounds, flags);
+        GdiFlush();
+        auto* raster = static_cast<uint32_t*>(pixels);
+        for (int i = 0; i < width * height; ++i) {
+            const auto color = raster[i] & 0xffffffu;
+            raster[i] = color == 0x010001u ? 0 : 0xff000000u | color;
+        }
+        UploadTexture(d, pixels, width, height, texture);
+        if (oldFont) SelectObject(dc, oldFont);
+        if (font) DeleteObject(font);
+        SelectObject(dc, oldBitmap);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(dc);
+}
+
+static void DrawCnStyleTooltip(IDirect3DDevice9* d, int x, int y);
+
+static void DrawFeatureEntry(IDirect3DDevice9* d, unsigned kind, RECT bounds) {
+    if (!kind) return;
+    POINT mouse{};
+    const bool hover = CursorInCanvas(mouse) && Inside(bounds,mouse.x,mouse.y);
+    const bool buffOpen=kind==2 && (feature.kind==2 ||
+        (NativeFeatureWindows::Enabled() && NativeFeatureWindows::Root(2)));
+    const bool buffLocked=kind==2 && NativeFeatureWindows::Enabled() && !NativeFeatureWindows::BuffBookCanOpen();
+    if (kind==2 && NativeFeatureWindows::nativeBuffBookReady) {
+        if (hover && !buffLocked) DrawCnStyleTooltip(d,bounds.left,bounds.top-2);
+        return;
+    }
+    const unsigned frame = kind == 1 ? (hover ? 1 : 0) : buffLocked ? 5 : buffOpen ? 4 : hover ? 3 : 2;
+    const auto& art = FeatureEntryArt::Frames[frame];
+    auto& icon = featureEntryIcons[frame];
+    if (!icon) UploadTexture(d, art.pixels, art.width, art.height, &icon);
+    const int x = bounds.left + (kind == 1 ? 11 : 0), y = bounds.top + (kind == 1 ? 2 : 0);
+    Quad(d, icon, {x, y, x + art.width, y + art.height});
+    if (kind == 1) {
+        if (!collectionEntryLabel)
+            PaintUiLabel(d,L"\u6536\u96c6\u7bb1",54,17,14,L"Microsoft YaHei UI",
+                         RGB(245,223,166),&collectionEntryLabel);
+        Quad(d, collectionEntryLabel, {bounds.left, bounds.top + 30, bounds.right, bounds.top + 47});
+    } else if (hover && !buffLocked) DrawCnStyleTooltip(d, x, y - 2);
+}
+
+#include "cn_style_texture.h"
+#include "collection_content.h"
+
 static void ReleaseMenuTextures(){
  for(auto slot:{&panelTexture,&buttonTexture})
   if(*slot){(*slot)->Release();*slot=nullptr;}
 }
 static void ReleaseTextures(){
  ReleaseMenuTextures();
+ ReleaseCnStyleTextures();
+ for(auto& icon:featureEntryIcons)if(icon){icon->Release();icon=nullptr;}
+ if(collectionEntryLabel){collectionEntryLabel->Release();collectionEntryLabel=nullptr;}
+ for(auto& texture:collectionHelpTextures)if(texture){texture->Release();texture=nullptr;}
+ for(auto& texture:buffSkillFrameTextures)if(texture){texture->Release();texture=nullptr;}
+ for(auto& texture:buffLevelTextures)if(texture){texture->Release();texture=nullptr;}
+ if(buffMasteryTexture){buffMasteryTexture->Release();buffMasteryTexture=nullptr;}
+ if(feature.texture){feature.texture->Release();feature.texture=nullptr;}
  for(auto slot:{&adventureIcons[0],&adventureIcons[1],&adventureTooltipTexture})
   if(*slot){(*slot)->Release();*slot=nullptr;}
  adventureShown=false;
@@ -378,24 +740,27 @@ static void UpdateVisibility(bool menu,bool hud){
  if(!menu&&(open||buttonHover)){open=false;buttonHover=false;dirty=true;}
  if(!hud){adventureShown=false;adventureHover=false;}
 }
-static void Render(IDirect3DDevice9* d,bool menu,const HudSlot* slot=nullptr){
+static void Render(IDirect3DDevice9* d,bool menu,const HudSlot* slot,const RECT* helpIcon,bool helpHover,
+                   const std::vector<NativeFeatureWindows::BuffSkillFrame>& buffFrames){
  if(!window||d!=device)return;
  D3DVIEWPORT9 vp;
  if(FAILED(d->GetViewport(&vp))||vp.Width<640||vp.Height<440)return;
  Lock l;
- Layout(vp.Width,vp.Height);
+ renderBack={LONG(vp.Width),LONG(vp.Height)};
  UpdateVisibility(menu,slot!=nullptr);
+ if(feature.kind&&!FeatureTown())CloseFeature();
+ RECT entryBounds{};
+ const unsigned entryKind=FeatureEntry(menu,screenW,screenH,entryBounds);
+ if(feature.kind) feature.bounds=FeatureBounds(screenW,screenH);
  if(menu){
   if(dirty){ReleaseMenuTextures();dirty=false;}
-  if(!buttonTexture)Texture(d,false,&buttonTexture);
+  if(!NativeMenuBindingReady()&&!buttonTexture)Texture(d,false,&buttonTexture);
   if(open&&!panelTexture)Texture(d,true,&panelTexture);
  }
  if(slot){
-  LayoutAdventure(*slot,vp.Width,vp.Height);
+  LayoutAdventure(*slot,screenW,screenH);
   POINT mouse={};
-  RECT client={};
-  adventureHover=GetCursorPos(&mouse)&&ScreenToClient(window,&mouse)&&GetClientRect(window,&client)&&
-      client.right&&client.bottom&&Inside(adventureButtonRect,MulDiv(mouse.x,vp.Width,client.right),MulDiv(mouse.y,vp.Height,client.bottom));
+  adventureHover=CursorInCanvas(mouse)&&Inside(adventureButtonRect,mouse.x,mouse.y);
   if(!adventureIcons[0])UploadTexture(d,AdventureIcon::Normal,AdventureIcon::Width,AdventureIcon::Height,&adventureIcons[0]);
   if(adventureHover&&!adventureIcons[1])UploadTexture(d,AdventureIcon::Hover,AdventureIcon::Width,AdventureIcon::Height,&adventureIcons[1]);
   if(adventureHover&&!adventureTooltipTexture)Texture(d,false,&adventureTooltipTexture,true);
@@ -403,8 +768,40 @@ static void Render(IDirect3DDevice9* d,bool menu,const HudSlot* slot=nullptr){
  IDirect3DStateBlock9* state=nullptr;if(FAILED(d->CreateStateBlock(D3DSBT_ALL,&state)))return;if(FAILED(state->Capture())){state->Release();return;}
  d->SetVertexShader(nullptr);d->SetPixelShader(nullptr);d->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE|D3DFVF_TEX1);d->SetRenderState(D3DRS_ZENABLE,FALSE);d->SetRenderState(D3DRS_ZWRITEENABLE,FALSE);d->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE);d->SetRenderState(D3DRS_LIGHTING,FALSE);d->SetRenderState(D3DRS_ALPHATESTENABLE,FALSE);d->SetRenderState(D3DRS_ALPHABLENDENABLE,TRUE);d->SetRenderState(D3DRS_SRCBLEND,D3DBLEND_SRCALPHA);d->SetRenderState(D3DRS_DESTBLEND,D3DBLEND_INVSRCALPHA);d->SetRenderState(D3DRS_SCISSORTESTENABLE,FALSE);
  d->SetRenderState(D3DRS_COLORWRITEENABLE,15);d->SetRenderState(D3DRS_FOGENABLE,FALSE);d->SetRenderState(D3DRS_STENCILENABLE,FALSE);d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE,FALSE);d->SetTextureStageState(0,D3DTSS_TEXTURETRANSFORMFLAGS,D3DTTFF_DISABLE);d->SetTextureStageState(0,D3DTSS_TEXCOORDINDEX,0);d->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_MODULATE);d->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_TEXTURE);d->SetTextureStageState(0,D3DTSS_COLORARG2,D3DTA_DIFFUSE);d->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_MODULATE);d->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_TEXTURE);d->SetTextureStageState(0,D3DTSS_ALPHAARG2,D3DTA_DIFFUSE);d->SetTextureStageState(1,D3DTSS_COLOROP,D3DTOP_DISABLE);d->SetSamplerState(0,D3DSAMP_MINFILTER,D3DTEXF_LINEAR);d->SetSamplerState(0,D3DSAMP_MAGFILTER,D3DTEXF_LINEAR);
- if(menu)Quad(d,buttonTexture,buttonRect);
+ if(menu&&!NativeMenuBindingReady())Quad(d,buttonTexture,buttonRect);
+ DrawFeatureEntry(d,entryKind,entryBounds);
+ if(helpIcon){
+  auto& texture=collectionHelpTextures[helpHover];
+  if(!texture)UploadTexture(d,helpHover?CollectionHelpArt::Hover:CollectionHelpArt::Normal,
+                            CollectionHelpArt::Width,CollectionHelpArt::Height,&texture);
+  Quad(d,texture,*helpIcon);
+ }
+ const RECT skillTip=NativeFeatureWindows::BuffSkillTipRect();
+ for(const auto& frame:buffFrames){
+  auto& texture=buffSkillFrameTextures[frame.selected];
+  if(!texture)UploadTexture(d,frame.selected?BuffSkillFrameArt::Selected:BuffSkillFrameArt::Normal,
+                            frame.bounds.right-frame.bounds.left,frame.bounds.bottom-frame.bounds.top,&texture);
+  QuadWithTipClip(d,texture,frame.bounds,skillTip);
+  const LONG x=frame.bounds.left+(frame.selected?5:4),y=frame.bounds.top+34;
+  const RECT label{x,y,x+28,y+12};
+  if(frame.mastered){
+   if(!buffMasteryTexture)UploadTexture(d,BuffSkillFrameArt::Mastery,28,12,&buffMasteryTexture);
+   QuadWithTipClip(d,buffMasteryTexture,label,skillTip);
+  }else if(frame.level && frame.level<std::size(buffLevelTextures)){
+   auto& levelTexture=buffLevelTextures[frame.level];
+   if(!levelTexture){
+    wchar_t caption[12]{};
+    swprintf_s(caption,L"Lv.%u",frame.level);
+    PaintUiLabel(d,caption,28,12,12,L"SimSun",RGB(255,255,255),&levelTexture);
+   }
+   QuadWithTipClip(d,levelTexture,label,skillTip);
+  }
+ }
  if(open)Quad(d,panelTexture,panelRect);
+ if(feature.kind && !NativeFeatureWindows::Enabled()){
+  DrawCnStyle(d);
+  if(feature.kind==1)DrawCollectionContent(d);
+ }
  if(slot&&adventureIcons[0]){
   Quad(d,adventureHover&&adventureIcons[1]?adventureIcons[1]:adventureIcons[0],adventureButtonRect);
   if(!adventureShown)Log("READY adventure bottom entry");
@@ -431,21 +828,66 @@ static IDirect3DDevice9* CurrentGameDevice(){
  IDirect3DDevice9* value=nullptr;uintptr_t base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));Read(base+0x04300b0c-0x400000,value);return value;
 #endif
 }
-static void RenderOnPresent(IDirect3DDevice9* d){
+static void LogPresentLayout(const D3DSURFACE_DESC& desc){
+ if(!traceWindowInput)return;
+ AcquireSRWLockShared(&geometryLock);
+ const auto layout=presentGeometry;
+ ReleaseSRWLockShared(&geometryLock);
+ POINT inventory{};
+ int tab=-1;
+ const bool hasInventory=FeatureInventoryOrigin(inventory,-1,nullptr,&tab);
+ RECT book{};
+ const unsigned entry=FeatureEntry(NativeMenuVisible(),layout.canvas.cx,layout.canvas.cy,book);
+ char line[280]{};
+ sprintf_s(line,"UI layout back=%ux%u client=%ldx%ld canvas=%ldx%ld source=%ld,%ld,%ld,%ld dest=%ld,%ld,%ld,%ld inventory=%d@%ld,%ld tab=%d entry=%u@%ld,%ld,%ld,%ld",
+           desc.Width,desc.Height,layout.client.right,layout.client.bottom,layout.canvas.cx,layout.canvas.cy,
+           layout.source.left,layout.source.top,layout.source.right,layout.source.bottom,
+           layout.destination.left,layout.destination.top,layout.destination.right,layout.destination.bottom,
+           hasInventory,inventory.x,inventory.y,tab,entry,book.left,book.top,book.right,book.bottom);
+ static char previous[sizeof(line)]{};
+ if(strcmp(previous,line)){strcpy_s(previous,line);Log(line);}
+}
+static void RenderOnPresent(IDirect3DDevice9* d,const RECT* source,const RECT* destination){
+ if(!window||IsIconic(window))return;
+ IDirect3DSurface9* back=nullptr;
+ if(FAILED(d->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&back)))return;
+ D3DSURFACE_DESC desc{};
+ if(FAILED(back->GetDesc(&desc))||desc.Width<640||desc.Height<440){back->Release();return;}
+ const SIZE canvas=NativeCanvasSize({LONG(desc.Width),LONG(desc.Height)});
+ UpdatePresentGeometry(desc.Width,desc.Height,source,destination,canvas);
+ LogPresentLayout(desc);
+ if(InterlockedCompareExchange(&sizingWindow,0,0)){back->Release();return;}
+ {
+  Lock l;
+  if(screenW!=UINT(canvas.cx)||screenH!=UINT(canvas.cy))Layout(canvas.cx,canvas.cy);
+ }
  bool menu=NativeMenuVisible();
  HudSlot slot={};
  bool hud=!menu&&NextTownHudSlot(slot,screenW,screenH);
- if(!menu&&!hud){Lock l;UpdateVisibility(false,false);return;}
- IDirect3DSurface9 *back=nullptr,*target=nullptr,*depth=nullptr;D3DVIEWPORT9 saved={};
- if(FAILED(d->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&back))||FAILED(d->GetRenderTarget(0,&target))||FAILED(d->GetViewport(&saved))){if(back)back->Release();if(target)target->Release();return;}
- d->GetDepthStencilSurface(&depth);D3DSURFACE_DESC desc={};back->GetDesc(&desc);
- d->SetDepthStencilSurface(nullptr);HRESULT selected=d->SetRenderTarget(0,back);D3DVIEWPORT9 full={0,0,desc.Width,desc.Height,0,1};d->SetViewport(&full);
- if(SUCCEEDED(selected)&&SUCCEEDED(d->BeginScene())){
+ RECT helpIcon{};
+ bool helpHover=false;
+ const bool collectionHelp=!menu&&NativeFeatureWindows::CollectionHelpIcon(helpIcon,helpHover);
+ static std::vector<NativeFeatureWindows::BuffSkillFrame> buffFrames;
+ if(menu)buffFrames.clear();else NativeFeatureWindows::ReadBuffFrames(buffFrames);
+ if(!menu&&!hud&&!collectionHelp&&buffFrames.empty()){
+  RECT bounds{};
+  if(!FeatureEntry(false,screenW,screenH,bounds)){
+   Lock l;UpdateVisibility(false,false);
+   if(!feature.kind){back->Release();return;}
+  }
+ }
+ IDirect3DSurface9 *target=nullptr,*depth=nullptr;D3DVIEWPORT9 saved={};
+ if(FAILED(d->GetRenderTarget(0,&target))||FAILED(d->GetViewport(&saved))){back->Release();if(target)target->Release();return;}
+ d->GetDepthStencilSurface(&depth);
+ d->SetDepthStencilSurface(nullptr);
+ HRESULT selected=d->SetRenderTarget(0,back);
+ D3DVIEWPORT9 full={0,0,desc.Width,desc.Height,0,1};
+ if(SUCCEEDED(selected)&&SUCCEEDED(d->SetViewport(&full))&&SUCCEEDED(d->BeginScene())){
   #ifdef ASSIST_HARNESS
-  slot.width=int(desc.Width);
-  slot.height=int(desc.Height);
+  slot.width=int(canvas.cx);
+  slot.height=int(canvas.cy);
   #endif
-  Render(d,menu,hud?&slot:nullptr);
+  Render(d,menu,hud?&slot:nullptr,collectionHelp?&helpIcon:nullptr,helpHover,buffFrames);
   d->EndScene();
  }
  d->SetRenderTarget(0,target);d->SetDepthStencilSurface(depth);d->SetViewport(&saved);
@@ -455,11 +897,19 @@ static HRESULT WINAPI PresentDevice(IDirect3DDevice9* d,const RECT* source,const
  auto chain=currentChain;if(!chain)return D3DERR_INVALIDCALL;
  // DFO reuses this device to present its independent chat/info windows.
  // Drawing on those presentations duplicates the panel into their contents.
- if(chain->owner==d&&(!overrideWindow||overrideWindow==window))RenderOnPresent(d);return chain->present(d,source,dest,overrideWindow,dirtyRegion);
+ const bool main=chain->owner==d&&(!overrideWindow||overrideWindow==window);
+ if(main)RenderOnPresent(d,source,dest);
+ HRESULT result=chain->present(d,source,dest,overrideWindow,dirtyRegion);
+ if(main&&FAILED(result))ClearPresentGeometry();
+ return result;
 }
 static HRESULT WINAPI ResetDevice(IDirect3DDevice9* d,D3DPRESENT_PARAMETERS* p){
  auto chain=currentChain;Reset next=chain&&chain->owner==d?chain->reset:realReset;if(!next)return D3DERR_INVALIDCALL;
- {Lock l;ReleaseTextures();dirty=true;}HRESULT result=next(d,p);if(chain&&SUCCEEDED(result))InstallDeviceHooks(d);return result;
+ if(chain&&chain->owner==d){
+  ClearPresentGeometry();
+  Lock l;ReleaseTextures();dirty=true;
+ }
+ HRESULT result=next(d,p);if(chain&&chain->owner==d&&SUCCEEDED(result))InstallDeviceHooks(d);return result;
 }
 static bool InstallDeviceHooks(IDirect3DDevice9* d){
  void** original=nullptr;if(!d||!Read(reinterpret_cast<uintptr_t>(d),original)||!original)return false;
@@ -478,7 +928,11 @@ static bool InstallDeviceHooks(IDirect3DDevice9* d){
  {Lock l;if(device!=d)ReleaseTextures();device=d;dirty=true;}currentChain=chain;Log("READY compatibility-preserving Present/Reset hooks installed");return true;
 }
 static void MaintainDevice(){if(!window||GetCurrentThreadId()!=GetWindowThreadProcessId(window,nullptr))return;auto d=CurrentGameDevice();if(d)InstallDeviceHooks(d);}
-static void CALLBACK DeviceTimer(HWND,UINT,UINT_PTR,DWORD){MaintainDevice();AdventureUI::Tick();}
+static void CALLBACK DeviceTimer(HWND,UINT,UINT_PTR,DWORD){
+ MaintainDevice();AdventureUI::Tick();NativeFeatureWindows::Tick();
+ NativeBoxEntry::Tick(NativeBoxResult::Tick());
+ NativeUpgradeWindow::Tick();NativeSupervision::Tick();
+}
 static volatile LONG attachOnce=0;
 static void Attach(IDirect3DDevice9* d,HWND hwnd){
  DWORD pid=0;DWORD tid=GetWindowThreadProcessId(hwnd,&pid);RECT r={};GetClientRect(hwnd,&r);if(pid!=GetCurrentProcessId()||r.right<640||r.bottom<440)return;
@@ -512,6 +966,8 @@ static DWORD WINAPI Install(void*){
  DWORD rootLength=GetEnvironmentVariableW(L"USDOF_CLIENT_DIR",path,32768);
  if(rootLength&&rootLength<32768)dataDirectory=std::wstring(path)+L"\\us_extend_dll";
  ini=dataDirectory+L"\\GameAssist.ini";std::wstring log=dataDirectory+L"\\GameAssist.log";trace=_wfsopen(log.c_str(),L"a",_SH_DENYNO);
+ wchar_t windowTrace[2]{};
+ traceWindowInput=GetEnvironmentVariableW(L"USDOF_ASSIST_UI_TRACE",windowTrace,2)==1&&windowTrace[0]==L'1';
  if(!Identity()){Log("STOP frozen image mismatch");return 2;}Load();wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);wchar_t name[256],secret[70];if(GetEnvironmentVariableW(L"USDOF_ASSIST_PIPE",name,256)&&GetEnvironmentVariableW(L"USDOF_ASSIST_COOKIE",secret,70)==64){pipe=L"\\\\.\\pipe\\"+std::wstring(name);for(int i=0;i<32;++i){unsigned byte=0;if(swscanf_s(secret+i*2,L"%2x",&byte)!=1){pipe.clear();break;}cookie[i]=BYTE(byte);}}SecureZeroMemory(secret,sizeof(secret));SetEnvironmentVariableW(L"USDOF_ASSIST_COOKIE",nullptr);
  if(pipe.empty()){Log("INACTIVE paired launcher bootstrap absent; old launcher retains ownership");return 7;}
  auto base=reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));auto dos=reinterpret_cast<IMAGE_DOS_HEADER*>(base);auto nt=reinterpret_cast<IMAGE_NT_HEADERS*>(base+dos->e_lfanew);auto directory=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];if(!directory.VirtualAddress)return 3;auto entry=reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base+directory.VirtualAddress);

@@ -14,6 +14,8 @@
 
 2026 年 12 月 2 日同步游戏服务端和 GM 后台源码，包含探险记与签到、团本与 BUFF 修复，以及副本记录和玩家举报管理。
 
+`hotfix.2` 修复自建服的 PVF 缓存启动问题，补齐旧入口建库和「本月道具」资源，并同步游戏辅助、冒险团原生扩展和登录器桥接源码。
+
 2026 年 11 月 26 日源码快照包含中文创角、更名与邮件检查、卢克塔罗牌、冒险团及周周惊喜对接，以及组队和团本回城修复。
 
 | 组件 | 功能 | 源码 |
@@ -74,6 +76,8 @@ $gm = ".\gm_manager\构建输出"
 在 x86 MSVC 开发环境中编译 [Helper 内的原生辅助模块](player_launcher/wpf/Helper)，再构建 [GameAssistBridge.csproj](player_launcher/bridge/GameAssistBridge.csproj) 和 [DNFLogin.csproj](player_launcher/wpf/DNFLogin.csproj)。设置 `GameAssistBridgeOutput` 指向桥接输出目录，设置 `ClientProtectionSecretsSource` 指向实例自己的保护构建输入。
 
 要将游戏辅助模块嵌入登录器，在 x86 MSVC 开发环境中以 C++17 编译 [game_assist.cpp](player_launcher/native_assist/game_assist.cpp) 为 DLL，并将 `GameAssistNativeModule` 指向生成的文件。
+
+冒险团扩展由 [client_statistics.cpp](player_launcher/adventure_statistics/client_statistics.cpp) 和同目录的 `.inc` 文件构建，输出 `cn2018_adventure_statistics.dll`。发布时，从所用客户端的构建目录取配套界面资源对象，将游戏辅助的 `game_assist.res` 和冒险团的 `adventure_layouts.res` 分别与对应目标链接。
 
 </details>
 

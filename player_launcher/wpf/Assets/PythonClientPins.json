@@ -51,8 +51,8 @@
     {
       "label": "usdof_cn_fix",
       "relative_path": "us_extend_dll/usdof_cn_fix.dll",
-      "bytes": 59904,
-      "sha256": "848fa70edaf9deb4e6e8f01640a243d666a6c75d86ec1598a3e9eba67fa0d2b9",
+      "bytes": 203264,
+      "sha256": "438e2fb2bbfdad52cefcc1e8a518b26c72babd401522daa230f91bb3619f91b7",
       "approved_variants": [
         {
           "release": "cn-ime-observer-20261018-revision2",
@@ -115,7 +115,7 @@
       "label": "usdof_discard_guard",
       "relative_path": "us_extend_dll/usdof_discard_guard.dll",
       "bytes": 64000,
-      "sha256": "f4170adbbc8e19d5cb301491f56e83c12ae9d964c10e6998bfde91cc5755fb6a",
+      "sha256": "aeddfccfaa8a245b6204cefc845cc42e3f71aeb7ead1f6f0866fcb0d1c14b020",
       "release": "raid-nine-fixes-20261119"
     },
     {
@@ -140,7 +140,7 @@
       "label": "usdof_incident_guard",
       "relative_path": "us_extend_dll/usdof_incident_guard.dll",
       "bytes": 63488,
-      "sha256": "f67794221f69252a9cc0a9be4d407e18900ea8eeb349ddb4a8e21e932cbc1f33",
+      "sha256": "e731b604289e2b709a05f5b54cd4959a8e0d795f71bce9c0025072a02e24611e",
       "release": "raid-nine-fixes-20261119"
     },
     {
@@ -167,7 +167,7 @@
       "label": "raid_run_coin",
       "relative_path": "us_extend_dll/usdof_raid_run_coin.dll",
       "bytes": 120832,
-      "sha256": "254dc5f382f03f79a7f01052aa166c59877546c30083456930219741cdf7cc57",
+      "sha256": "8ef3ae2658ace55e4467b49e78c86ba07cbfbc8e6c9cd52f5373bd68d6818f0e",
       "release": "channel-classification-identity-20261027",
       "approved_variants": [
         {
@@ -185,15 +185,15 @@
     {
       "label": "game_assist",
       "relative_path": "us_extend_dll/usdof_game_assist.dll",
-      "bytes": 202752,
-      "sha256": "cef407a58de134ed2aa5ea62676ce347c9a46552b9978f22758d026b0b4df963",
+      "bytes": 1518080,
+      "sha256": "ac39257d22db9cc8d778516c112b4442705e43aa63bc08490a0bb741e89dfa79",
       "release": "assist-main-window-present-fix-20261115"
     },
     {
       "label": "adventure_tooltip_party_relay",
       "relative_path": "us_extend_dll/usdof_adventure_tooltip.dll",
-      "bytes": 482304,
-      "sha256": "476ec49c8afe14cf7e73abb2842e40017c21254b49aa4042d19737df9799e9d5",
+      "bytes": 542720,
+      "sha256": "ed56687b55c379eb486f02dc780ae73e668751c0e181ed668fccad51010c99a6",
       "release": "raid-native-countdown-20261118"
     }
   ]
