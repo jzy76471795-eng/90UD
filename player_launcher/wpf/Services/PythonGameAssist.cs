@@ -33,6 +33,8 @@ internal static class PythonGameAssist
    using var output=new FileStream(Path.Combine(runtime,name),FileMode.Create,FileAccess.Write,FileShare.Read);resource.CopyTo(output);output.Flush(true);
   }
   string dotnet=Path.GetFullPath(Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(),"..","..","..","dotnet.exe"));
+  string portable=Path.Combine(LauncherPackage.PortableRoot,"runtime","dotnet","dotnet.exe");
+  if(File.Exists(portable))dotnet=portable;
   if(!File.Exists(dotnet))throw new InvalidOperationException("游戏内辅助运行环境不完整。");
   var start=new ProcessStartInfo(dotnet){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,WorkingDirectory=runtime};start.ArgumentList.Add(Path.Combine(runtime,"GameAssistBridge.dll"));
   foreach(string key in new[]{"TEMP","TMP","TMPDIR"})start.Environment[key]=Path.Combine(runtime,"game-temp");

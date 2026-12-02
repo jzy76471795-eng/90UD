@@ -27,9 +27,10 @@ static class Program
    using var stop=new CancellationTokenSource();game.EnableRaisingEvents=true;game.Exited+=(_,_)=>stop.Cancel();if(game.HasExited)return 0;
    using var http=Http(boot);long nextBatch=0;
    var adventure=new Adventure();
+   var features=new FeaturePanels();
    while(!stop.IsCancellationRequested)
    {
-    using var pipe=new NamedPipeServerStream(boot.Pipe,PipeDirection.InOut,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly,4096,Adventure.MaxReplyBytes);
+    using var pipe=new NamedPipeServerStream(boot.Pipe,PipeDirection.InOut,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly,4096,FeaturePanels.MaxReplyBytes);
     await pipe.WaitForConnectionAsync(stop.Token);
     if(!GetNamedPipeClientProcessId(pipe.SafePipeHandle,out uint pid)||pid!=boot.Pid)continue;
     using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);timeout.CancelAfter(TimeSpan.FromSeconds(12));
@@ -37,7 +38,27 @@ static class Program
     {
      byte[] wire=new byte[48];await pipe.ReadExactlyAsync(wire,timeout.Token);
      if(BitConverter.ToUInt32(wire)!=Magic||!CryptographicOperations.FixedTimeEquals(wire.AsSpan(4,32),Convert.FromHexString(boot.Cookie)))continue;
-     var req=new Request(BitConverter.ToUInt32(wire,36),BitConverter.ToUInt32(wire,40),BitConverter.ToUInt32(wire,44));Validate(req);
+     var req=new Request(BitConverter.ToUInt32(wire,36),BitConverter.ToUInt32(wire,40),BitConverter.ToUInt32(wire,44));
+     if (req.Action >= FeaturePanels.FirstAction)
+     {
+      var tail = new byte[16];
+      await pipe.ReadExactlyAsync(tail, timeout.Token);
+      var panelArgs = FeaturePanels.Args.Read(req, tail);
+      string query = "";
+      if ((panelArgs.Action == 45 && panelArgs.D is > 0 and <= 128) ||
+          (panelArgs.Action == 47 && panelArgs.D is > 0 and <= FeaturePanels.MaxReasonBytes))
+      {
+       var queryBytes = new byte[panelArgs.D];
+       await pipe.ReadExactlyAsync(queryBytes, timeout.Token);
+       query = new UTF8Encoding(false, true).GetString(queryBytes);
+      }
+      if (!pipe.IsMessageComplete) throw new InvalidDataException("无效的功能面板请求");
+      var snapshot = await features.Run(panelArgs, data=>Post(http,data,timeout.Token), query);
+      await Reply(pipe,0,snapshot,timeout.Token);
+      continue;
+     }
+     if (!pipe.IsMessageComplete) throw new InvalidDataException("无效的辅助请求");
+     Validate(req);
      if (req.Action >= 9)
      {
       var state=await adventure.Run(req,data=>Post(http,data,timeout.Token));
@@ -79,6 +100,7 @@ static class Program
  }
  static string Str(JsonElement e,string key)=>e.TryGetProperty(key,out var v)&&v.ValueKind==JsonValueKind.String?v.GetString()??"":"";
  static string Safe(Exception e)=>e is InvalidOperationException or InvalidDataException?e.Message:"连接未完成，请稍后重试";
+ const int MaxHttpReplyBytes = 256 * 1024;
  static HttpClient Http(Bootstrap b)
  {
   var uri=new Uri(b.Endpoint);if(uri.Scheme!="https"||uri.AbsolutePath!="/"||uri.UserInfo.Length!=0)throw new InvalidDataException();
@@ -89,12 +111,12 @@ static class Program
    if(cert is null||(errors&(SslPolicyErrors.RemoteCertificateNameMismatch|SslPolicyErrors.RemoteCertificateNotAvailable))!=0)return false;
    using var chain=new X509Chain();chain.ChainPolicy.TrustMode=X509ChainTrustMode.CustomRootTrust;chain.ChainPolicy.CustomTrustStore.AddRange(roots);chain.ChainPolicy.RevocationMode=X509RevocationMode.NoCheck;chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));return chain.Build(cert);
   };
-  var client=new HttpClient(h){BaseAddress=uri,Timeout=TimeSpan.FromSeconds(10),MaxResponseContentBufferSize=65536};client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",b.Token);return client;
+  var client=new HttpClient(h){BaseAddress=uri,Timeout=TimeSpan.FromSeconds(10),MaxResponseContentBufferSize=MaxHttpReplyBytes};client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",b.Token);return client;
  }
  static async Task<JsonElement> Post(HttpClient http,object data,CancellationToken stop)
  {
   using var body=new StringContent(JsonSerializer.Serialize(data),Encoding.UTF8,"application/json");using var response=await http.PostAsync("/launcher/v1/assist",body,stop);
-  string raw=await response.Content.ReadAsStringAsync(stop);if(raw.Length>65536)throw new InvalidDataException();
+  string raw=await response.Content.ReadAsStringAsync(stop);if(raw.Length>MaxHttpReplyBytes)throw new InvalidDataException();
   using var doc=JsonDocument.Parse(raw);
   if(!response.IsSuccessStatusCode){string message="辅助请求未确认";if(doc.RootElement.TryGetProperty("error",out var error))message=Str(error,"message") is {Length:>0} s?s:message;throw new InvalidOperationException(message);}
   return doc.RootElement.Clone();

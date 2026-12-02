@@ -156,7 +156,7 @@ def _decode(raw: bytes, identity: DirectoryIdentity) -> bytes:
 def _remove_file(path: pathlib.Path) -> None:
     try:
         path.unlink()
-    except FileNotFoundError:
+    except OSError:
         pass
 
 
@@ -196,25 +196,24 @@ def store_directory(
         return path
     payload = native.dump_directory(directory)
     encoded = _encode(identity, payload)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with _LOCK:
-        descriptor, temp_name = tempfile.mkstemp(
-            prefix=path.name + ".",
-            suffix=".tmp",
-            dir=str(path.parent),
-        )
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(encoded)
-                stream.flush()
-                os.fsync(stream.fileno())
-            verified = pathlib.Path(temp_name).read_bytes()
-            if _decode(verified, identity) != payload:
-                raise ValueError("native PVF directory cache publish verification failed")
-            os.replace(temp_name, str(path))
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
+    try:
+        with _LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temp_name = tempfile.mkstemp(prefix="dir-", suffix=".tmp", dir=path.parent)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                verified = pathlib.Path(temp_name).read_bytes()
+                if _decode(verified, identity) != payload:
+                    raise ValueError("native PVF directory cache publish verification failed")
+                os.replace(temp_name, path)
+            finally:
+                _remove_file(pathlib.Path(temp_name))
+    except OSError:
+        # The validated in-memory directory remains available when Windows cannot write the cache.
+        pass
     return path
 
 

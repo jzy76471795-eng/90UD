@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import os
@@ -23,6 +24,7 @@ MANAGER_CONFIG = STATE / "go-manager.json"
 SCHEMA = ROOT / "server-pack-win10" / "resources" / "schema_inventory_full.sql"
 GM_SCHEMA = SERVER / "data" / "resources" / "selfhost-gm-schema.sql"
 LOOPBACK = "127.0.0.1"
+SEASON_START_ENV = "USDOF_GAME_ADVENTURE_CN_START"
 
 
 def initialize() -> None:
@@ -88,6 +90,18 @@ def stop(process: subprocess.Popen) -> None:
             process.wait()
 
 
+def season_start(value: str) -> str:
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.utcoffset() is not None:
+            local = moment.astimezone(timezone(timedelta(hours=8)))
+            if (local.hour, local.minute, local.second, local.microsecond) == (6, 0, 0, 0):
+                return local.isoformat()
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("use an ISO 8601 time with an offset at 06:00 in China")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pvf", type=Path, default=ROOT / "Script.pvf")
@@ -97,6 +111,8 @@ def main() -> None:
     parser.add_argument("--channel-port", type=int, choices=range(1, 65536), default=7001, metavar="PORT")
     parser.add_argument("--game-port", type=int, choices=range(1, 65536), default=10052, metavar="PORT")
     parser.add_argument("--control-port", type=int, choices=range(1, 65536), default=17600, metavar="PORT")
+    parser.add_argument("--adventure-season-start", type=season_start, default=os.environ.get(SEASON_START_ENV) or None,
+                        metavar="ISO_TIME", help="start the adventure season at 06:00 China time")
     args = parser.parse_args()
 
     if os.name != "nt":
@@ -132,6 +148,9 @@ def main() -> None:
     env.setdefault("USDOF_GAME_PLAIN_WIRE_HEADER", "16")
     env.setdefault("USDOF_GAME_CHANNEL_INDEX", "10")
     env.setdefault("USDOF_CN2018_SHOP", "1")
+    env.setdefault("USDOF_PVF_INDEX_CACHE_DIR", str(STATE / "pvf"))
+    if args.adventure_season_start is not None:
+        env[SEASON_START_ENV] = args.adventure_season_start
     if args.game_port != 10052:
         env.setdefault("USDOF_CHANNELINFO_PORT_BASE", str(args.game_port))
     command = [

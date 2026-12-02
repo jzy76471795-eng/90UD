@@ -6,7 +6,7 @@
 
 | 文件 | 放在哪里或怎么用 |
 | --- | --- |
-| [90UD-Windows-x64-20261202-hotfix.1.zip](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02-hotfix.1/90UD-Windows-x64-20261202-hotfix.1.zip) | 解压后的文件夹是服务端根目录，内含 Python、游戏服务端、GM 工具、组队中继和空库初始化脚本。 |
+| [Windows x64 自建包](https://github.com/jzy76471795-eng/90UD/releases/latest) | 解压后的文件夹是服务端根目录，内含 Python、游戏服务端、GM 工具、组队中继和空库初始化脚本。 |
 | [Script.pvf](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/Script.pvf) | 本版的服务端游戏资源。放到解压目录的 `Start-90UD.cmd` 旁边，或启动时用 `--pvf` 指定路径。 |
 | [DFO.exe](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/DFO.exe) | 配套的游戏客户端主程序。放到完整客户端的根目录。要使用包内的客户端会话启动组件，把整个客户端按原目录结构放进自建目录下的 `USDOF` 文件夹。 |
 
@@ -29,7 +29,17 @@
 
 在启动窗口按 Ctrl+C 停止游戏服务和 GM 后台。迁移安装目录后，在 GM 配置中更新指向原目录的绝对路径。
 
-已有 `v2026.12.02` 实例时，先停止实例并备份 `instance`，再用新版的 `selfhost/start.py` 覆盖旧文件。这样可以沿用原安装路径中的实例库和配置。需要另起一套隔离实例时，可通过 `--channel-port`、`--game-port` 和 `--control-port` 使用独立端口，GM 和 HTTPS 端口在各实例的 `go-manager.json` 中设置。
+更新已有实例时，先停止实例并备份 `instance`，再将新版本自建包覆盖解压到原安装目录。这样可以沿用原安装路径中的实例库和配置。PVF 缓存写入 `instance/pvf`，缓存目录不可写时可直接读取 PVF。需要另起一套隔离实例时，可通过 `--channel-port`、`--game-port` 和 `--control-port` 使用独立端口，GM 和 HTTPS 端口在各实例的 `go-manager.json` 中设置。
+
+### 探险记赛季
+
+开服者可指定赛季的开始时间。时间须包含时区，并对应北京时间 06:00。把下面的示例日期换成自己实例的开赛日，每次启动可继续沿用同一个日期。
+
+```powershell
+.\Start-90UD.cmd --adventure-season-start "2030-01-01T06:00:00+08:00"
+```
+
+也可在自己的启动脚本中为 `USDOF_GAME_ADVENTURE_CN_START` 设置同一个时间。离开赛季窗口后，活动会按原有逻辑结束。
 
 ## 开放给其他玩家
 
