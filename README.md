@@ -40,7 +40,7 @@ flowchart LR
 
 ## 快速开始
 
-Windows 自建包已包含服务端运行组件、GM 工具和空库初始化。下载后配置自己的兼容 PVF，即可按照[自建指南](selfhost/README.md)本机启动。
+Windows 自建包已包含服务端和 GM 工具，首次启动会创建空游戏库。搭建者自备兼容的 `Script.pvf` 和完整客户端（含 `DFO.exe`）。启动命令、对外配置和登录器要求见[自建指南](selfhost/README.md)。
 
 ### 1. 准备运行环境
 
@@ -57,7 +57,7 @@ python .\server_proto\start.py --help
 python .\server_proto\start.py --host 127.0.0.1 --control-host 127.0.0.1 --login-host 127.0.0.1
 ```
 
-如需从源码编译服务端原生模块，构建脚本分别位于 [核心模块](server_proto/native_core)、[PVF 解析](server_proto/pvf/native)和[会话启动模块](server_proto/start/native_launcher)。首次搭建需要准备配套的运行资源和已初始化的 SQLite 游戏库。
+如需从源码编译服务端原生模块，构建脚本分别位于 [核心模块](server_proto/native_core)、[PVF 解析](server_proto/pvf/native)和[会话启动模块](server_proto/start/native_launcher)。从源码手动启动时，需要准备运行资源，并指定已初始化的 SQLite 游戏库。
 
 另开一个 PowerShell 窗口构建 GM，并在首次启动前生成本机配置。初始化会创建独立的管理令牌，默认监听 `127.0.0.1:17890`。
 
