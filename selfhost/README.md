@@ -2,13 +2,15 @@
 
 ## 下载和准备
 
-下载 `90UD-Windows-x64-20261202.zip`，解压到有写入权限的目录。ZIP 里有 Windows x64 服务端、Python 运行时、GM 后台和桌面端、组队中继，以及空库初始化脚本。[下载自建 ZIP](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/90UD-Windows-x64-20261202.zip)
+在同一发布页下载以下三个文件。解压自建 ZIP 到有写入权限的目录。[GitHub 发布页](https://github.com/jzy76471795-eng/90UD/releases/tag/v2026.12.02)
 
-**`Script.pvf` 和 `DFO.exe` 由搭建者自备。**
+| 文件 | 放在哪里或怎么用 |
+| --- | --- |
+| [90UD-Windows-x64-20261202.zip](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/90UD-Windows-x64-20261202.zip) | 解压后的文件夹是服务端根目录，内含 Python、游戏服务端、GM 工具、组队中继和空库初始化脚本。 |
+| [Script.pvf](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/Script.pvf) | 本版的服务端游戏资源。放到解压目录的 `Start-90UD.cmd` 旁边，或启动时用 `--pvf` 指定路径。 |
+| [DFO.exe](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/DFO.exe) | 配套的游戏客户端主程序。放到完整客户端的根目录。要使用包内的客户端会话启动组件，把整个客户端按原目录结构放进自建目录下的 `USDOF` 文件夹。 |
 
-- **启动服务**需要 Windows x64 电脑或云服务器，以及兼容本版本的 `Script.pvf`。
-- **实际进游戏**还需要完整的配套客户端，包含 `DFO.exe` 和客户端资源，以及兼容的玩家登录器。用包内的客户端会话启动组件时，把客户端按原目录结构放入解压目录的 `USDOF` 子目录。
-- **让其他机器的玩家连接**还需要玩家能到达的 IPv4 地址、与 HTTPS 登录地址匹配的证书，以及对应的 RSA 私钥。
+服务端需要 Windows x64。实际进游戏还需要同版本的完整客户端资源（如 `ImagePacks2`）和配套的玩家登录器。其他机器的玩家还需要能够访问搭建者配置的 IPv4 地址和 HTTPS 登录入口。
 
 ## 本机启动
 
@@ -53,6 +55,23 @@
 5. 给玩家提供完整的配套客户端和玩家登录器。登录器使用本实例的 HTTPS 登录地址和配套公开证书。需要从仓库构建 WPF 登录器时，准备 .NET 8 SDK 和 x86 MSVC，按仓库说明构建辅助模块、桥接组件和主程序。[登录器构建说明](../README.md#2-构建并启动)
 
 需要提供 PVF 下载或加载密钥时，在 GM 的 PVF 管理中登记自己资源的版本、文件 SHA-256、HTTPS 下载地址和配套密钥。需要跨网络组队时，另行配置 `party_relay\party-relay.exe`，使用实例自己的中继证书和控制密钥。[中继配置字段](../party_relay/main.go)
+
+## 文件夹用途
+
+| 目录 | 用途 |
+| --- | --- |
+| `server_proto/` | 游戏服务端。`channel/` 管频道，`game/` 管角色、副本和玩法，`opcodes/` 处理客户端消息，`login/` 和 `control/` 提供内部会话和控制接口。`pvf/` 读取资源，`data/resources/` 存放资源表，`start/` 存放会话启动组件。 |
+| `server-pack-win10/` | Windows 辅助模块。`launcher/` 负责运行路径和数据库结构同步，`resources/` 提供空游戏库的 SQL 表结构。 |
+| `gm_manager/` | GM 工具。自建 ZIP 中的 `gmserver.exe` 提供后台服务，`gm-desktop.exe` 用于查询和管理。GitHub 仓库内是对应的 Go 源码和构建入口。 |
+| `party_relay/` | 组队中继。自建 ZIP 中的 `party-relay.exe` 可为跨网络组队提供连接中继。仓库内是对应的 Go 源码。 |
+| `selfhost/` | 自建说明和启动脚本。根目录的 `Start-90UD.cmd` 会调用这里的 `start.py`。 |
+| `runtime/python/` | 自建 ZIP 内置的 Python 和运行依赖。 |
+| `third-party/` | 自建 ZIP 内第三方组件的许可和声明。 |
+| `player_launcher/` | GitHub 仓库中的玩家登录器源码。`wpf/` 是界面，`bridge/` 是桥接组件，`bootstrap/` 是启动程序，`native_assist/` 是游戏辅助模块。 |
+| `instance/` | 首次启动时创建，保存各自的 SQLite 游戏库、GM 配置和实例日志。 |
+| `USDOF/` | 使用包内客户端会话启动组件时，由搭建者放入完整客户端。下载的 `DFO.exe` 放在客户端根目录，并保留客户端原有的资源目录结构。 |
+
+根目录的 `Start-90UD.cmd` 用于启动自建服务。`SHA256SUMS.txt` 列出自建 ZIP 内文件的校验值。
 
 ## 已验证的项目
 

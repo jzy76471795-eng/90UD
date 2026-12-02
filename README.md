@@ -40,7 +40,7 @@ flowchart LR
 
 ## 快速开始
 
-Windows 自建包已包含服务端和 GM 工具，首次启动会创建空游戏库。搭建者自备兼容的 `Script.pvf` 和完整客户端（含 `DFO.exe`）。启动命令、对外配置和登录器要求见[自建指南](selfhost/README.md)。
+Windows 自建包已包含服务端和 GM 工具，首次启动会创建空游戏库。同一发布页提供配套 `Script.pvf` 和 `DFO.exe`。进游戏需要完整的匹配客户端资源和玩家登录器。启动命令、对外配置和登录器要求见[自建指南](selfhost/README.md)。
 
 ### 1. 准备运行环境
 
