@@ -13,6 +13,7 @@ import struct
 from typing import Any
 
 from game.character.character_stats import build_additional_info_for_character
+from game.character.collectbox_reward_status import collection_attack_reward_ids
 from game.chain_loader import load_chain
 
 WEAPON_AVATAR_SLOT = 10
@@ -134,6 +135,7 @@ def _build_inner(
     *,
     guild_active: bool,
     special_reward_ids: tuple[int, ...],
+    collection_statuses: Any = None,
 ) -> bytes:
     """Encode the exact read order of sub_1A8C8C0(..., a5=1)."""
     job = _entry_int(character, "job", 0) & 0xFF
@@ -148,6 +150,7 @@ def _build_inner(
         sub_grow_type=sub_grow,
         stat_level=100,
         guild_membership_active=guild_active,
+        collection_statuses=collection_statuses,
     )
     if len(combat_blob) != 83:
         raise ValueError("0321 combat blob must be 83B, got %d" % len(combat_blob))
@@ -180,6 +183,7 @@ def _build_inner(
     # additionally carry its u8/u16/u8 fields.
     body += b"\x00\x00"
     # sub_18CCA50: special-reward count followed by reward IDs.
+    special_reward_ids += collection_attack_reward_ids(collection_statuses)
     body += struct.pack("<I", len(special_reward_ids))
     for quest_id in special_reward_ids:
         body += struct.pack("<I", int(quest_id) & 0xFFFFFFFF)
@@ -200,11 +204,13 @@ def build_weapon_avatar_render_packet(
     key = _entry_int(character, "character_id", 0) & 0xFFFF
     if key <= 0:
         return None, "weapon_avatar_render=skip_no_character_key"
+    from game.character.collectbox_buff_panel import collection_bonuses_for_character
     inner = _build_inner(
         character,
         entries,
         guild_active=_guild_membership_active(server, character),
         special_reward_ids=_special_reward_ids(server, character),
+        collection_statuses=collection_bonuses_for_character(server._repo(), character),
     )
     body = bytearray()
     body += b"\x01"  # character_count

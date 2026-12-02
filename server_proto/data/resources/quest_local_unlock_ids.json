@@ -1,0 +1,4 @@
+{
+  "quest_ids": [],
+  "note": "Optional local-map unlock finished seeds (task doc 7.1). Fill Stage3-confirmed ids or set USDOF_GAME_QUEST_LOCAL_UNLOCK_IDS."
+}

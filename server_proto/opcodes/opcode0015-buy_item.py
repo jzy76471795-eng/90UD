@@ -27,6 +27,7 @@ from game.shop.purchase_limits import reservation,notice,rule_for
 import struct
 import re
 from functools import lru_cache
+from uuid import uuid4
 from pvf import pvf_runtime
 from typing import Any
 
@@ -45,6 +46,7 @@ from game.character.payloads import (
 )
 from game.chain_loader import load_chain
 from game.quest.quest_common import env_bool
+from game.quest.adventure_season1 import record_game_actions
 from game.quest.quest_session import resolve_selected_character_detail
 
 _payloads = load_chain("helper-dungeon_payloads.py")
@@ -57,6 +59,54 @@ clamp_wallet_gold_for_client = _payloads.clamp_wallet_gold_for_client
 # while 0x11 selects the dedicated material-insufficient prompt.
 BUY_ITEM_ERROR_INVENTORY_FULL = 0x04
 BUY_ITEM_ERROR_MATERIAL_NOT_ENOUGH = 0x11
+JONATHAN_NPC_ID = 476
+REFINED_TERRANIUM_ID = 10158964
+RAID_FATE_MATERIAL = 10304529
+
+
+@lru_cache(maxsize=1)
+def raid_fate_exchange_offers() -> frozenset[int]:
+    """Use the mounted trophy shop and validated material prices."""
+    from game.character.enchant_by_bead import _parse_lst_id_path_map
+
+    try:
+        shops = _parse_lst_id_path_map(pvf_runtime.read_text("itemshop/itemshop.lst"))
+        path = shops.get(259, "")
+        if path.lower() != "raidshop_trophy.shp":
+            return frozenset()
+        text = pvf_runtime.read_text("itemshop/" + path)
+    except (KeyError, FileNotFoundError):
+        return frozenset()
+    section = re.search(r"\[item list\]([^\[]+)\[/item list\]", text)
+    return frozenset(int(token) for token in section[1].split()) if section is not None else frozenset()
+
+
+@lru_cache(maxsize=1)
+def jonathan_exchange_offers() -> frozenset[int]:
+    """Read Jonathan's goods from the authoritative NPC trade catalog."""
+    text = pvf_runtime.read_text("etc/tradingsystem.etc")
+    section = re.search(
+        r"\[particular trade item list\]([^\[]+)\[/particular trade item list\]", text,
+    )
+    if section is None:
+        raise ValueError("missing particular trade item list")
+    values = [int(value) for value in section[1].split()]
+    action_items = set()
+    other_items = set()
+    offset = 0
+    while offset < len(values):
+        if offset + 2 > len(values):
+            raise ValueError("incomplete NPC trade header")
+        npc_id, count = values[offset:offset + 2]
+        start = offset + 2
+        offset = start + count * 2
+        if npc_id <= 0 or count < 0 or offset > len(values):
+            raise ValueError("invalid NPC trade group")
+        items = values[start:offset:2]
+        if any(item <= 0 for item in items):
+            raise ValueError("invalid NPC trade item")
+        (action_items if npc_id == JONATHAN_NPC_ID else other_items).update(items)
+    return frozenset(action_items - other_items)
 
 
 @lru_cache(maxsize=2)
@@ -283,6 +333,10 @@ class BuyItem0015Service:
         if cid is None:
             return _fail("skip=no_cid")
 
+        from game.character.adventure_raid_shop import EXCLUSIVE_ITEMS, enabled as raid_shop_enabled
+
+        if item_id in EXCLUSIVE_ITEMS and (raid_shop_enabled() or item_id != 10304528):
+            return _fail("reject=adventure_raid_exchange_only")
         meta = resolve_item_metadata(item_id)
         kind = str(meta.item_kind or "")
         # S4: special/unknown 拒买
@@ -294,7 +348,20 @@ class BuyItem0015Service:
         mat_id = int(meta.need_material_id or 0) if meta.is_material_exchange else 0
         mat_unit = int(meta.need_material_count or 0) if meta.is_material_exchange else 0
         total_mat = mat_unit * buy_count
+        try:
+            purchase_rules = rule_for(meta)
+        except (ValueError, KeyError) as exc:
+            return _fail("reject=purchase_limit_rule " + str(exc), err=0x13)
+        jonathan_purchase = False
+        if mat_id == REFINED_TERRANIUM_ID and total_mat > 0 and purchase_rules:
+            try:
+                jonathan_purchase = item_id in jonathan_exchange_offers()
+            except (KeyError, OSError, RuntimeError, ValueError):
+                pass
 
+        fate_purchase = (
+            mat_id == RAID_FATE_MATERIAL and total_mat > 0 and item_id in raid_fate_exchange_offers()
+        )
         repo = self.server._repo()
         have_gold = _wallet_gold(repo, int(cid))
         if have_gold < total_gold:
@@ -303,10 +370,10 @@ class BuyItem0015Service:
             )
 
         # Both sides of a cube exchange use the account inventory ledger.
-        scope = repo.inventory_transaction_scope() if item_id == GOLD_CUBE_FRAGMENT_ID and total_mat else nullcontext()
+        scope = repo.inventory_transaction_scope() if (
+            jonathan_purchase or fate_purchase or (item_id == GOLD_CUBE_FRAGMENT_ID and total_mat)
+        ) else nullcontext()
         effective_count = buy_count if meta.is_stackable or kind == 'stackable' else 1
-        try:rule_for(meta)
-        except (ValueError,KeyError) as exc:return _fail('reject=purchase_limit_rule '+str(exc),err=0x13)
         extra_costs = ()
         extra_updates = []
         if item_id in (10162064, 10162065):
@@ -317,10 +384,18 @@ class BuyItem0015Service:
                 extra_costs = costs[1:]
             except (ValueError, KeyError) as exc:
                 return _fail("reject=raid_ticket_terms " + str(exc), err=0x13)
-        with reservation(repo,int(cid),meta,effective_count) as quota, scope:
+        with reservation(repo,int(cid),meta,effective_count) as quota, scope as transaction:
             if not quota.allowed:
                 packets,note=_fail('reject='+quota.reason,err=0x13)
                 return [notice(self.server)]+packets,note
+            if jonathan_purchase or fate_purchase:
+                account_id = getattr(session, "account_id", None)
+                owner = transaction.execute(
+                    "SELECT account_id FROM characters WHERE character_id=? AND delete_flag=0",
+                    (cid,),
+                ).fetchone()
+                if owner is None or int(owner[0]) != account_id:
+                    return _fail("reject=exchange_owner_mismatch")
             cost_primary_slot = -1
             cost_remaining = 0
             if total_mat > 0 and mat_id > 0:
@@ -386,6 +461,12 @@ class BuyItem0015Service:
                     repo.grant_inventory_item(int(cid), mat_id, total_mat)
                 return _fail("grant_fail %s" % grant_note)
 
+            if jonathan_purchase:
+                record_game_actions(
+                    transaction, account_id, "jonathan_refined_terranium_spent", (uuid4().hex,),
+                )
+            if fate_purchase:
+                record_game_actions(transaction, account_id, "raid_fate_spent", (uuid4().hex,))
             quota.commit()
         delivery_list_type = int(meta.inventory_list_type())
         row = repo.get_inventory_item_at(

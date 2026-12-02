@@ -581,6 +581,7 @@ def build_additional_info_for_character(
     apply_premium_bonus: bool | None = None,
     personality_statuses: Mapping[str, int] | None = None,
     guild_membership_active: bool = False,
+    collection_statuses: Mapping[str, int] | None = None,
 ) -> tuple[CombatStats, bytes]:
     stats = compute_combat_stats(
         job,
@@ -590,6 +591,9 @@ def build_additional_info_for_character(
         apply_premium_bonus=apply_premium_bonus,
     )
     stats = apply_personality_statuses(stats, personality_statuses)
+    if collection_statuses:
+        keys = ('physical attack', 'physical defense', 'magical attack', 'magical defense')
+        stats = apply_personality_statuses(stats, {key: collection_statuses.get(key, 0) for key in keys})
     stats = apply_guild_membership_authoritative_attributes(
         stats,
         guild_membership_active,

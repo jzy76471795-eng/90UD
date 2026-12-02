@@ -94,6 +94,8 @@ def resend_userinfo1_enabled(reason: str = "") -> bool:
     - on-008c：默认关；主路径已建槽，二次 U1 会覆盖完整技能树后的本地状态
     """
     tag = str(reason or "").strip().lower()
+    if tag == "collectbox":
+        return True
     if tag.startswith("on-008c"):
         return _env_bool("USDOF_GAME_ENTER_SERIA_ON_008C_RESEND_USERINFO1", False)
     if tag.startswith("post-settle"):
@@ -226,6 +228,7 @@ def build_post_settle_equip_refresh_packets(
             finished_quest_ids=quest_snapshot.finished_quest_ids,
             adventure_group_level=adventure_group_level,
             guild_membership_active=guild_membership_active,
+            collection_repo=repo,
         )
         packets.append(
             (

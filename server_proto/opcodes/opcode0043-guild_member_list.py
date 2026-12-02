@@ -1,9 +1,14 @@
 """Stage3 guild member-list snapshot (C1/S1 0x0043)."""
 from __future__ import annotations
 
+import struct
+from time import time
 from typing import Any, Optional
 
-from game.guild.guild_repository import GuildMemberList, GuildRepository
+from game.guild.activity import (
+    GUILD_GRADE_NAME_CAPACITY, GuildPanelActivity, stage3_guild_grade_for_member_role,
+)
+from game.guild.guild_repository import GuildContribution, GuildMemberList, GuildRepository
 
 
 GUILD_MEMBER_LIST_OPCODE = 0x0043
@@ -13,28 +18,15 @@ GUILD_MEMBER_INFO_OPCODE = 0x007F
 GUILD_MEMBER_LIST_SUCCESS = 0x01
 GUILD_MEMBER_LIST_FAILURE = 0x00
 GUILD_MEMBER_LIST_STRING_CAPACITY = 31
-GUILD_MEMBER_LIST_HEADER = 0
 GUILD_ALL_MEMBER_LIST_TRAILER = 0
 GUILD_INFO_SERVER_KEY = 1
 GUILD_INFO_DEFAULT_CHANNEL_ID = 1
-GUILD_INFO_BODY_LENGTH = 241
-GUILD_GRADE_TABLE_OFFSET = 23
+GUILD_INFO_BODY_LENGTH = 249
+GUILD_GRADE_TABLE_OFFSET = 31
 GUILD_GRADE_RECORD_SIZE = 28
-GUILD_GRADE_NAME_CAPACITY = 24
 GUILD_MEMBER_OFFLINE = 0xFF
-GUILD_PERMISSION_PURCHASE_CONTENT = 1 << 8
-GUILD_PERMISSION_ALL = 0x0001FFFE
-
-# Stage3 owns six grade slots. Slot zero is the invalid/empty fallback and the
-# five formal grades are addressed directly by each member row's eighth u8.
-GUILD_GRADE_ROWS = (
-    (0, b""),
-    (GUILD_PERMISSION_ALL, b"Guild Master"),
-    (GUILD_PERMISSION_ALL, b"Vice Master"),
-    (GUILD_PERMISSION_PURCHASE_CONTENT, b"Excellent Member"),
-    (GUILD_PERMISSION_PURCHASE_CONTENT, b"Normal Member"),
-    (GUILD_PERMISSION_PURCHASE_CONTENT, b"New Member"),
-)
+GUILD_MEMBER_OFFLINE_AGE_LIMIT = 90 * 24 * 60 * 60
+GUILD_MEMBER_GROUP_REPRESENTATIVE = 1
 
 
 def parse_guild_member_list_body(body: bytes) -> bool:
@@ -66,12 +58,6 @@ def _fixed_c_string(value: bytes, capacity: int, field_name: str) -> bytes:
             % (field_name, len(raw), capacity)
         )
     return raw + bytes(int(capacity) - len(raw))
-
-
-def stage3_guild_grade_for_member_role(member_role: int) -> int:
-    """Map the local leader/member roles to Stage3's formal grade indexes."""
-
-    return 1 if int(member_role) == 0 else 5
 
 
 def stage3_guild_member_roster_key(character_id: int) -> int:
@@ -114,6 +100,12 @@ def build_guild_info_body(
     *,
     channel_id: int,
     server_key: int = GUILD_INFO_SERVER_KEY,
+    guild_name: str = "",
+    notice: bytes = b"",
+    introduction: bytes = b"",
+    guild_id: int = 0,
+    activity: GuildPanelActivity = GuildPanelActivity(),
+    contribution: GuildContribution = GuildContribution(),
 ) -> bytes:
     """Build the complete Stage3 S0/0046 guild-state initialization body."""
 
@@ -124,16 +116,16 @@ def build_guild_info_body(
     if not 0 < current_channel_id <= 0xFFFFFFFF:
         raise ValueError("guild channel id is outside u32")
 
-    body = bytearray()
-    body += bytes((0, 0))
-    body += (0).to_bytes(2, "little", signed=False)
-    body += bytes(5)
-    body += (0).to_bytes(4, "little", signed=False)
+    name = guild_name.encode("utf-8")
+    body = bytearray(_stream_bytes(name))
+    body += struct.pack("<BBHB", 0, 0, guild_id & 0xFFFF, 0)
+    body += _stream_bytes(notice)
+    body += struct.pack("<BBBBI", 0, 0, 0, activity.mark, 0)
     body += _stream_bytes(b"")
-    body += (0).to_bytes(2, "little", signed=False)
-    body += _stream_bytes(b"")
+    body += struct.pack("<H", activity.attendance)
+    body += _stream_bytes(introduction)
 
-    for grade_index, (permission_mask, grade_name) in enumerate(GUILD_GRADE_ROWS):
+    for grade_index, (permission_mask, grade_name) in enumerate(activity.grade_rows):
         body += int(permission_mask).to_bytes(4, "little", signed=False)
         body += _fixed_c_string(
             grade_name,
@@ -141,20 +133,25 @@ def build_guild_info_body(
             "guild_grade_name_%s" % grade_index,
         )
 
+    body.append(len(activity.content))
+    for kind, expires, state, value in activity.content:
+        body += struct.pack("<BIBI", kind, expires, state, value)
+    body += (0).to_bytes(4, "little", signed=False)
+    body += bytes((0,))
+    body += min(activity.mileage, 0x7FFFFFFF).to_bytes(4, "little", signed=False)
     body += bytes((0,))
     body += (0).to_bytes(4, "little", signed=False)
     body += bytes((0,))
-    body += (0).to_bytes(4, "little", signed=False)
-    body += bytes((0,))
-    body += (0).to_bytes(4, "little", signed=False)
-    body += bytes((0,))
-    body += bytes(4 * 4)
+    body += struct.pack(
+        "<IIII", contribution.guild_total, contribution.guild_current,
+        contribution.member_total, contribution.member_current,
+    )
     body += current_server_key.to_bytes(4, "little", signed=False)
     body += current_channel_id.to_bytes(4, "little", signed=False)
     body += bytes(2 * 4)
     body += (0).to_bytes(2, "little", signed=False)
 
-    if len(body) != GUILD_INFO_BODY_LENGTH:
+    if len(body) != GUILD_INFO_BODY_LENGTH + len(name) + len(notice) + len(introduction) + 10 * len(activity.content):
         raise AssertionError("unexpected Stage3 guild-info body length")
     return bytes(body)
 
@@ -164,6 +161,7 @@ def build_guild_member_list_success_body(
     member_list: GuildMemberList,
     *,
     selected_channel_id: int = GUILD_INFO_DEFAULT_CHANNEL_ID,
+    online_channels: dict[int, int] | None = None,
     response_opcode: int = GUILD_MEMBER_LIST_OPCODE,
 ) -> bytes:
     """Build the exact Stage3 S1/0043 body consumed by the guild panel."""
@@ -189,16 +187,21 @@ def build_guild_member_list_success_body(
     body = bytearray((GUILD_MEMBER_LIST_SUCCESS,))
     body += guild_id.to_bytes(4, "little", signed=False)
     body += _required_name_stream(guild_name, "guild_name")
-    body += GUILD_MEMBER_LIST_HEADER.to_bytes(2, "little", signed=False)
+    body += len(members).to_bytes(2, "little", signed=False)
     body += len(members).to_bytes(2, "little", signed=False)
 
+    presence = online_channels or {}
+    now = int(time())
     for member in members:
         body += int(member.character_id).to_bytes(4, "little", signed=False)
         body += _required_name_stream(member.name_bytes, "member_name")
         body += _stream_bytes(b"")
         body += int(member.level).to_bytes(2, "little", signed=False)
-        is_selected_member = int(member.character_id) == selected_id
-        online_state = channel_id if is_selected_member else GUILD_MEMBER_OFFLINE
+        member_channel = presence.get(member.character_id, 0)
+        is_selected_member = member.character_id == selected_id
+        online_state = channel_id if is_selected_member else (
+            member_channel if 0 < member_channel < GUILD_MEMBER_OFFLINE else GUILD_MEMBER_OFFLINE
+        )
         guild_grade = stage3_guild_grade_for_member_role(member.member_role)
         body += bytes(
             (
@@ -212,13 +215,21 @@ def build_guild_member_list_success_body(
                 guild_grade,
             )
         )
-        body += (0).to_bytes(4, "little", signed=False)
+        offline_age = 0
+        if online_state == GUILD_MEMBER_OFFLINE:
+            last_active = member.last_active_at
+            offline_age = GUILD_MEMBER_OFFLINE_AGE_LIMIT if last_active is None else max(
+                0, min(now - last_active, GUILD_MEMBER_OFFLINE_AGE_LIMIT),
+            )
+        body += offline_age.to_bytes(4, "little")
         # The shared Stage3 reader stores this second trailing u32 at member
         # row +0x15C. The roster manager groups rows by that value, so a zero
         # for every member collapses the whole guild into one visible row.
         roster_key = stage3_guild_member_roster_key(member.character_id)
         body += roster_key.to_bytes(4, "little", signed=False)
-        body += bytes((0,))
+        # The client requires a representative for every roster group before
+        # projecting offline characters into the panel. Each group is one role.
+        body += bytes((GUILD_MEMBER_GROUP_REPRESENTATIVE,))
         body += _stream_bytes(b"")
         body += bytes((0,))
 
@@ -241,6 +252,29 @@ class GuildMemberList0043Service:
         if self._guild_repository is None:
             self._guild_repository = GuildRepository(self.server._repo().db_path)
         return self._guild_repository
+
+    def _online_channels(self) -> dict[int, int]:
+        directory = getattr(self.server, "native_game_connections", None)
+        if directory is None:
+            return {}
+        return {
+            character_id: channel
+            for _, _, _, channel, character_id, *_ in directory.chat_selections()
+            if isinstance(channel, int)
+        }
+
+    def info_body(self, member_list: GuildMemberList, session: Any) -> bytes:
+        repo = self._repository()
+        guild_id = member_list.guild.guild_id
+        return build_guild_info_body(
+            channel_id=_session_channel_id(session),
+            guild_name=member_list.guild.display_name,
+            guild_id=guild_id,
+            notice=repo.get_guild_notice(guild_id),
+            introduction=repo.get_guild_introduction(guild_id),
+            activity=repo.panel_activity(guild_id, time()),
+            contribution=repo.contribution_totals(guild_id, int(getattr(session, "selected_character_id", 0) or 0)),
+        )
 
     def _failure(
         self,
@@ -298,7 +332,7 @@ class GuildMemberList0043Service:
 
         try:
             channel_id = _session_channel_id(session)
-            guild_info_response = build_guild_info_body(channel_id=channel_id)
+            guild_info_response = self.info_body(member_list, session)
             guild_member_info_response = None
             if emit_current_member_grade:
                 current_grade = current_member_guild_grade(selected_id, member_list)
@@ -307,6 +341,7 @@ class GuildMemberList0043Service:
                 selected_id,
                 member_list,
                 selected_channel_id=channel_id,
+                online_channels=self._online_channels(),
                 response_opcode=response_opcode,
             )
         except ValueError as exc:

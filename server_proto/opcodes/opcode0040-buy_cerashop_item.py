@@ -7,6 +7,7 @@ from game.chain_loader import load_chain
 build_item_list_clear_slot_000e = load_chain("helper-dungeon_payloads.py").build_item_list_clear_slot_000e
 
 import struct
+import sqlite3
 import time
 
 from dataclasses import dataclass
@@ -27,7 +28,9 @@ from game.character.payloads import (
     build_pet_item_list_mode0,
 )
 from game.cera_notifications import CERA_BALANCE_OPCODE, build_cera_balance
+from game.quest.adventure_season1 import ADVANCED_PACKAGE_ID, ADVANCED_SHOP_IDS
 from game.shop.cerashop_index import (
+    CerashopProduct,
     MILEAGE_RARE_VOUCHER,
     get_mileage_shop_index,
     resolve_account_purchase_limit,
@@ -221,6 +224,63 @@ class BuyCerashopItem0040Service:
         packet = self._emit(1, 0x0040, build_cerashop_purchase_failure())
         return [packet], "C1/0040 CERA_SHOP_BUY FAIL %s" % note
 
+    def _certificate_rejection(self, reason: str) -> tuple[list[bytes], str]:
+        message = {
+            "adventure_qualification_unavailable": "当前资格已购买，或探险等级已达豪华礼包购买上限。",
+            "adventure_season_inactive": "当前探险记赛季未开放。",
+            "adventure_certificate_cera_insufficient": "点券余额不足。",
+        }.get(reason, "当前无法购买该探险记商品。")
+        sender = "系统".encode("utf-8")
+        text = message.encode("utf-8")
+        notice = b"\0\0" + struct.pack("<I", len(sender)) + sender + b"\0" + struct.pack("<I", len(text)) + text
+        return [
+            self._emit(1, 0x0040, build_cerashop_purchase_failure(0)),
+            self._emit(0, 0x0041, notice),
+        ], "C1/0040 CERA_SHOP_BUY FAIL " + reason
+
+    def _buy_adventure_certificate(
+        self, request: CerashopPurchaseRequest, product: CerashopProduct | None,
+        session: Any, account_id: int, cid: int, now_unix: int,
+    ) -> tuple[list[bytes], str]:
+        if (
+            request.unknown0 != 0 or len(request.entries) != 1
+            or request.ticket_slot is not None
+            or getattr(session, "account_id", None) != account_id
+            or getattr(session, "selected_character_id", None) != cid
+        ):
+            return self._certificate_rejection("adventure_certificate_invalid_checkout")
+        if (
+            product is None or product.item_id not in ADVANCED_SHOP_IDS
+            or product.display_item_id not in (0, product.item_id)
+            or product.commodity_id != request.commodity_id
+            or (product.commodity_id == ADVANCED_PACKAGE_ID) != (product.item_id == ADVANCED_PACKAGE_ID)
+            or product.quantity != 1 or product.raw_quantity != 1
+            or not 0 < product.cera_price <= 0x7FFFFFFF
+            or product.gold_price or product.mileage_price
+            or product.avatar_material_id or product.avatar_material_count
+        ):
+            return self._certificate_rejection("adventure_certificate_offer_unavailable")
+        try:
+            if resolve_cerashop_bonus_items(product.commodity_id):
+                return self._certificate_rejection("adventure_certificate_unsupported_bonus")
+            balance, mileage_before, mileage_after = self.server._repo().purchase_adventure_certificate(
+                account_id=account_id, character_id=cid,
+                cera_cost=product.cera_price, now_unix=now_unix, item_id=product.item_id,
+            )
+        except ValueError as exc:
+            return self._certificate_rejection(str(exc))
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            return self._certificate_rejection("adventure_certificate_settlement_error=%s" % type(exc).__name__)
+        packets = [
+            self._emit(1, 0x0040, build_cerashop_purchase_success(product.commodity_id)),
+            self._emit(0, CERA_BALANCE_OPCODE, build_cera_balance(balance)),
+        ]
+        if mileage_after > mileage_before:
+            packets.append(self._emit(
+                0, MILEAGE_AWARD_OPCODE, build_mileage_award(mileage_before, mileage_after),
+            ))
+        return packets, "C1/0040 CERA_SHOP_BUY OK adventure_certificate=%d" % product.commodity_id
+
     def handle_buy_cerashop_item_0040(
         self,
         body: bytes,
@@ -240,6 +300,21 @@ class BuyCerashopItem0040Service:
             account_id = 1
 
         now_unix = int(time.time())
+        mileage_shop = request.unknown0 == 1
+        mileage_products = get_mileage_shop_index() if mileage_shop else None
+        products = tuple(
+            mileage_products.get(entry.commodity_id)
+            if mileage_products is not None else resolve_cerashop_product(entry.commodity_id)
+            for entry in request.entries
+        )
+        if any(
+            entry.commodity_id in ADVANCED_SHOP_IDS
+            or (product is not None
+                and (product.item_id in ADVANCED_SHOP_IDS or product.display_item_id in ADVANCED_SHOP_IDS))
+            for entry, product in zip(request.entries, products)
+        ):
+            return self._buy_adventure_certificate(request, products[0], session, account_id, cid, now_unix)
+
         repo = self.server._repo()
         ack_packets: list[bytes] = []
         premium_packets: list[bytes] = []
@@ -252,15 +327,7 @@ class BuyCerashopItem0040Service:
         mileage_delta = 0
         mileage_balance = 0
         cera_balance = None
-        mileage_shop = request.unknown0 == 1
-        mileage_products = get_mileage_shop_index() if mileage_shop else None
-
-        for entry in request.entries:
-            product = (
-                mileage_products.get(entry.commodity_id)
-                if mileage_products is not None
-                else resolve_cerashop_product(entry.commodity_id)
-            )
+        for entry, product in zip(request.entries, products):
             if product is None:
                 failure_notes.append("commodity_missing=%d" % entry.commodity_id)
                 continue

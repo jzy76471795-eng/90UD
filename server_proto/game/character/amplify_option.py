@@ -135,6 +135,28 @@ class AmplifyOptionConfig:
     amplify_table_rows: int
     amplify_material_ids: Tuple[int, ...]
     amplification_constants: Tuple[int, ...]
+    amplification_level_weight: float = 0.0
+    amplification_equipment_weights: Tuple[float, ...] = ()
+
+    def displayed_attribute_value(
+        self, *, rarity: int, amplify_type: int, level: int,
+        grade: int, grade_correction: int, native_equipment_type: int,
+    ) -> int:
+        # Native item tooltip. A four-value PVF row selects the red-letter stat.
+        base = self.initial_attribute_value(rarity, amplify_type)
+        if not base or level < 0:
+            return base
+        row = level * 4 + amplify_type - 1
+        if row >= len(self.amplification_constants):
+            return base
+        type_index = native_equipment_type - 12
+        type_weight = (self.amplification_equipment_weights[type_index]
+                       if 0 <= type_index < len(self.amplification_equipment_weights) else 1.0)
+        rarity_weight = self.rarity_weights[_RARITY_NAMES[rarity]]
+        scale = 1.0 + (grade - grade_correction - self.equip_level_const) * self.amplification_level_weight
+        bonus = int(scale * (rarity_weight * self.amplification_constants[row]) * type_weight)
+        return base + bonus
+
 
     def material_rule(self, action: int, item_id: int) -> AmplifyMaterialRule | None:
         return self.material_rules.get((int(action), int(item_id) & 0xFFFFFFFF))
@@ -280,6 +302,8 @@ def parse_amplify_option_config(
         amplify_table_rows=table_rows,
         amplify_material_ids=material_ids,
         amplification_constants=constants,
+        amplification_level_weight=next(iter(_numbers(_field(amplify_item_text, "amplification weight by level"))), 0.0),
+        amplification_equipment_weights=tuple(_numbers(_section(amplify_item_text, "bonus weight by equipment type"))),
     )
     if set(config.option_base_values) != set(AMPLIFY_TYPES):
         raise ValueError("amplifyitem.etc option data is incomplete")

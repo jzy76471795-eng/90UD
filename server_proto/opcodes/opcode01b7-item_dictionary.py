@@ -7,6 +7,7 @@ S0/0181 belongs to the quick-party dictionary and must not be used here.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import random
 import struct
 from typing import Any
@@ -20,8 +21,10 @@ from game.character.upgrade_ticket import (
     find_weapon_forging_ticket_rule,
 )
 from game.character.weapon_forging import (
+    PORTABLE_FORGING_FURNACE,
     get_weapon_forging_config,
     parse_forging_level,
+    portable_furnace_equipment_range,
 )
 from game.quest.quest_session import resolve_selected_character_detail
 
@@ -235,7 +238,21 @@ class ItemDictionary01B7Service:
             actual_material_item_id = (
                 int(material.get("item_template_id") or 0) & 0xFFFFFFFF
             )
-        ticket_rule = find_weapon_forging_ticket_rule(actual_material_item_id)
+        exchange = None
+        portable = actual_material_item_id == PORTABLE_FORGING_FURNACE
+        if portable:
+            from game.player_assist import _town_target
+            from game.player_exchange import service_for
+
+            source_meta = resolve_item_metadata(actual_material_item_id)
+            item_range = portable_furnace_equipment_range(source_meta)
+            if (session is None or not _town_target(session)
+                    or repo.get_account_id_for_character(cid) != getattr(session, "account_id", None)):
+                return self._error(ERROR_CANNOT_FORGE, note=note + "; reject=portable_furnace_requires_town_owner")
+            if item_range is None or not item_range[0] <= int(metadata.minimum_level) <= item_range[1]:
+                return self._error(ERROR_CANNOT_FORGE, note=note + "; reject=portable_furnace_weapon_level")
+            exchange = service_for(self.server)
+        ticket_rule = None if portable else find_weapon_forging_ticket_rule(actual_material_item_id)
         if ticket_rule is not None:
             try:
                 character_context = repo.get_character_level_job(cid)
@@ -317,26 +334,37 @@ class ItemDictionary01B7Service:
                     ERROR_CANNOT_FORGE,
                     note=note + "; reject=missing_tier",
                 )
-            material_item_id, material_count = config.material_for(
-                grade=int(metadata.grade or metadata.minimum_level),
-                target_level=success_level,
-            )
+            source = "portable_furnace" if portable else "material"
+            if portable:
+                material_item_id, material_count = PORTABLE_FORGING_FURNACE, 1
+            else:
+                material_item_id, material_count = config.material_for(
+                    grade=int(metadata.grade or metadata.minimum_level),
+                    target_level=success_level,
+                )
             roll_scale = 10000
             roll = int(self.rng.randrange(roll_scale))
             success_rate = int(tier.success_rate)
             success = roll < success_rate
-            source = "material"
-        ok, db_note, detail = repo.apply_weapon_forging(
-            character_id=cid,
-            target_slot=target_slot,
-            expected_item_id=target_item_id,
-            expected_old_forging_level=old_level,
-            material_slot=material_slot,
-            material_item_id=material_item_id,
-            material_count=material_count,
-            success=success,
-            success_level=success_level,
-        )
+        with exchange.lock if exchange is not None else nullcontext():
+            if exchange is not None:
+                try:
+                    exchange.prune()
+                    if exchange.busy(exchange.owned(session)):
+                        return self._error(ERROR_CANNOT_FORGE, note=note + "; reject=trade_active")
+                except ValueError:
+                    return self._error(ERROR_CANNOT_FORGE, note=note + "; reject=portable_furnace_selection_changed")
+            ok, db_note, detail = repo.apply_weapon_forging(
+                character_id=cid,
+                target_slot=target_slot,
+                expected_item_id=target_item_id,
+                expected_old_forging_level=old_level,
+                material_slot=material_slot,
+                material_item_id=material_item_id,
+                material_count=material_count,
+                success=success,
+                success_level=success_level,
+            )
         if not ok:
             error_code = (
                 ERROR_INVALID_MATERIAL

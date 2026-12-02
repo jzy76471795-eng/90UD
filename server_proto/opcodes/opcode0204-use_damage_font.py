@@ -30,6 +30,7 @@ EXTERNAL_CLEAR_TOAST = (
 )
 
 _quest_tickets = load_chain("helper-quest_completion_ticket.py")
+MAIN_STORY_COMPLETION_TICKET = 202690001
 _titlebook = load_chain("helper-titlebook_grant.py")
 
 # Stage3 live vectors captured on 2026-08-10. Achievement clear remains
@@ -190,6 +191,7 @@ def handle_use_damage_font_0204(
         metadata.action_type,
         metadata.action_values,
         allow_cn_earring=allow_cn_earring,
+        main_story_only=item_id == MAIN_STORY_COMPLETION_TICKET,
     )
     if task_rule is not None:
         if bool(getattr(session, "in_dungeon_run", False)):

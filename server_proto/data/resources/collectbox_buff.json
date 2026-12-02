@@ -1,0 +1,954 @@
+{
+  "boxes": [
+    {
+      "id": 1,
+      "title": "SAO收集箱",
+      "rows": 5,
+      "columns": 3,
+      "base_expiration": "2028-12-31 06:00:00",
+      "max_expiration": "2028-12-31 06:00:00",
+      "extension_items": [
+        {"item_id": 10007344, "raw_value": 1}
+      ],
+      "slots": [
+        {
+          "row": 1,
+          "column": 1,
+          "item_id": 10007322,
+          "bonus_code": 1,
+          "empty": false,
+          "name": "亚丝娜"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "item_id": 10007327,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "亚丝娜 (SAO)"
+        },
+        {
+          "row": 1,
+          "column": 3,
+          "item_id": 10007332,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "亚丝娜 (ALO)"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "item_id": 10007323,
+          "bonus_code": 1,
+          "empty": false,
+          "name": "莉兹贝特"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "item_id": 10007328,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "莉兹贝特 (SAO)"
+        },
+        {
+          "row": 2,
+          "column": 3,
+          "item_id": 10007333,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "莉兹贝特 (ALO)"
+        },
+        {
+          "row": 3,
+          "column": 1,
+          "item_id": 10007324,
+          "bonus_code": 1,
+          "empty": false,
+          "name": "莉法"
+        },
+        {
+          "row": 3,
+          "column": 2,
+          "item_id": 10007329,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "莉法 (SAO)"
+        },
+        {
+          "row": 3,
+          "column": 3,
+          "item_id": 10007334,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "莉法 (ALO)"
+        },
+        {
+          "row": 4,
+          "column": 1,
+          "item_id": 10007325,
+          "bonus_code": 1,
+          "empty": false,
+          "name": "結衣"
+        },
+        {
+          "row": 4,
+          "column": 2,
+          "item_id": 10007330,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "結衣 (SAO)"
+        },
+        {
+          "row": 4,
+          "column": 3,
+          "item_id": 10007335,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "結衣 (ALO)"
+        },
+        {
+          "row": 5,
+          "column": 1,
+          "item_id": 10007326,
+          "bonus_code": 1,
+          "empty": false,
+          "name": "桐人"
+        },
+        {
+          "row": 5,
+          "column": 2,
+          "item_id": 10007331,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "桐人 (SAO)"
+        },
+        {
+          "row": 5,
+          "column": 3,
+          "item_id": 10007336,
+          "bonus_code": 2,
+          "empty": false,
+          "name": "桐人 (ALO)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "生肖之灵收集箱",
+      "rows": 4,
+      "columns": 3,
+      "base_expiration": "2028-12-31 06:00:00",
+      "max_expiration": "2028-12-31 06:00:00",
+      "slots": [
+        {
+          "row": 1,
+          "column": 1,
+          "item_id": 10007548,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 鼠"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "item_id": 10007549,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 牛"
+        },
+        {
+          "row": 1,
+          "column": 3,
+          "item_id": 10007550,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 虎"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "item_id": 10007551,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 兔"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "item_id": 10007552,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 龙"
+        },
+        {
+          "row": 2,
+          "column": 3,
+          "item_id": 10007553,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 蛇"
+        },
+        {
+          "row": 3,
+          "column": 1,
+          "item_id": 10007554,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 马"
+        },
+        {
+          "row": 3,
+          "column": 2,
+          "item_id": 10007555,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 羊"
+        },
+        {
+          "row": 3,
+          "column": 3,
+          "item_id": 10007556,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 猴"
+        },
+        {
+          "row": 4,
+          "column": 1,
+          "item_id": 10007557,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 鸡"
+        },
+        {
+          "row": 4,
+          "column": 2,
+          "item_id": 10007558,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 狗"
+        },
+        {
+          "row": 4,
+          "column": 3,
+          "item_id": 10007559,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "生肖之灵宝珠 - 猪"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "三国志收集箱",
+      "rows": 4,
+      "columns": 3,
+      "base_expiration": "2028-12-31 06:00:00",
+      "max_expiration": "2028-12-31 06:00:00",
+      "slots": [
+        {
+          "row": 1,
+          "column": 1,
+          "item_id": 490000282,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "刘备"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "item_id": 490000289,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "关羽"
+        },
+        {
+          "row": 1,
+          "column": 3,
+          "item_id": 490000288,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "张飞"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "item_id": 490000281,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "诸葛亮"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "item_id": 490000287,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "赵云"
+        },
+        {
+          "row": 2,
+          "column": 3,
+          "item_id": 490000286,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "马超"
+        },
+        {
+          "row": 3,
+          "column": 1,
+          "item_id": 490000283,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "曹操"
+        },
+        {
+          "row": 3,
+          "column": 2,
+          "item_id": 490000285,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "夏侯惇"
+        },
+        {
+          "row": 3,
+          "column": 3,
+          "item_id": 490000284,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "典韦"
+        },
+        {
+          "row": 4,
+          "column": 1,
+          "item_id": 490000290,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "吕布"
+        },
+        {
+          "row": 4,
+          "column": 2,
+          "item_id": 490000280,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "貂蝉"
+        },
+        {
+          "row": 4,
+          "column": 3,
+          "item_id": -1,
+          "bonus_code": 3,
+          "empty": true,
+          "name": null
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "猎龙者收集箱",
+      "rows": 3,
+      "columns": 3,
+      "base_expiration": "2028-12-31 06:00:00",
+      "max_expiration": "2028-12-31 06:00:00",
+      "slots": [
+        {
+          "row": 1,
+          "column": 1,
+          "item_id": 490003861,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "赤龙之魂宝珠"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "item_id": 490003862,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "青龙之魂宝珠"
+        },
+        {
+          "row": 1,
+          "column": 3,
+          "item_id": 490003863,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "苍龙之魂宝珠"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "item_id": 490003864,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "白龙之魂宝珠"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "item_id": 490003865,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "玄龙之魂宝珠"
+        },
+        {
+          "row": 2,
+          "column": 3,
+          "item_id": 490003866,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "幻龙之魂宝珠"
+        },
+        {
+          "row": 3,
+          "column": 1,
+          "item_id": 490003867,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "金龙之魂宝珠"
+        },
+        {
+          "row": 3,
+          "column": 2,
+          "item_id": 490003868,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "银龙之魂宝珠"
+        },
+        {
+          "row": 3,
+          "column": 3,
+          "item_id": 490003869,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "地龙之魂宝珠"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "兽人守护神",
+      "rows": 3,
+      "columns": 3,
+      "base_expiration": "2028-12-31 06:00:00",
+      "max_expiration": "2028-12-31 06:00:00",
+      "slots": [
+        {
+          "row": 1,
+          "column": 1,
+          "item_id": 490007148,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "狐族英雄宝珠"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "item_id": 490007147,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "羊族英雄宝珠"
+        },
+        {
+          "row": 1,
+          "column": 3,
+          "item_id": 490007146,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "猫族英雄宝珠"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "item_id": 490007150,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "狼族英雄宝珠"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "item_id": 490007149,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "狮族英雄宝珠"
+        },
+        {
+          "row": 2,
+          "column": 3,
+          "item_id": 490007151,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "豹族英雄宝珠"
+        },
+        {
+          "row": 3,
+          "column": 1,
+          "item_id": 490007144,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "马族英雄宝珠"
+        },
+        {
+          "row": 3,
+          "column": 2,
+          "item_id": 490007145,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "牛族英雄宝珠"
+        },
+        {
+          "row": 3,
+          "column": 3,
+          "item_id": 490007143,
+          "bonus_code": 3,
+          "empty": false,
+          "name": "猴族英雄宝珠"
+        }
+      ]
+    }
+  ],
+  "bonuses": [
+    {
+      "bonus_code": 1,
+      "values": {
+        "physical attack": [
+          6,
+          6
+        ],
+        "magical attack": [
+          6,
+          6
+        ],
+        "physical defense": [
+          6,
+          6
+        ],
+        "magical defense": [
+          6,
+          6
+        ]
+      }
+    },
+    {
+      "bonus_code": 2,
+      "values": {
+        "physical attack": [
+          12,
+          12
+        ],
+        "magical attack": [
+          12,
+          12
+        ],
+        "physical defense": [
+          12,
+          12
+        ],
+        "magical defense": [
+          12,
+          12
+        ]
+      }
+    },
+    {
+      "bonus_code": 3,
+      "values": {
+        "equipment physical attack": [
+          8,
+          0
+        ],
+        "equipment magical attack": [
+          8,
+          0
+        ],
+        "separate attack": [
+          12,
+          0
+        ]
+      }
+    }
+  ],
+  "buff_skills": [
+    {
+      "job": 0,
+      "grow": 1,
+      "skill": 38,
+      "name": "破极兵刃",
+      "path": "skill/swordman/overdrive.skl"
+    },
+    {
+      "job": 0,
+      "grow": 2,
+      "skill": 18,
+      "name": "残影之凯贾",
+      "path": "skill/swordman/ghoststep.skl"
+    },
+    {
+      "job": 0,
+      "grow": 3,
+      "skill": 40,
+      "name": "暴走",
+      "path": "skill/swordman/reckless.skl"
+    },
+    {
+      "job": 0,
+      "grow": 4,
+      "skill": 52,
+      "name": "杀意波动",
+      "path": "skill/swordman/dotarea.skl"
+    },
+    {
+      "job": 1,
+      "grow": 1,
+      "skill": 30,
+      "name": "光之兵刃",
+      "path": "skill/fighter/lightenchantweapon.skl"
+    },
+    {
+      "job": 1,
+      "grow": 2,
+      "skill": 37,
+      "name": "强拳",
+      "path": "skill/fighter/slowdownpowerup.skl"
+    },
+    {
+      "job": 1,
+      "grow": 3,
+      "skill": 38,
+      "name": "涂毒",
+      "path": "skill/fighter/enchantpoison.skl"
+    },
+    {
+      "job": 1,
+      "grow": 4,
+      "skill": 50,
+      "name": "暴力抓取",
+      "path": "skill/fighter/definitegrab.skl"
+    },
+    {
+      "job": 2,
+      "grow": 1,
+      "skill": 60,
+      "name": "死亡左轮",
+      "path": "skill/gunner/revolvercriticaldamageup.skl"
+    },
+    {
+      "job": 2,
+      "grow": 2,
+      "skill": 62,
+      "name": "潜能爆发",
+      "path": "skill/gunner/subweaponstuckdown.skl"
+    },
+    {
+      "job": 2,
+      "grow": 3,
+      "skill": 46,
+      "name": "机械改良",
+      "path": "skill/gunner/robotics.skl"
+    },
+    {
+      "job": 2,
+      "grow": 4,
+      "skill": 261,
+      "name": "超负荷装填",
+      "path": "skill/gunner/overcharge.skl"
+    },
+    {
+      "job": 3,
+      "grow": 1,
+      "skill": 29,
+      "name": "元素点燃",
+      "path": "skill/mage/elementalchain.skl"
+    },
+    {
+      "job": 3,
+      "grow": 2,
+      "skill": 81,
+      "name": "召唤兽狂化",
+      "path": "skill/mage/summonmonsterreckless.skl"
+    },
+    {
+      "job": 3,
+      "grow": 3,
+      "skill": 306,
+      "name": "战斗本能",
+      "path": "skill/mage/goddessofwar.skl"
+    },
+    {
+      "job": 3,
+      "grow": 4,
+      "skill": 41,
+      "name": "远古魔法书",
+      "path": "skill/mage/mpregenrateup.skl"
+    },
+    {
+      "job": 4,
+      "grow": 1,
+      "skill": 7,
+      "name": "武器祝福",
+      "path": "skill/priest/striking.skl"
+    },
+    {
+      "job": 4,
+      "grow": 1,
+      "skill": 53,
+      "name": "天使祝福",
+      "path": "skill/priest/bless.skl"
+    },
+    {
+      "job": 4,
+      "grow": 1,
+      "skill": 45,
+      "name": "荣誉祝福",
+      "path": "skill/priest/gloriousbless.skl"
+    },
+    {
+      "job": 4,
+      "grow": 1,
+      "skill": 258,
+      "name": "圣灵之槌",
+      "path": "skill/priest/holymace.skl"
+    },
+    {
+      "job": 4,
+      "grow": 2,
+      "skill": 35,
+      "name": "幻影化身",
+      "path": "skill/priest/shadowboxer.skl"
+    },
+    {
+      "job": 4,
+      "grow": 3,
+      "skill": 47,
+      "name": "脉轮 : 烈焰",
+      "path": "skill/priest/chakraofpassion.skl"
+    },
+    {
+      "job": 4,
+      "grow": 3,
+      "skill": 48,
+      "name": "脉轮 : 圣光",
+      "path": "skill/priest/chakraofcalmness.skl"
+    },
+    {
+      "job": 4,
+      "grow": 4,
+      "skill": 131,
+      "name": "堕落之魂",
+      "path": "skill/priest/fallingsoul.skl"
+    },
+    {
+      "job": 5,
+      "grow": 1,
+      "skill": 60,
+      "name": "死亡左轮",
+      "path": "skill/atgunner/revolvercriticaldamageup.skl"
+    },
+    {
+      "job": 5,
+      "grow": 2,
+      "skill": 62,
+      "name": "潜能爆发",
+      "path": "skill/atgunner/subweaponstuckdown.skl"
+    },
+    {
+      "job": 5,
+      "grow": 3,
+      "skill": 46,
+      "name": "机械改良",
+      "path": "skill/atgunner/robotics.skl"
+    },
+    {
+      "job": 5,
+      "grow": 4,
+      "skill": 261,
+      "name": "超负荷装填",
+      "path": "skill/atgunner/overcharge.skl"
+    },
+    {
+      "job": 6,
+      "grow": 2,
+      "skill": 50,
+      "name": "暗黑仪式",
+      "path": "skill/thief/darkritual.skl"
+    },
+    {
+      "job": 6,
+      "grow": 3,
+      "skill": 85,
+      "name": "火遁·红莲",
+      "path": "skill/thief/firehide.skl"
+    },
+    {
+      "job": 6,
+      "grow": 4,
+      "skill": 101,
+      "name": "暗杀信条",
+      "path": "skill/thief/assasinsattitude.skl"
+    },
+    {
+      "job": 7,
+      "grow": 1,
+      "skill": 36,
+      "name": "念气流转",
+      "path": "skill/atfighter/lighttoleranceup.skl"
+    },
+    {
+      "job": 7,
+      "grow": 2,
+      "skill": 37,
+      "name": "强拳",
+      "path": "skill/atfighter/slowdownpowerup.skl"
+    },
+    {
+      "job": 7,
+      "grow": 3,
+      "skill": 43,
+      "name": "后街战术",
+      "path": "skill/atfighter/doublethrow.skl"
+    },
+    {
+      "job": 7,
+      "grow": 4,
+      "skill": 50,
+      "name": "暴力抓取",
+      "path": "skill/atfighter/definitegrab.skl"
+    },
+    {
+      "job": 8,
+      "grow": 1,
+      "skill": 28,
+      "name": "魔力燃烧",
+      "path": "skill/atmage/manaburst.skl"
+    },
+    {
+      "job": 8,
+      "grow": 2,
+      "skill": 31,
+      "name": "寒冰之境",
+      "path": "skill/atmage/resonance.skl"
+    },
+    {
+      "job": 8,
+      "grow": 3,
+      "skill": 119,
+      "name": "鲜血燃烧",
+      "path": "skill/atmage/bloodburn.skl"
+    },
+    {
+      "job": 8,
+      "grow": 4,
+      "skill": 75,
+      "name": "流风诀",
+      "path": "skill/atmage/windiness.skl"
+    },
+    {
+      "job": 8,
+      "grow": 5,
+      "skill": 98,
+      "name": "时空壁障",
+      "path": "skill/atmage/delusion.skl"
+    },
+    {
+      "job": 11,
+      "grow": 1,
+      "skill": 14,
+      "name": "人剑合一",
+      "path": "skill/atswordman/overdrive.skl"
+    },
+    {
+      "job": 11,
+      "grow": 2,
+      "skill": 76,
+      "name": "暗影蓄能",
+      "path": "skill/atswordman/congest.skl"
+    },
+    {
+      "job": 11,
+      "grow": 3,
+      "skill": 32,
+      "name": "唤魔 : 狂暴",
+      "path": "skill/atswordman/frenzy.skl"
+    },
+    {
+      "job": 11,
+      "grow": 4,
+      "skill": 84,
+      "name": "五气朝元",
+      "path": "skill/atswordman/fivecircle.skl"
+    },
+    {
+      "job": 12,
+      "grow": 1,
+      "skill": 41,
+      "name": "战吼",
+      "path": "skill/knight/warcry.skl"
+    },
+    {
+      "job": 12,
+      "grow": 2,
+      "skill": 80,
+      "name": "思维风暴",
+      "path": "skill/knight/brainstorm.skl"
+    },
+    {
+      "job": 12,
+      "grow": 3,
+      "skill": 114,
+      "name": "信仰之念",
+      "path": "skill/knight/faithful.skl"
+    },
+    {
+      "job": 12,
+      "grow": 4,
+      "skill": 137,
+      "name": "肉食主义",
+      "path": "skill/knight/foodfighting.skl"
+    },
+    {
+      "job": 13,
+      "grow": 1,
+      "skill": 56,
+      "name": "不灭战戟",
+      "path": "skill/demoniclancer/demoniclancerelease.skl"
+    },
+    {
+      "job": 13,
+      "grow": 2,
+      "skill": 11,
+      "name": "无双枪术",
+      "path": "skill/demoniclancer/auralance.skl"
+    },
+    {
+      "job": 14,
+      "grow": 1,
+      "skill": 14,
+      "name": "勇气祝福",
+      "path": "skill/atpriest/blessofcourage.skl"
+    },
+    {
+      "job": 14,
+      "grow": 2,
+      "skill": 44,
+      "name": "狂热信仰",
+      "path": "skill/atpriest/fanaticism.skl"
+    },
+    {
+      "job": 14,
+      "grow": 3,
+      "skill": 57,
+      "name": "神谕之祈愿",
+      "path": "skill/atpriest/prayfororacle.skl"
+    },
+    {
+      "job": 14,
+      "grow": 4,
+      "skill": 82,
+      "name": "七宗罪",
+      "path": "skill/atpriest/thesevendeadlysins.skl"
+    }
+  ]
+}

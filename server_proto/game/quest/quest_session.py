@@ -275,6 +275,9 @@ def ensure_session_quest_fields(session: Any = None) -> None:
         session.daily_challenge_clear_grade_event = None
 
 
+from game.quest.achievement_refresh import archived_achievement_flags, is_player_achievement
+
+
 def ensure_local_map_unlock_quests(server: Any, *, character_id: int) -> dict[str, object]:
     """Mark install/local unlock quests finished in DB (idempotent)."""
     seeds = [int(x) & 0xFFFF for x in peek_local_unlock_quest_ids() if int(x) > 0]
@@ -282,8 +285,9 @@ def ensure_local_map_unlock_quests(server: Any, *, character_id: int) -> dict[st
         return {"seeded": 0, "ids": [], "notes": "unlock_skip"}
     repo = server._repo()
     newly = []
+    archived = archived_achievement_flags(repo, character_id)
     for qid in seeds:
-        if repo.is_quest_finished(int(character_id), qid):
+        if qid in archived or repo.is_quest_finished(int(character_id), qid):
             continue
         ok, _detail = repo.mark_quest_finished(int(character_id), qid, flag_value=1)
         if ok:
@@ -318,6 +322,7 @@ def resolve_acceptable_ids(
     active_ids: Sequence[int] = (),
     finished_ids: Sequence[int] = (),
     finished_flags: Mapping[int, int] | None = None,
+    archived_flags: Mapping[int, int] | None = None,
     daily_completed_ids: Sequence[int] = (),
 ) -> list[int]:
     """Prefer runtime PVF ComputeAcceptable.
@@ -334,6 +339,7 @@ def resolve_acceptable_ids(
                 grow_type=int(grow_type),
                 finished_ids=finished_ids,
                 finished_flags=finished_flags,
+                archived_flags=archived_flags,
                 active_ids=active_ids,
                 daily_completed_ids=daily_completed_ids,
             )
@@ -516,6 +522,7 @@ def hydrate_quest_lists(
         active_ids=active_ids,
         finished_ids=finished_ids,
         finished_flags=finished_flags,
+        archived_flags=archived_achievement_flags(repo, character_id),
         daily_completed_ids=daily_completed_ids,
     )
     body_0015 = build_acceptable_quest_list(level=max(1, int(level)), quest_ids=acceptable)
@@ -600,11 +607,16 @@ def sync_quest_clear_dependency_triggers(
         for quest_id, flag in repo.list_finished_quests(cid)
         if int(flag) != 0 and int(quest_id) > 0
     )
+    historical = archived_achievement_flags(repo, cid)
+    access_ids = tuple(set(finished_ids) | historical.keys()) if historical else finished_ids
     changed: list[tuple[int, int, int]] = []
     for _slot, raw_quest_id, raw_trigger in repo.list_active_quests(cid):
         quest_id = int(raw_quest_id) & 0xFFFF
         old = int(raw_trigger) & 0xFFFFFFFF
-        current = compute_quest_clear_trigger(quest_id, finished_ids)
+        task_ids = finished_ids
+        if historical and (quest_id not in historical or not is_player_achievement(get_quest_index().get_meta(quest_id))):
+            task_ids = access_ids
+        current = compute_quest_clear_trigger(quest_id, task_ids)
         if current is None:
             continue
         new = int(current) & 0xFFFFFFFF

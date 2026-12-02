@@ -39,6 +39,9 @@ from game.shop.booster_selection_index import (
 from game.shop.cerashop_index import resolve_purchase_expire_time
 
 
+GOLDEN_SAFE_VOUCHER = 490000344
+GOLDEN_SAFE_SLOTS = 72
+
 build_booster_reward_notice = load_chain(
     "opcode0207-open_cera_package.py"
 ).build_cera_package_reward_notice
@@ -505,6 +508,9 @@ class UseBoosterItem00A0Service:
         if source is None:
             return self._failure("source_slot_empty=%d" % source_slot)
         source_item_id = int(source.get("item_template_id", 0) or 0) & 0xFFFFFFFF
+        if (source_item_id == GOLDEN_SAFE_VOUCHER
+                and repo.get_container_list_param(character_id, repo.INVENTORY_LIST_PERSONAL_CARGO) >= GOLDEN_SAFE_SLOTS):
+            return self._failure("golden_safe_already_upgraded")
         if source_item_id in LEVEL_GATED_BOXES:
             character_level = repo.get_character_level_job(character_id)
             if character_level is None or not resolve_item_metadata(source_item_id).is_level_allowed(character_level[0]):

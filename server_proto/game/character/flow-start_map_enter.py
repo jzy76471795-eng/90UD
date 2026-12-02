@@ -1491,12 +1491,15 @@ class EnterSeriaStartMapService:
             guild_id = 0
             guild_name = ""
             try:
-                guild = GuildRepository(repo.db_path).get_guild_for_character(
-                    int(view.character_id)
-                )
+                guild_repo = GuildRepository(repo.db_path)
+                guild = guild_repo.get_guild_for_character(int(view.character_id))
                 if guild is not None:
                     guild_id = int(guild.guild_id)
                     guild_name = guild.display_name
+                    if guild_repo.record_daily_attendance(
+                        int(view.account_id), int(view.character_id), time.time()
+                    ):
+                        notes.append("daily_guild_attendance=recorded")
             except Exception as guild_exc:
                 notes.append(
                     "start-map guild_identity_lookup_fail:%s"
@@ -1608,6 +1611,7 @@ class EnterSeriaStartMapService:
                 finished_quest_ids=quest_snapshot.finished_quest_ids,
                 adventure_group_level=adventure_group_level,
                 guild_membership_active=guild_membership_active,
+                collection_repo=repo,
             )
             u1_equip_n = len(u1_equipment) if send_u1_equip else 0
             delayed.append(

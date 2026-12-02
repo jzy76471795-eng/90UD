@@ -46,6 +46,8 @@ from game.chain_loader import load_chain
 from game.character import exp_bonus_consumable as _exp_bonus_consumable
 from game.character import experience_consumable as _experience_consumable
 from game.character.item_metadata import resolve_item_metadata
+from game.character.personal_safe_ticket import SEASON_SAFE_TICKET
+from game.character.collectbox_buff import COLLECTION_EXTENSION_TICKET, CollectionBoxes, FeatureError, load_catalog
 from game.quest.quest_common import env_bool
 from game.quest.quest_residual import (
     apply_used_item_to_active_quests,
@@ -403,6 +405,8 @@ class UseStackable002CService:
         }
         reason = ("zero_template" if req_item == 0 else
                   dedicated_actions.get(resolve_item_metadata(req_item & 0xFFFFFFFF).action_type))
+        if req_item == SEASON_SAFE_TICKET:
+            reason = "personal_safe_ticket_requires_0198"
         if reason:
             ack = build_use_stackable_ack_error(
                 list_type=list_type, item_template_id=req_item, instance_value=instance
@@ -463,7 +467,18 @@ class UseStackable002CService:
             )
         exp_bonus_rule = _exp_bonus_consumable.resolve_exp_bonus_consumable(req_item)
         with self._stage("db_consume"):
-            if exp_bonus_rule is not None:
+            if req_item == COLLECTION_EXTENSION_TICKET:
+                try:
+                    if (list_type != 0 or _in_dungeon_run(session)
+                            or not env_bool("USDOF_COLLECTBOX_BUFF_PREVIEW", False)):
+                        raise FeatureError("collectbox_extension_requires_town")
+                    account_id = int(getattr(session, "account_id", 0) or 0)
+                    detail = CollectionBoxes(repo, load_catalog()).extend(int(cid), account_id, int(slot))
+                    session.collectbox_expiry_watch = None
+                    ok, consume_note = True, "collectbox_extended"
+                except FeatureError as exc:
+                    ok, consume_note, detail = False, str(exc), {}
+            elif exp_bonus_rule is not None:
                 ok, consume_note, detail = (
                     _exp_bonus_consumable.activate_exp_bonus_consumable_at(
                         repo,
@@ -560,6 +575,13 @@ class UseStackable002CService:
             notes.append(
                 "0012_COMPLETE/%s entry_count=0 clear_inventory_wait" % mode_done
             )
+
+        if req_item == COLLECTION_EXTENSION_TICKET:
+            refresh = load_chain("helper-enter_seria_equip_refresh.py")
+            applied, summary = refresh.build_post_settle_equip_refresh_packets(
+                self.server, character_id=int(cid), account_id=account_id, reason="collectbox")
+            packets.extend(packet for packet, _ in applied)
+            notes.append(summary)
 
         if capture is not None:
             capture_armed, capture_drop_note = arm_seeking_capture_ground_drop(

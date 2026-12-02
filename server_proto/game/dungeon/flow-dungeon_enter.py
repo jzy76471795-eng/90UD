@@ -1699,9 +1699,14 @@ class DungeonEnter000F0010Service:
         parsed_id = None if dungeon_id is None else int(dungeon_id) & 0xFFFFFFFF
         if preselect not in (None, 0, 0xFFFFFFFF):
             pre_id = int(preselect) & 0xFFFFFFFF
-            if parsed_id in (None, 0, 0xFFFFFFFF) or parsed_id > 0xFFFF or (
-                pre_id <= 0xFFFF and parsed_id != pre_id and parsed_id > 0x1000
-            ):
+            use_preselect = parsed_id in (None, 0, 0xFFFFFFFF) or parsed_id > 0xFFFF
+            if not use_preselect and pre_id <= 0xFFFF and parsed_id != pre_id and parsed_id > 0x1000:
+                # A previous selection can survive a town change. Trust a
+                # known PVF dungeon such as Echon (5097) over that stale ID.
+                from game.quest.quest_index import get_quest_index
+
+                use_preselect = not get_quest_index().get_dungeon(parsed_id).path
+            if use_preselect:
                 dungeon_id = pre_id
                 base += "; dungeon_id_from_soft_preselect=0x%X" % pre_id
         dungeon_id, linked_retry_note = resolve_linked_dungeon_retry(
@@ -1717,6 +1722,13 @@ class DungeonEnter000F0010Service:
                 "chain_file=game/chains/flow-dungeon_enter.py"
                 % base
             )
+        license_limit = _license_dungeon.license_dungeon_entry_limit(int(dungeon_id))
+        if license_limit is not None and (
+            session is None or not getattr(session, "selected_character_id", None)
+            or getattr(session, "in_dungeon_run", False)
+        ):
+            refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+            return [refused], "%s; reject=license_dungeon_entry_state" % base
         if raid_hooks is not None:
             raid_hooks.guard_entry(session, int(dungeon_id))
         special_progress_key = 0
@@ -1903,6 +1915,8 @@ class DungeonEnter000F0010Service:
                 % (base, int(dungeon_id) & 0xFFFFFFFF)
             )
 
+        from game.quest.achievement_refresh import finished_quest_access_rows
+
         # Prefer DB truth for maze quest_connection (session may only have finished from 0164).
         active_ids: list[int] = []
         active_pairs: list[tuple[int, int]] = []
@@ -1920,7 +1934,7 @@ class DungeonEnter000F0010Service:
                 active_ids = [quest_id for quest_id, _trigger in active_pairs]
                 finished_ids = [
                     int(qid) & 0xFFFF
-                    for qid, _flag in repo.list_finished_quests(int(cid))
+                    for qid, _flag in finished_quest_access_rows(repo, int(cid))
                 ]
             except Exception:
                 active_ids = []
@@ -2333,6 +2347,18 @@ class DungeonEnter000F0010Service:
                 except Exception as exc:
                     refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
                     return [refused], "%s; reject=tower_entry_error=%s" % (base, type(exc).__name__)
+        if license_limit is not None and not ordinary_plan:
+            try:
+                repo = self.server._repo()
+                if int(repo.get_account_id_for_character(int(cid)) or 0) != int(self.server.account_id):
+                    refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                    return [refused], "%s; reject=license_dungeon_entry_owner" % base
+                if not _license_dungeon.record_license_dungeon_entries(repo, (int(cid),), license_limit):
+                    refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                    return [refused], "%s; reject=license_dungeon_entry_limit limit=%d" % (base, license_limit)
+            except Exception as exc:
+                refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                return [refused], "%s; reject=license_dungeon_entry_error=%s" % (base, type(exc).__name__)
         recovery_note = self._persist_dungeon_login_recovery(
             character_id=cid,
             session=session,
@@ -2452,6 +2478,7 @@ class DungeonEnter000F0010Service:
             # player's recorded dungeon duration.
             session.dungeon_run_started_monotonic = time.monotonic()
             session.dungeon_run_play_time_ms = None
+            session.license_settlement = None
             session.dungeon_run_best_time_ms = None
             # A new run must never inherit a previous settlement's frozen
             # card plan or local-layout flags.
@@ -2487,7 +2514,8 @@ class DungeonEnter000F0010Service:
             session.dungeon_basis_level = int(start.get("basis_level") or 0)
             session.dungeon_recommended = bool(recommended_dungeon)
             begin_adventure_season1_run(
-                session, recommended=recommended_dungeon, raid=raid_plan is not None,
+                session, recommended=recommended_dungeon, raid=raid_plan is not None and not ordinary_plan,
+                rank_only=ordinary_plan,
             )
             begin_weekly_attendance_run(
                 session, str(start.get("path") or ""),
@@ -2729,6 +2757,19 @@ class DungeonEnter000F0010Service:
                     int(another_arad_selection.crack_quest_id),
                 )
             )
+        if cid is not None and session is not None and not is_tournament_run:
+            from game.character.collectbox_buff import FeatureError
+            from game.character.collectbox_buff_panel import dungeon_skill_projection, enabled
+            if enabled() and int(getattr(session, "account_id", 0) or 0) > 0:
+                try:
+                    skill_body = dungeon_skill_projection(
+                        self.server._repo(), (int(cid), int(session.account_id)))
+                except FeatureError:
+                    skill_body = None
+                if skill_body:
+                    packets.append(self.server._codec_response(0, 0x0013, skill_body))
+                    session.buff_projected_character_id = int(cid)
+                    notes.append("BUFF registered skill projection")
         pkt_c, mode_c = self._emit(0, 0x001C, body_001c, "codec")
         packets.append(pkt_c)
         notes.append(

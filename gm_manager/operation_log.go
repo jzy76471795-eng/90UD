@@ -50,7 +50,7 @@ func (a *operationLogUI) page() decl.TabPage {
 				Layout: decl.HBox{MarginsZero: true, Spacing: 8},
 				Children: []decl.Widget{
 					decl.Label{Text: "模块："},
-					decl.ComboBox{AssignTo: &a.module, Model: []string{"全部模块", "服务器管理", "账号管理", "CDK管理", "公告管理", "在线福利", "注册管理", "PVF管理", "登录下载管理", "记录查询", "一键部署", "系统"}, CurrentIndex: 0, MinSize: decl.Size{Width: 150}, MaxSize: decl.Size{Width: 180}, OnCurrentIndexChanged: a.query},
+					decl.ComboBox{AssignTo: &a.module, Model: []string{"全部模块", "服务器管理", "账号管理", "CDK管理", "公告管理", "在线福利", "注册管理", "PVF管理", "登录下载管理", "记录查询", "一键部署", playerReportModule, "系统"}, CurrentIndex: 0, MinSize: decl.Size{Width: 150}, MaxSize: decl.Size{Width: 180}, OnCurrentIndexChanged: a.query},
 					decl.Label{Text: "关键词："}, decl.LineEdit{AssignTo: &a.keyword, StretchFactor: 1, CueBanner: "操作内容、目标或结果"},
 					decl.PushButton{Text: "查询 / 刷新", OnClicked: a.query}, decl.PushButton{Text: "导出本页", OnClicked: a.export},
 					decl.PushButton{Text: "重置", OnClicked: func() {

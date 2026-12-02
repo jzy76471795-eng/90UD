@@ -4,6 +4,8 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from game.character.inventory_equipment_lock_repository import SUPPORTED_EQUIPMENT_LOCK_LIST_TYPES
+from game.character.inventory_equipment_lock_ui import build_equipment_lock_restore_packets
 from game.character.item_metadata import SLOT_RANGE_EQUIPMENT
 
 
@@ -89,10 +91,30 @@ def build_inventory_sort_lock_restore_packets(
     )
 
 
+def build_main_inventory_lock_restore_packets(
+    server: Any, repo: Any, *, character_id: int,
+) -> tuple[list[Any], str]:
+    """Restore inventory and equipped lock markers after the main bag is rebuilt."""
+    packets = []
+    notes = []
+    for list_type in (repo.INVENTORY_LIST_MAIN, repo.INVENTORY_LIST_AVATAR):
+        sort_packets, sort_note = build_inventory_sort_lock_restore_packets(
+            server, repo, character_id=character_id, list_type=list_type,
+        )
+        packets.extend(sort_packets)
+        notes.append(sort_note)
+    equipment_packets, equipment_note = build_equipment_lock_restore_packets(
+        server, repo, character_id=character_id,
+        list_types=sorted(SUPPORTED_EQUIPMENT_LOCK_LIST_TYPES),
+    )
+    return packets + equipment_packets, "; ".join((*notes, equipment_note))
+
+
 __all__ = [
     "CLEAR_SORT_ITEM_LOCK_RESPONSE_OPCODE",
     "SET_SORT_ITEM_LOCK_RESPONSE_OPCODE",
     "build_inventory_sort_lock_restore_packets",
+    "build_main_inventory_lock_restore_packets",
     "build_sort_item_lock_state_body",
     "list_inventory_sort_locked_slots",
     "parse_sort_item_lock_position_body",

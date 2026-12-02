@@ -27,6 +27,9 @@ func recordsFixture(t *testing.T) (*Service, string) {
  INSERT INTO manager_record_coverage VALUES('gold',0);
  CREATE TABLE account_revive_coin_ledger(ledger_id INTEGER PRIMARY KEY,account_id INTEGER,character_id INTEGER,created_at TEXT,reason TEXT,delta INTEGER,balance_before INTEGER,balance_after INTEGER);
  CREATE TABLE gmkit_mails(id INTEGER PRIMARY KEY,character_id INTEGER,created_at TEXT,title TEXT,body TEXT,status TEXT);
+ CREATE TABLE gmkit_player_mails(mail_id INTEGER PRIMARY KEY,sender_character_id INTEGER,sender_name TEXT);
+ CREATE TABLE supervision_dungeon_runs(id INTEGER PRIMARY KEY,character_id INTEGER,account_id INTEGER,character_name TEXT,dungeon_id INTEGER,dungeon_name TEXT,difficulty INTEGER,cleared INTEGER,rooms INTEGER,duration_ms INTEGER,ended_at INTEGER,exit_verified INTEGER);
+ CREATE TABLE manager_chat_records(id INTEGER PRIMARY KEY,created_at INTEGER,account_id INTEGER,character_id INTEGER,character_name TEXT,channel_id INTEGER,scope TEXT,message TEXT,peer_account_id INTEGER,peer_character_id INTEGER,peer_name TEXT);
  CREATE TABLE gmkit_cdks(id INTEGER PRIMARY KEY,name TEXT,code TEXT,points INTEGER,item_id INTEGER,quantity INTEGER,rewards_json TEXT);
  CREATE TABLE gmkit_redemptions(id INTEGER PRIMARY KEY,cdk_id INTEGER,account_id INTEGER,character_id INTEGER,created_at TEXT);
  CREATE TABLE character_dungeon_best_times(character_id INTEGER,dungeon_id INTEGER,difficulty INTEGER,best_time_ms INTEGER,updated_at TEXT);
@@ -91,17 +94,13 @@ func TestRecordsFilterAndPageBeyond5000(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(path)
-	for _, kind := range []string{"cera", "gold", "revive"} {
+	for _, kind := range []string{"cera"} {
 		p := recordsPage(t, s, "kind="+kind+"&page=101&page_size=50")
 		if p["total"] != float64(5001) || len(p["items"].([]any)) != 1 {
 			t.Fatal(kind, p)
 		}
 		p = recordsPage(t, s, "kind="+kind+"&from=2024-01-01&to=2024-01-01&account="+url.QueryEscape("角色甲"))
-		expected := float64(1)
-		if kind == "cera" {
-			expected = 0
-		} // Currency rows intentionally have no character ownership.
-		if p["total"] != expected {
+		if p["total"] != float64(0) { // Currency rows belong to the account.
 			t.Fatal(kind, p)
 		}
 		p = recordsPage(t, s, "kind="+kind+"&from=2024-01-01&to=2024-01-01&account="+url.QueryEscape("账号甲"))
@@ -110,7 +109,7 @@ func TestRecordsFilterAndPageBeyond5000(t *testing.T) {
 		}
 	}
 	all := recordsPage(t, s, "kind=all&page_size=200")
-	if all["total"] != float64(15003) {
+	if all["total"] != float64(5001) {
 		t.Fatal(all["total"])
 	}
 	if strings.Contains(all["source"].(string), "5000") {
@@ -131,6 +130,10 @@ func TestRecordsMixedSourcesUnicodeAndStablePages(t *testing.T) {
 	db, _ := sql.Open("sqlite", path)
 	_, err := db.Exec(`INSERT INTO gmkit_cera_ledger VALUES(1,1,'2026-01-01T00:00:00.123456789Z',10,11,1,8,7,-1);
  INSERT INTO gmkit_mails VALUES(1,7,'2026-01-01 00:00:00','中文通知','保留%_与引号''','unread');
+ INSERT INTO gmkit_player_mails VALUES(1,8,'发件角色');
+ INSERT INTO supervision_dungeon_runs VALUES(1,7,1,'角色甲',120,'时间广场',1,1,5,37000,1767225600,1),
+ (2,7,1,'角色甲',120,'时间广场',1,0,2,15000,1767225600,1);
+ INSERT INTO manager_chat_records VALUES(1,1767225600,2,8,'发件角色',10,'whisper','中文测试聊天',1,7,'角色甲');
  INSERT INTO manager_gold_ledger VALUES(1,1,7,'2026-01-01T09:00:00+09:00',-5,10,5);
  INSERT INTO gmkit_value_credits VALUES('old',1,7,'2026-01-01 00:00:00','gold',5,0,5),('new',1,7,'2026-01-01 00:00:00','gold',5,5,10);
  UPDATE manager_record_coverage SET baseline_id=1;
@@ -153,38 +156,55 @@ func TestRecordsMixedSourcesUnicodeAndStablePages(t *testing.T) {
 	db.Close()
 	first := recordsPage(t, s, "kind=all&page_size=200")
 	expected := len(first["items"].([]any))
-	if first["total"] != float64(11) || expected != 11 {
+	if first["total"] != float64(7) || expected != 7 {
 		t.Fatal(first)
 	}
 	var paged []any
-	for page := 1; page <= 6; page++ {
+	for page := 1; page <= 4; page++ {
 		p := recordsPage(t, s, fmt.Sprintf("kind=all&page_size=2&page=%d", page))
 		paged = append(paged, p["items"].([]any)...)
 	}
 	if fmt.Sprint(paged) != fmt.Sprint(first["items"]) {
 		t.Fatal("mixed-source page order changed")
 	}
-	for _, query := range []string{"kind=all&keyword=" + url.QueryEscape("%_"), "kind=all&account=" + url.QueryEscape("中文"), "kind=all&keyword=" + url.QueryEscape("安图恩")} {
+	for _, query := range []string{"kind=all&keyword=" + url.QueryEscape("%_"), "kind=scene&account=7", "kind=chat&account=7", "kind=all&keyword=" + url.QueryEscape("安图恩")} {
 		p := recordsPage(t, s, query)
-		if p["total"] != float64(1) {
+		expected := float64(2)
+		if strings.HasPrefix(query, "kind=chat") {
+			expected = 1
+		} else if strings.Contains(query, url.QueryEscape("安图恩")) {
+			expected = 0
+		}
+		if p["total"] != expected {
 			t.Fatal(query, p)
 		}
 	}
-	p := recordsPage(t, s, "kind=all&keyword="+url.QueryEscape("' OR 1=1 --"))
+	p := recordsPage(t, s, "kind=cera&account="+url.QueryEscape("中文"))
+	if p["total"] != float64(1) {
+		t.Fatal("legacy account text was not matched")
+	}
+	p = recordsPage(t, s, "kind=all&keyword="+url.QueryEscape("' OR 1=1 --"))
 	if p["total"] != float64(0) {
 		t.Fatal(p)
 	}
-	p = recordsPage(t, s, "kind=cdk")
-	reward := p["items"].([]any)[0].(map[string]any)["reward"].(map[string]any)
-	if reward["points"] != float64(4) || reward["gold"] != float64(5) {
-		t.Fatal(reward)
+	for _, direction := range []string{"发送", "接收"} {
+		p = recordsPage(t, s, "kind=mail&direction="+url.QueryEscape(direction))
+		row := p["items"].([]any)[0].(map[string]any)
+		if p["total"] != float64(1) || row["direction"] != direction || row["peer"] == "" {
+			t.Fatal("mail direction or counterpart missing")
+		}
 	}
-	p = recordsPage(t, s, "kind=gold")
-	if p["total"] != float64(2) {
-		t.Fatal("gold coverage deduplication changed", p)
+	p = recordsPage(t, s, "kind=scene")
+	unfinished := p["items"].([]any)[0].(map[string]any)
+	cleared := p["items"].([]any)[1].(map[string]any)
+	if unfinished["result"] != "未通关" || cleared["result"] != "已通关" || cleared["clear_ms"] != float64(37000) {
+		t.Fatal("run status or measured duration lost")
 	}
-	p = recordsPage(t, s, "kind=all&direction="+url.QueryEscape("支出"))
-	if p["total"] != float64(4) {
-		t.Fatal(p)
+	h := httptest.NewServer(s.Handler())
+	defer h.Close()
+	for _, removed := range []string{"token", "gold", "cdk", "revive", "item", "raid", "best", "dungeon"} {
+		if status, _ := call(t, h, "GET", "/manage/v1/records?kind="+removed, "", nil); status != 400 {
+			t.Fatal("retired kind accessible", removed, status)
+		}
 	}
 }

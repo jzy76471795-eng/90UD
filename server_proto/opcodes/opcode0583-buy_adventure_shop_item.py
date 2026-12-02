@@ -23,18 +23,27 @@ ERROR_CODE = 1
 
 
 def _handle_cn_shop(server: Any, request_id: int, session: Any):
+    from game.player_assist import _town_target
+
     account = int(getattr(session, "account_id", 0) or 0)
     character = int(getattr(session, "selected_character_id", 0) or 0)
-    if not account or not character or not request_id or not getattr(session, "login_session_id", None):
+    if not account or not character or not request_id or not getattr(session, "login_session_id", None) or not _town_target(session):
         return _failure(server, "cn_shop_session_unavailable")
     repo = server._repo()
     if repo.get_account_id_for_character(character) != account:
         return _failure(server, "cn_shop_character_account_mismatch")
     item = 0
     try:
+        from game.player_exchange import service_for
+
         shop = cn2018_shop.open_shop(repo)
         item = cn2018_shop.product_for_request(shop.catalog, request_id)
-        shop.buy(account, character, item, 1, request_id, int(time.time()))
+        exchange = service_for(server)
+        with exchange.lock:
+            exchange.prune()
+            if exchange.busy(exchange.owned(session)):
+                raise cn2018_shop.ShopRejected("trade_active")
+            shop.buy(account, character, item, 1, request_id, int(time.time()))
         success, reason = 1, "ok"
     except cn2018_shop.ShopRejected as exc:
         success, reason = 2, str(exc)

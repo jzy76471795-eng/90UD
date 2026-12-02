@@ -681,6 +681,7 @@ def build_userinfo0_appearance_packets(
                 finished_quest_ids=quest_snapshot.finished_quest_ids,
                 adventure_group_level=adventure_group_level,
                 guild_membership_active=guild_membership_active,
+                collection_repo=repo,
             )
             packets.append(server._codec_response(0, 0x0002, body_u1))
             guild_status_rows = pack_guild_membership_status_rows(

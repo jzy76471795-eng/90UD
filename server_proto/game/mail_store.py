@@ -161,21 +161,39 @@ def attachments(conn, mid):
 
 
 def resolve_claim(conn, cid, ids):
-    result, seen = [], set()
+    """Validate the complete request and retain the original wire-to-letter map."""
+    result, seen, letters = [], set(), {}
     for wire in ids:
         if wire >= ITEM_ID_BASE:
-            row = conn.execute("SELECT i.*,m.character_id,m.status AS mail_status FROM gmkit_mail_items i JOIN gmkit_mails m ON m.id=i.mail_id WHERE i.id=?", (wire - ITEM_ID_BASE,)).fetchone()
-            if row is None or row['character_id'] != cid or row['mail_status'] not in ('pending', 'claimed'):
+            row = conn.execute(
+                "SELECT i.*,m.character_id,m.status AS mail_status,m.claimed_at AS mail_claimed_at "
+                "FROM gmkit_mail_items i JOIN gmkit_mails m ON m.id=i.mail_id WHERE i.id=?",
+                (wire - ITEM_ID_BASE,),
+            ).fetchone()
+            if row is None or row['character_id'] != cid or (
+                row['mail_status'] not in ('pending', 'claimed')
+                and not (row['mail_status'] == 'deleted' and row['mail_claimed_at'] and row['status'] == 'claimed')
+            ):
                 raise ValueError('附件不存在或不属于当前角色。')
             candidates = [dict(row)]
+            letters[wire] = row['mail_id']
         else:
-            parent = conn.execute("SELECT * FROM gmkit_mails WHERE id=? AND character_id=? AND status IN ('pending','claimed')", (wire, cid)).fetchone()
+            parent = conn.execute(
+                "SELECT * FROM gmkit_mails WHERE id=? AND character_id=? "
+                "AND (status IN ('pending','claimed') OR (status='deleted' AND claimed_at IS NOT NULL AND claimed_at<>''))",
+                (wire, cid),
+            ).fetchone()
             if parent is None:
                 raise ValueError('邮件不存在或不属于当前角色。')
             candidates = attachments(conn, wire) or [dict(parent, legacy=True)]
+            if parent['status'] == 'deleted' and not candidates[0].get('legacy') and any(
+                row['status'] != 'claimed' for row in candidates
+            ):
+                raise ValueError('邮件不存在或不属于当前角色。')
+            letters[wire] = wire
         for row in candidates:
             key = (bool(row.get('legacy')), row['id'])
             if key not in seen:
                 seen.add(key)
                 result.append(row)
-    return result
+    return result, letters

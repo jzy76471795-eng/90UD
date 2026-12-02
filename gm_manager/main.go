@@ -27,7 +27,7 @@ func windowSize() (size, minimum decl.Size) {
 	return decl.Size{Width: width, Height: height}, decl.Size{Width: min(width, 900), Height: min(height, 520)}
 }
 
-func managementPages(accounts *accountUI, cdks *cdkUI, publishing *publishingUI) []decl.TabPage {
+func managementPages(accounts *accountUI, cdks *cdkUI, publishing *publishingUI, reports *playerReportUI) []decl.TabPage {
 	titles := []string{
 		"服务器管理",
 		"账号管理",
@@ -41,6 +41,7 @@ func managementPages(accounts *accountUI, cdks *cdkUI, publishing *publishingUI)
 		"记录查询",
 		"操作日志",
 		"一键部署",
+		"玩家举报",
 	}
 	pages := make([]decl.TabPage, len(titles))
 	for i, title := range titles {
@@ -63,6 +64,7 @@ func managementPages(accounts *accountUI, cdks *cdkUI, publishing *publishingUI)
 	pages[9] = recordsPage()
 	pages[10] = managementAudit.page()
 	pages[11] = deploymentPage()
+	pages[12] = reports.page()
 	return pages
 }
 
@@ -75,6 +77,9 @@ func main() {
 	accounts := newAccountUI()
 	cdks := newCDKUI()
 	publishing := &publishingUI{}
+	reports := &playerReportUI{}
+	pages := managementPages(accounts, cdks, publishing, reports)
+	var tabs *walk.TabWidget
 	size, minimum := windowSize()
 	err := (decl.MainWindow{
 		AssignTo:   &window,
@@ -86,7 +91,13 @@ func main() {
 		Children: []decl.Widget{
 			decl.TabWidget{
 				ContentMarginsZero: true,
-				Pages:              managementPages(accounts, cdks, publishing),
+				AssignTo:           &tabs,
+				Pages:              pages,
+				OnCurrentIndexChanged: func() {
+					if tabs != nil && tabs.CurrentIndex() == len(pages)-1 {
+						reports.refreshFirst()
+					}
+				},
 			},
 		},
 	}).Create()

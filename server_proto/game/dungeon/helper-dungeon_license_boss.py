@@ -10,6 +10,7 @@ from __future__ import annotations
 import random
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -35,6 +36,7 @@ class LicenseDungeonBossConfig:
     # Raw five-column rows are retained for the Stage3 0x02FD snapshot.  The
     # hidden-boss selector only needs the first two meaningful columns.
     license_rows: tuple[tuple[int, int, int, int, int], ...] = ()
+    daily_enter_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,7 @@ def parse_license_dungeon_boss_config(
     license_info_text: str,
     event_text: str,
 ) -> LicenseDungeonBossConfig:
-    """Parse only the PVF fields that identify eligible Gruff mazes."""
+    """Read the license map table, admission limit and Gruff maze settings."""
     rows = _int_values(_tag_body(license_info_text, "dungeon license info"))
     if not rows or len(rows) % 5:
         raise ValueError(
@@ -146,12 +148,31 @@ def parse_license_dungeon_boss_config(
     if boss_monster_code <= 0:
         raise ValueError("dark elf dungeon event boss index is missing")
 
+    daily_counts = _int_values(_tag_body(license_info_text, "daily enter count"))
+    if daily_counts and (len(daily_counts) != 1 or daily_counts[0] <= 0):
+        raise ValueError("invalid license dungeon daily enter count")
     return LicenseDungeonBossConfig(
         license_by_dungeon=tuple(sorted(license_by_dungeon.items())),
         apply_licenses=apply_licenses,
         boss_monster_code=boss_monster_code,
         license_rows=tuple(license_rows),
+        daily_enter_count=daily_counts[0] if daily_counts else None,
     )
+
+
+def license_dungeon_entry_limit(dungeon_id: int) -> int | None:
+    with _LOCK:
+        config = _CONFIG
+    if config is not None and any(key == dungeon_id for key, _ in config.license_by_dungeon):
+        return config.daily_enter_count
+    return None
+
+
+def record_license_dungeon_entries(repo, character_ids: tuple[int, ...], limit: int) -> bool:
+    from game.character.fatigue_flow import RESET_UTC_OFFSET_SECONDS
+
+    day = int(time.time() + RESET_UTC_OFFSET_SECONDS) // 86400
+    return repo.record_license_dungeon_entries(character_ids, day, limit=limit)
 
 
 def license_dungeon_permission_records() -> tuple[tuple[int, int, int], ...]:
@@ -394,4 +415,5 @@ def warmup_license_dungeon_boss_index() -> dict[str, int]:
             }
         ),
         "license_boss_monster_code": int(config.boss_monster_code),
+        "license_dungeon_daily_enter_count": config.daily_enter_count or 0,
     }

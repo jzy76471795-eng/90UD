@@ -1,0 +1,345 @@
+{
+  "rule": "s4a12 Town.GetCeraRoomInfo design; data from USDOF client PVF only; first [area] with `[gate]` supplies area_id/pos",
+  "fallback": {
+    "area_id": 0,
+    "pos_x": 474,
+    "pos_y": 234,
+    "direction": 5,
+    "area_state": 3
+  },
+  "missing": [],
+  "no_gate": [
+    7,
+    8,
+    12,
+    13,
+    23,
+    29,
+    34,
+    35,
+    104
+  ],
+  "towns": {
+    "1": {
+      "town_id": 1,
+      "file": "SilverCrown.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/SilverCrown/Gate_SilverCrown.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "2": {
+      "town_id": 2,
+      "file": "Underfoot.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/Underfoot/Gate_Underfoot.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "3": {
+      "town_id": 3,
+      "file": "Sewer.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/Sewer/Gate_Sewer.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "4": {
+      "town_id": 4,
+      "file": "Behemoth.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/Behemoth/Gate_Behemoth.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "5": {
+      "town_id": 5,
+      "file": "ShelterOfNorth.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/ShelterOfNorth/Gate_ShelterOfNorth.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "6": {
+      "town_id": 6,
+      "file": "Gent.twn",
+      "gate": {
+        "area_id": 4,
+        "map": "Town/Gent/Gate_Gent.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "7": {
+      "town_id": 7,
+      "file": "Warfare.twn",
+      "gate": null
+    },
+    "8": {
+      "town_id": 8,
+      "file": "GuildAgit.twn",
+      "gate": null
+    },
+    "9": {
+      "town_id": 9,
+      "file": "LuftHafen.twn",
+      "gate": {
+        "area_id": 2,
+        "map": "Town/LuftHafen/Gate_LuftHafent.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "10": {
+      "town_id": 10,
+      "file": "Fair_PVP.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Fair_PVP/Gate_Hendon.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "11": {
+      "town_id": 11,
+      "file": "Shonan.twn",
+      "gate": {
+        "area_id": 3,
+        "map": "Town/Shonan/Gate_Shonan.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "12": {
+      "town_id": 12,
+      "file": "TimeGate.twn",
+      "gate": null
+    },
+    "13": {
+      "town_id": 13,
+      "file": "TimeGateRequiem.twn",
+      "gate": null
+    },
+    "14": {
+      "town_id": 14,
+      "file": "Slough.twn",
+      "gate": {
+        "area_id": 3,
+        "map": "Town/Slough/Gate_Slough.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "15": {
+      "town_id": 15,
+      "file": "Twin_Raid.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Twin_Raid_Ch/Imperial_Palace.map",
+        "pos_x": 594,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "16": {
+      "town_id": 16,
+      "file": "ZombiMode.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Zombi/ZombiTown.map",
+        "pos_x": 594,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "17": {
+      "town_id": 17,
+      "file": "SaintHorn.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/Sainthorn/Gate_Sainthorn.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "18": {
+      "town_id": 18,
+      "file": "Kor_Shonan_Holy.twn",
+      "gate": {
+        "area_id": 1,
+        "map": "Town/kor_Dragon_shonan_holyland/Gate_shonan_holy01.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "19": {
+      "town_id": 19,
+      "file": "BattleShip_Raid.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/BattleShip/Gate_BattleShip.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "20": {
+      "town_id": 20,
+      "file": "BattleShip_Normal.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/BattleShip2/Gate_BattleShip.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "21": {
+      "town_id": 21,
+      "file": "WestCoast.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/MirrorArad/Gate_West.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "22": {
+      "town_id": 22,
+      "file": "Jelva.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/Jelva/Gate_Jelva.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "23": {
+      "town_id": 23,
+      "file": "Event_LongevitySymbol.twn",
+      "gate": null
+    },
+    "28": {
+      "town_id": 28,
+      "file": "Event_hendon.twn",
+      "gate": {
+        "area_id": 1,
+        "map": "Event/16_epicroad_town/Gate_16_epicroad_town.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "29": {
+      "town_id": 29,
+      "file": "Event_AdventurerMaker.twn",
+      "gate": null
+    },
+    "30": {
+      "town_id": 30,
+      "file": "MetroCenter.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/MetroCenter/Gate_MetroCenter.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "31": {
+      "town_id": 31,
+      "file": "CentralPark.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/CentralPark/Gate_CentralPark.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "32": {
+      "town_id": 32,
+      "file": "Jelva_raid.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/Jelva_raid/Gate_Jelva.map",
+        "pos_x": 474,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "33": {
+      "town_id": 33,
+      "file": "ReturneeCare.twn",
+      "gate": {
+        "area_id": 0,
+        "map": "Town/Returnee/ReaturneeTown0.map",
+        "pos_x": 594,
+        "pos_y": 234,
+        "direction": 5,
+        "area_state": 3
+      }
+    },
+    "34": {
+      "town_id": 34,
+      "file": "Circus.twn",
+      "gate": null
+    },
+    "35": {
+      "town_id": 35,
+      "file": "Devildom_contact.twn",
+      "gate": null
+    },
+    "104": {
+      "town_id": 104,
+      "file": "chn_proga.twn",
+      "gate": null
+    }
+  }
+}

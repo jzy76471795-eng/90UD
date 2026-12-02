@@ -11,20 +11,25 @@ from game.raid.runtime import RaidError
 
 
 def build_body(record, equipment, skills, *, exp, finished_quest_ids=(),
-               adventure_group_level=0, guild=None):
+               adventure_group_level=0, guild=None, collection_repo=None):
     from game.character.character_stats import build_additional_info_for_character
+    from game.character.collectbox_buff_panel import collection_bonuses_for_character
+    from game.character.collectbox_reward_status import collection_attack_reward_ids
     from game.character.payloads import _write_userinfo1_skill_page, project_adventure_group_effect_level
     from game.quest.personality_rewards import finished_personality_reward_ids
     from game.quest.time_fragment_rewards import finished_time_fragment_reward_ids
     job = int(record.job)
+    collection_statuses = collection_bonuses_for_character(collection_repo, record)
     _, combat = build_additional_info_for_character(job, int(record.level), int(record.grow_type),
         sub_grow_type=getattr(record, 'sub_grow_type', None), stat_level=100,
-        guild_membership_active=guild is not None)
+        guild_membership_active=guild is not None,
+        collection_statuses=collection_statuses)
     if len(combat) != 83:
         raise ValueError('inspection combat profile must be the pinned 83-byte layout')
     equipment_blob, _, _ = load_chain('helper-userinfo1_equipment.py').encode_userinfo1_equipment_list(equipment)
     fragments = finished_time_fragment_reward_ids(finished_quest_ids, job_id=job)
-    rewards = sorted(set(finished_personality_reward_ids(finished_quest_ids)).union(fragments))
+    rewards = sorted(set(finished_personality_reward_ids(finished_quest_ids)).union(
+        fragments, collection_attack_reward_ids(collection_statuses)))
     if len(fragments) > 255:
         raise ValueError('inspection time fragment count exceeds native width')
     body = bytearray(b'\x03\x01\x00\x00')
@@ -79,7 +84,7 @@ def handle(server, session, target):
             guild_id=int(guild.guild_id) if guild else 0, guild_name=guild.display_name if guild else '')
         profile = build_body(record, equipment, skills, exp=exp,
             finished_quest_ids=quests.finished_quest_ids,
-            adventure_group_level=int(adventure.adventure_level), guild=guild)
+            adventure_group_level=int(adventure.adventure_level), guild=guild, collection_repo=repo)
         if directory.chat_selection(session, sender=True) != owner or directory.chat_selection(selected[0].session) != selected:
             raise RaidError('inspection selection changed while reading profile')
         return [server._codec_response(0, 2, appearance), server._codec_response(0, 2, profile)], 'GET_USERINFO inspection target=%s' % target

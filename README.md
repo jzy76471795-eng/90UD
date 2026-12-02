@@ -12,6 +12,8 @@
 
 90USDFO 将游戏服务端、玩家登录器和 GM 后台的明文源码放在同一仓库。搭建者可为自己的实例配置服务器地址、HTTPS 证书和管理权限。
 
+2026 年 12 月 2 日同步游戏服务端和 GM 后台源码，包含探险记与签到、团本与 BUFF 修复，以及副本记录和玩家举报管理。
+
 2026 年 11 月 26 日源码快照包含中文创角、更名与邮件检查、卢克塔罗牌、冒险团及周周惊喜对接，以及组队和团本回城修复。
 
 | 组件 | 功能 | 源码 |
@@ -38,6 +40,8 @@ flowchart LR
 
 ## 快速开始
 
+Windows 自建包已包含服务端运行组件、GM 工具和空库初始化。下载后配置自己的兼容 PVF，即可按照[自建指南](selfhost/README.md)本机启动。
+
 ### 1. 准备运行环境
 
 - **服务端**需要 Windows x64、CPython **3.12.10**，以及同版本的客户端、`Script.pvf`、运行资源、原生模块和已初始化的 SQLite 游戏库。
@@ -48,9 +52,12 @@ flowchart LR
 在仓库根目录打开 PowerShell。先查看服务端启动参数，按实例路径准备运行资源，并通过 `USDOF_PVF_PATH` 指定配套 PVF。使用以下命令在本机启动服务端：
 
 ```powershell
+python -m pip install -r .\selfhost\requirements.txt
 python .\server_proto\start.py --help
 python .\server_proto\start.py --host 127.0.0.1 --control-host 127.0.0.1 --login-host 127.0.0.1
 ```
+
+如需从源码编译服务端原生模块，构建脚本分别位于 [核心模块](server_proto/native_core)、[PVF 解析](server_proto/pvf/native)和[会话启动模块](server_proto/start/native_launcher)。首次搭建需要准备配套的运行资源和已初始化的 SQLite 游戏库。
 
 另开一个 PowerShell 窗口构建 GM，并在首次启动前生成本机配置。初始化会创建独立的管理令牌，默认监听 `127.0.0.1:17890`。
 

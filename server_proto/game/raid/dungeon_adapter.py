@@ -896,6 +896,12 @@ class RaidRunBridge:
                     or battle is None or battle.instance_id != ticket.instance_id
                     or battle.phase != ticket.phase):
                 return False
+            # A phase-one failure write cannot force a player out of a
+            # successfully settled Luke room while the result is being closed.
+            group = self._groups.get(ticket.run_id)
+            if (raid.family == 'luke' and ticket.phase == 0 and battle.status == 'completed'
+                    and group is not None and group.cleared):
+                return False
             progress = raid.progression
             if battle.status == 'timed_out' or (progress is not None and ticket.attempt != progress.epoch):
                 return True

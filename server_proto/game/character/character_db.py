@@ -1603,6 +1603,35 @@ class CharacterRepository:
         wallet["gold"] = before - amount
         self._project_account_wallet_tx(conn, character_id, wallet)
 
+    def purchase_adventure_certificate(
+        self, *, account_id: int, character_id: int, cera_cost: int, now_unix: int, item_id: int,
+    ) -> tuple[int, int, int]:
+        """Debit shop currency and activate the account entitlement together."""
+        from game.quest.adventure_season1 import active_start, record_advanced_certificate_purchase
+
+        if not 0 < cera_cost <= 0x7FFFFFFF:
+            raise ValueError("adventure_certificate_invalid_price")
+        start = active_start(now_unix)
+        if start is None:
+            raise ValueError("adventure_season_inactive")
+
+        with self.inventory_transaction_scope() as conn:
+            owner = conn.execute(
+                "SELECT a.cera FROM characters c JOIN accounts a ON a.account_id = c.account_id "
+                "WHERE c.character_id = ? AND c.account_id = ? AND c.delete_flag = 0",
+                (character_id, account_id),
+            ).fetchone()
+            if owner is None:
+                raise ValueError("adventure_certificate_owner_mismatch")
+            if not record_advanced_certificate_purchase(conn, start, account_id, now_unix, item_id):
+                raise ValueError("adventure_qualification_unavailable")
+            cera_before = int(owner[0] or 0)
+            if cera_before < cera_cost:
+                raise ValueError("adventure_certificate_cera_insufficient")
+            mileage = self._settle_cerashop_cera_and_mileage_tx(conn, account_id, cera_cost, 0)
+            assert mileage is not None
+            return cera_before - cera_cost, *mileage
+
     def purchase_cerashop_premium(
         self,
         *,
@@ -3359,6 +3388,7 @@ class CharacterRepository:
         exp_per_award: int,
         points_per_award: int,
         period_yyyymm: int,
+        now_unix: int | None = None,
     ) -> dict[str, Any]:
         """Settle positive account EXP deltas and return the current shop page."""
         aid = int(account_id)
@@ -3367,6 +3397,7 @@ class CharacterRepository:
         exp_unit = int(exp_per_award)
         point_unit = int(points_per_award)
         period = int(period_yyyymm)
+        now = int(time.time()) if now_unix is None else int(now_unix)
         if (
             aid <= 0
             or maximum <= 0
@@ -3412,6 +3443,10 @@ class CharacterRepository:
                     "WHERE account_id = ?",
                     (new_points, remainder, checkpoint, aid),
                 )
+            earned = new_points - old_points
+            from game.quest.adventure_season1 import record_brave_crystals
+
+            record_brave_crystals(conn, aid, checkpoint, earned, now=now)
             purchase_rows = conn.execute(
                 "SELECT content_id, purchase_count "
                 "FROM account_adventure_shop_purchases "
@@ -3423,7 +3458,7 @@ class CharacterRepository:
             "account_id": aid,
             "shop_points": new_points,
             "old_shop_points": old_points,
-            "earned_points": max(0, new_points - old_points),
+            "earned_points": earned,
             "point_exp_remainder": remainder,
             "character_exp_checkpoint": checkpoint,
             "period_yyyymm": period,
@@ -4089,6 +4124,32 @@ class CharacterRepository:
                 (int(account_id), kind, entry_day, limit, limit),
             )
             return updated.rowcount == 1
+
+    def record_license_dungeon_entries(
+        self, character_ids: tuple[int, ...], day_number: int, *, limit: int
+    ) -> bool:
+        """Admit every member together against the shared Dark Elf Ruins limit."""
+        if not character_ids or len(set(character_ids)) != len(character_ids) or limit <= 0:
+            return False
+        with self._begin_progression_write() as conn:
+            for cid in character_ids:
+                row = conn.execute(
+                    "SELECT day_number, entries FROM character_license_dungeon_entries "
+                    "WHERE character_id = ?",
+                    (cid,),
+                ).fetchone()
+                if row is not None and (
+                    row[0] > day_number or (row[0] == day_number and row[1] >= limit)
+                ):
+                    return False
+            conn.executemany(
+                "INSERT INTO character_license_dungeon_entries "
+                "(character_id, day_number, entries) VALUES (?, ?, 1) "
+                "ON CONFLICT(character_id) DO UPDATE SET day_number = excluded.day_number, "
+                "entries = CASE WHEN day_number = excluded.day_number THEN entries + 1 ELSE 1 END",
+                ((cid, day_number) for cid in character_ids),
+            )
+        return True
 
     def get_account_special_dungeon_highest_unlocked(
         self,
@@ -5714,6 +5775,13 @@ class CharacterRepository:
             out.append((int(row[0]) & 0xFFFF, int(row[1]) & 0xFF))
         return out
 
+    def read_archived_achievement_flags(self, character_id: int) -> dict[int, int]:
+        from game.quest.achievement_refresh import archived_achievement_flags_in_db
+
+        self._ensure_schema()
+        with self.open() as conn:
+            return archived_achievement_flags_in_db(conn, character_id)
+
     def list_daily_quest_completion_ids(
         self,
         character_id: int,
@@ -5837,7 +5905,12 @@ class CharacterRepository:
                     "ex_equip_slot_stat": 0,
                 }
 
-            finished_before = 0
+            from game.quest.achievement_refresh import archived_achievement_flags_in_db
+
+            historical = archived_achievement_flags_in_db(conn, cid)
+            archived_unlocks = set(ids).intersection(historical)
+            ids = [qid for qid in ids if qid not in archived_unlocks]
+            finished_before = len(archived_unlocks)
             if ids:
                 placeholders = ",".join("?" for _ in ids)
                 row = conn.execute(
@@ -5846,7 +5919,7 @@ class CharacterRepository:
                     "AND slot_index IN (%s)" % placeholders,
                     [cid] + ids,
                 ).fetchone()
-                finished_before = int(row[0] or 0) if row is not None else 0
+                finished_before += int(row[0] or 0) if row is not None else 0
                 conn.executemany(
                     "INSERT INTO character_invisible_falgs "
                     "(character_id, slot_index, flag_value) VALUES (?, ?, 1) "
@@ -5875,9 +5948,9 @@ class CharacterRepository:
             state = int(state_row[0] or 0) & 0xFF if state_row is not None else 0
         return True, {
             "reason": "ok",
-            "quest_count": len(ids),
+            "quest_count": len(ids) + len(archived_unlocks),
             "finished_before": finished_before,
-            "finished_added": max(0, len(ids) - finished_before),
+            "finished_added": max(0, len(ids) + len(archived_unlocks) - finished_before),
             "ex_equip_slot_stat": state,
         }
 
@@ -11701,7 +11774,9 @@ class CharacterRepository:
 
         Placement is derived from item PVF metadata on every catalog version:
         avatar equipment goes to list1, ordinary equipment remains in list0,
-        and stackable families use their normal main-bag tab bands. The method
+        and stackable families use their normal main-bag tab bands. Purchased
+        consumables can also fill compatible stacks already in the quickbar.
+        The method
         preflights every merge/chunk/slot before changing either balance or
         inventory, so a full container never produces a partial purchase.
         """
@@ -11965,12 +12040,25 @@ class CharacterRepository:
                 merge_plan: list[tuple[int, int, int, int]] = []
                 changed_slots: list[int] = []
                 if allows_merge:
+                    merge_filter = "slot_index BETWEEN ? AND ?"
+                    merge_args = (slot_start, slot_end)
+                    if (
+                        list_type == self.INVENTORY_LIST_MAIN
+                        and (slot_start, slot_end) == SLOT_RANGE_CONSUMABLE
+                    ):
+                        merge_filter = (
+                            "(slot_index BETWEEN ? AND ? OR slot_index BETWEEN ? AND ?) "
+                            "AND sort_lock_flag = 0 AND equipment_lock_id = 0 "
+                            "AND pet_serial_or_handle = 0 AND instance_value = stack_count "
+                            "AND COALESCE(NULLIF(extra_json, ''), '{}') = '{}'"
+                        )
+                        merge_args = (*SLOT_RANGE_QUICK, slot_start, slot_end)
                     existing_rows = conn.execute(
                         "SELECT item_uid, slot_index, stack_count FROM character_items "
                         "WHERE character_id = ? AND list_type = ? AND item_template_id = ? "
                         "AND item_kind = ? AND durability = ? AND seal_flag = 0 "
                         "AND option_value = ? AND expire_time = ? AND marker_16 = ? "
-                        "AND slot_index BETWEEN ? AND ? ORDER BY slot_index",
+                        f"AND {merge_filter} ORDER BY slot_index",
                         (
                             cid,
                             list_type,
@@ -11980,8 +12068,7 @@ class CharacterRepository:
                             option,
                             expire,
                             marker,
-                            slot_start,
-                            slot_end,
+                            *merge_args,
                         ),
                     ).fetchall()
                     for row in existing_rows:
@@ -12169,7 +12256,8 @@ class CharacterRepository:
 
     def open_cera_package(
         self, *, seria_luck_max: int = 0,
-        seria_luck_exempt_item_ids: Sequence[int] = (), **request
+        seria_luck_exempt_item_ids: Sequence[int] = (),
+        seria_luck_bonus_copies: int = 1, **request
     ) -> tuple[bool, str, dict[str, Any]]:
         """Seria counter and doubled grants share the container transaction.
 
@@ -12181,7 +12269,11 @@ class CharacterRepository:
         exempt_item_ids = frozenset(int(value) for value in seria_luck_exempt_item_ids)
         if maximum == 0:
             return self._open_cera_package(**request)
-        if not 1 <= maximum <= 255 or request.get("gold_reward", 0):
+        if (
+            not 1 <= maximum <= 255
+            or seria_luck_bonus_copies not in (1, 2)
+            or request.get("gold_reward", 0)
+        ):
             return False, "invalid_seria_luck_policy", {}
         result = (False, "seria_not_started", {})
         try:
@@ -12194,8 +12286,9 @@ class CharacterRepository:
                 before = int(row[0]) if row else 0
                 if not 0 <= before <= maximum:
                     raise ValueError("seria_luck_state_out_of_range")
-                multiplier = 2 if before >= maximum else 1
-                after = 1 if multiplier == 2 else before + 1
+                luck_triggered = before >= maximum
+                multiplier = 1 + seria_luck_bonus_copies if luck_triggered else 1
+                after = 1 if luck_triggered else before + 1
                 grants = tuple(
                     replace(grant, count=int(grant.count) * (
                         1 if grant.item_id in exempt_item_ids else multiplier
@@ -13192,6 +13285,12 @@ class CharacterRepository:
         except ValueError as exc:
             return False, str(exc), {}
 
+        consume_design = equipment_transform is not None
+        if consume_design and recipe_id not in dict(normalized_materials):
+            # Upgrade designs are consumed with their materials. Some PVF recipes
+            # already list the design explicitly, so do not charge it twice.
+            normalized_materials += ((recipe_id, 1),)
+
         transform_source_id = 0
         transform_output_id = 0
         if equipment_transform is not None:
@@ -13609,6 +13708,10 @@ class CharacterRepository:
                         )
                         if plan.item_id == item_id and plan.stack_count > 0
                     ]
+                    if consume_design and item_id == recipe_id:
+                        source_rows = [plan for plan in source_rows if plan.item_kind == "stackable"]
+                        if source_slot is not None:
+                            source_rows.sort(key=lambda plan: plan.slot_index != source_slot)
                     total = sum(int(plan.stack_count) for plan in source_rows)
                     if total < requested:
                         raise _CompoundTransactionReject(
@@ -14143,6 +14246,45 @@ class CharacterRepository:
         seal_flag: int = 0,
         require_full_capacity: bool = False,
     ) -> tuple[bool, str, int]:
+        ok, note, slot, _ = self._grant_inventory_item(
+            character_id, item_id, count, list_type=list_type, slot_start=slot_start,
+            slot_end=slot_end, metadata=metadata, expire_time=expire_time, seal_flag=seal_flag,
+            require_full_capacity=require_full_capacity,
+        )
+        return ok, note, slot
+
+    def grant_mail_inventory_item(
+        self,
+        character_id: int,
+        item_id: int,
+        count: int,
+        *,
+        list_type: int,
+        seal_flag: int,
+        slot_start: int | None = None,
+        slot_end: int | None = None,
+    ) -> tuple[bool, str, int, int]:
+        """Deliver up to the inventory capacity and report the exact delivered count."""
+        return self._grant_inventory_item(
+            character_id, item_id, count, list_type=list_type, seal_flag=seal_flag,
+            slot_start=slot_start, slot_end=slot_end, mail_delivery=True,
+        )
+
+    def _grant_inventory_item(
+        self,
+        character_id: int,
+        item_id: int,
+        count: int,
+        *,
+        list_type: int | None = None,
+        slot_start: int | None = None,
+        slot_end: int | None = None,
+        metadata: ItemMetadata | None = None,
+        expire_time: int | None = None,
+        seal_flag: int = 0,
+        require_full_capacity: bool = False,
+        mail_delivery: bool = False,
+    ) -> tuple[bool, str, int, int]:
         """Grant one item into its persisted Stage3 inventory container.
 
         - equipment -> 9..64
@@ -14151,39 +14293,37 @@ class CharacterRepository:
         - material/quest/... -> their PVF-mapped bands
         - guild medal -> list36 slots 0..48
         - guardian gem -> list36 slots 49..97
-        - permanent Main materials/consumables merge by template ID; a PVF
-          limit of 1 falls back to 1000, while an explicit higher cap is
-          preserved. Timed instances stay separate so each keeps its own
-          grant-time expiration.
+        - items follow their PVF stack limit. Timed mail items can merge
+          when the absolute expiration and the standard instance fields match.
         - free slots are filled in ascending order within each band
         - 调用方显式 ``slot_start/slot_end`` 时不改序（测试/定点入包）
-        Returns assigned slot or -1.
+        Returns the assigned slot (or -1) and the quantity delivered.
         """
         self._ensure_schema()
         cid = int(character_id)
         iid = int(item_id) & 0xFFFFFFFF
-        remaining = max(0, int(count))
+        requested = remaining = max(0, int(count))
         if iid <= 0 or remaining <= 0:
-            return True, "noop", -1
+            return True, "noop", -1, 0
 
         # 账号级小晶体：固定槽 354..359，不写 character_items
         if is_cube_fragment(iid) and (list_type is None or int(list_type) == 0):
             aid = self.get_account_id_for_character(cid)
             if aid is None:
-                return False, "cube_no_account", -1
+                return False, "cube_no_account", -1, 0
             ok, note, slot, final = self.add_cube_fragment(int(aid), iid, remaining)
             if not ok:
-                return False, note, -1
-            return True, f"cube_account {note} +{remaining}", int(slot)
+                return False, note, -1, 0
+            return True, f"cube_account {note} +{remaining}", int(slot), requested
 
         if is_account_soul(iid) and (list_type is None or int(list_type) == 0):
             aid = self.get_account_id_for_character(cid)
             if aid is None:
-                return False, "soul_no_account", -1
+                return False, "soul_no_account", -1, 0
             ok, note, slot, _final = self.add_account_soul(int(aid), iid, remaining)
             if not ok:
-                return False, note, -1
-            return True, "soul_account %s +%d" % (note, remaining), int(slot)
+                return False, note, -1, 0
+            return True, "soul_account %s +%d" % (note, remaining), int(slot), requested
 
         # Item 42 is the PVF Life Token reward; item 1 is only the fixed
         # Stage3 projection. Neither identity may become a persisted bag row,
@@ -14195,7 +14335,7 @@ class CharacterRepository:
                 reason="inventory_grant",
                 source_id=iid,
             )
-            return ok, note, REVIVE_COIN_WALLET_ITEM_ID if ok else -1
+            return ok, note, (REVIVE_COIN_WALLET_ITEM_ID if ok else -1), (requested if ok else 0)
 
         if metadata is None:
             meta = resolve_item_metadata(iid)
@@ -14206,11 +14346,11 @@ class CharacterRepository:
             return False, "item_metadata_unavailable item=%d kind=%s" % (
                 iid,
                 getattr(metadata, "item_kind", "missing"),
-            ), -1
+            ), -1, 0
         else:
             meta = metadata
         if meta.item_kind == "unknown":
-            return False, "item_metadata_unavailable item=%d kind=unknown" % iid, -1
+            return False, "item_metadata_unavailable item=%d kind=unknown" % iid, -1, 0
 
         # Premium contracts are account timers.  Route every generic reward
         # source through the same PVF-backed classifier so drops, quests, GM
@@ -14219,10 +14359,10 @@ class CharacterRepository:
         if activation is not None and activation.kind == SYSTEM_REWARD_PREMIUM:
             aid = self.get_account_id_for_character(cid)
             if aid is None:
-                return False, "premium_no_account item=%d" % iid, -1
+                return False, "premium_no_account item=%d" % iid, -1, 0
             duration = int(activation.duration_seconds_per_item) * remaining
             if duration <= 0 or duration > 0x7FFFFFFFFFFFFFFF:
-                return False, "premium_duration_overflow item=%d" % iid, -1
+                return False, "premium_duration_overflow item=%d" % iid, -1, 0
             now_unix = int(time.time())
             try:
                 with self.open() as conn:
@@ -14234,7 +14374,7 @@ class CharacterRepository:
                         (cid, int(aid)),
                     ).fetchone()
                     if owner is None:
-                        return False, "character_account_mismatch", -1
+                        return False, "character_account_mismatch", -1, 0
                     timer = self._extend_account_premium_tx(
                         conn,
                         account_id=int(aid),
@@ -14252,12 +14392,12 @@ class CharacterRepository:
                             int(timer["remaining_seconds"]),
                             int(timer["end_time"]),
                         )
-                    ), VIRTUAL_GRANT_SLOT
+                    ), VIRTUAL_GRANT_SLOT, requested
             except Exception as exc:
                 return False, "premium_activation_error:%s:%s" % (
                     type(exc).__name__,
                     exc,
-                ), -1
+                ), -1, 0
 
         is_pet = bool(meta.is_pet_inventory_item)
         is_avatar = bool(meta.is_avatar) and not is_pet
@@ -14270,11 +14410,11 @@ class CharacterRepository:
             return False, (
                 "guild_item_container_mismatch item=%d list=%d expect=%d"
                 % (iid, lt, native_list_type)
-            ), -1
+            ), -1, 0
         if lt == self.INVENTORY_LIST_GUILD_MEDAL and not bool(
             meta.is_guild_medal_inventory_item
         ):
-            return False, "guild_container_item_mismatch item=%d" % iid, -1
+            return False, "guild_container_item_mismatch item=%d" % iid, -1, 0
         kind = "avatar" if is_avatar else meta.db_item_kind()
         is_equipment = bool(meta.is_equipment) or kind == "equipment"
         stack_limit = int(meta.effective_stack_limit)
@@ -14289,7 +14429,7 @@ class CharacterRepository:
             if expire_time is None
             else max(0, int(expire_time)) & 0xFFFFFFFF
         )
-        if expire > 0:
+        if expire > 0 and not mail_delivery:
             # A future grant of the same template has a different lifetime.
             # Merging would make one row silently inherit the wrong deadline.
             allows_merge = False
@@ -14320,7 +14460,7 @@ class CharacterRepository:
                 return False, (
                     "guild_item_slot_range_mismatch item=%d range=%d-%d expect=%d-%d"
                     % (iid, start, end, guild_range[0], guild_range[1])
-                ), -1
+                ), -1, 0
             slot_ranges: list[tuple[int, int]] = [(start, end)]
         elif is_avatar and lt == self.INVENTORY_LIST_AVATAR:
             expansion = self.get_container_list_param(
@@ -14353,7 +14493,7 @@ class CharacterRepository:
                 (cid,),
             ).fetchone()
             if parent is None:
-                return False, "character_missing", -1
+                return False, "character_missing", -1, 0
 
             if require_full_capacity:
                 allowed_slots = {
@@ -14365,7 +14505,7 @@ class CharacterRepository:
                 rows_by_slot: dict[int, sqlite3.Row] = {}
                 for range_start, range_end in slot_ranges:
                     rows = conn.execute(
-                        "SELECT slot_index, item_template_id, stack_count "
+                        "SELECT slot_index, item_template_id, stack_count, extra_json "
                         "FROM character_items WHERE character_id = ? AND list_type = ? "
                         "AND slot_index >= ? AND slot_index <= ?",
                         (cid, lt, int(range_start), int(range_end)),
@@ -14377,7 +14517,8 @@ class CharacterRepository:
                 if allows_merge:
                     for slot in sorted(allowed_slots):
                         row = rows_by_slot.get(slot)
-                        if row is None or int(row[1] or 0) != iid:
+                        if (row is None or int(row[1] or 0) != iid
+                                or '"monster_card_upgrade"' in str(row[3] or "")):
                             continue
                         current = max(0, int(row[2] or 0))
                         room = required if stack_limit == 0 else max(0, stack_limit - current)
@@ -14395,20 +14536,35 @@ class CharacterRepository:
                 else:
                     has_capacity = free_slots >= required
                 if not has_capacity:
-                    return False, "container_full", -1
+                    return False, "container_full", -1, 0
 
             # 1) 按区间优先序合并同模板堆叠（先快捷后背包）。
             if allows_merge:
                 for r0, r1 in slot_ranges:
                     if remaining <= 0:
                         break
-                    existing_rows = conn.execute(
+                    matching = (
                         "SELECT item_uid, slot_index, stack_count FROM character_items "
                         "WHERE character_id = ? AND list_type = ? AND item_template_id = ? "
                         "AND slot_index >= ? AND slot_index <= ? "
-                        "ORDER BY slot_index",
-                        (cid, lt, iid, int(r0), int(r1)),
-                    ).fetchall()
+                        "AND instr(COALESCE(extra_json, ''), '\"monster_card_upgrade\"') = 0 "
+                    )
+                    parameters = (cid, lt, iid, int(r0), int(r1))
+                    if mail_delivery:
+                        matching += (
+                            "AND owner_scope='character' AND owner_id=? AND item_kind=? "
+                            "AND expire_time=? AND seal_flag=? AND durability=? "
+                            "AND option_value=0 AND marker_16=0 "
+                            "AND sort_lock_flag=0 AND equipment_lock_id=0 "
+                            "AND (instance_value=stack_count OR (? AND instance_value=0)) "
+                            "AND pet_serial_or_handle=CASE WHEN ? THEN stack_count ELSE 0 END "
+                            "AND COALESCE(extra_json, '{}')='{}' "
+                        )
+                        parameters += (
+                            cid, kind, expire, grant_seal_flag, 0 if is_pet else durability,
+                            is_pet, bool(is_pet and meta.is_creature_consumable),
+                        )
+                    existing_rows = conn.execute(matching + "ORDER BY slot_index", parameters).fetchall()
                     for uid, slot, cur_count in existing_rows:
                         if remaining <= 0:
                             break
@@ -14419,7 +14575,7 @@ class CharacterRepository:
                         if stack_limit > 0:
                             capacity = max(0, stack_limit - cur)
                         else:
-                            capacity = remaining
+                            capacity = max(0, 0xFFFFFFFF - cur) if mail_delivery else remaining
                         if capacity <= 0:
                             continue
                         add = min(remaining, capacity)
@@ -14501,24 +14657,27 @@ class CharacterRepository:
                     if free is not None:
                         break
                 if free is None:
+                    if mail_delivery and first_slot < 0:
+                        return False, "container_full", -1, 0
                     range_note = "+".join(f"{a}-{b}" for a, b in slot_ranges)
                     if require_full_capacity:
                         conn.rollback()
-                        return False, "container_full", -1
+                        return False, "container_full", -1, 0
                     if first_slot >= 0:
                         notes.append(f"bag_full remain={remaining}")
                         # Partial success: caller should mail leftover remain=N.
-                        return True, ";".join(notes), first_slot
+                        return True, ";".join(notes), first_slot, requested - remaining
                     return (
                         False,
                         f"bag_full range={range_note} remain={remaining}",
                         -1,
+                        0,
                     )
 
                 if allows_merge and stack_limit > 0:
                     put = min(remaining, stack_limit)
                 elif allows_merge:
-                    put = remaining
+                    put = min(remaining, 0xFFFFFFFF) if mail_delivery else remaining
                 else:
                     put = 1
                 put = max(1, int(put))
@@ -14576,7 +14735,7 @@ class CharacterRepository:
                     f"dura={durability} expire={expire} iv={instance_store} band={free_band}"
                 )
 
-        return True, ";".join(notes) if notes else "noop", first_slot
+        return True, ";".join(notes) if notes else "noop", first_slot, requested
 
     def upsert_titlebook_item(
         self,
@@ -17142,6 +17301,7 @@ class CharacterRepository:
                 "WHERE character_id = ? AND list_type = ? "
                 "AND slot_index >= 0 AND slot_index < ? "
                 "AND item_template_id = ? AND expire_time = ? "
+                "AND instr(COALESCE(extra_json, ''), '\"monster_card_upgrade\"') = 0 "
                 "ORDER BY slot_index, item_uid",
                 (
                     int(character_id),
@@ -17158,7 +17318,9 @@ class CharacterRepository:
                 "stack_count, expire_time FROM account_cargo_items "
                 "WHERE account_id = ? AND slot_index >= 0 AND slot_index < ? "
                 "AND item_template_id = ? "
-                "AND expire_time = ? ORDER BY slot_index, item_uid",
+                "AND expire_time = ? "
+                "AND instr(COALESCE(extra_json, ''), '\"monster_card_upgrade\"') = 0 "
+                "ORDER BY slot_index, item_uid",
                 (
                     int(account_id),
                     capacity,
@@ -17373,6 +17535,7 @@ class CharacterRepository:
                         and dst_lt == self.INVENTORY_LIST_PERSONAL_CARGO
                         and bool(meta_src.is_stackable)
                         and bool(meta_src.allows_stack_merge)
+                        and '"monster_card_upgrade"' not in str(src.get("extra_json") or "")
                     ):
                         merged_count, merged_slot = (
                             self._merge_stack_into_cross_container_tx(
@@ -17482,6 +17645,8 @@ class CharacterRepository:
                     dst_id == src_id
                     and not is_equipment
                     and bool(meta_src.allows_stack_merge)
+                    and '"monster_card_upgrade"' not in str(src.get("extra_json") or "")
+                    and '"monster_card_upgrade"' not in str(dst.get("extra_json") or "")
                     and int(src.get("expire_time") or 0) == int(dst.get("expire_time") or 0)
                 )
                 if same_stack:
@@ -17928,6 +18093,7 @@ class CharacterRepository:
                         and dst_lt == ac
                         and bool(meta_src.is_stackable)
                         and bool(meta_src.allows_stack_merge)
+                        and '"monster_card_upgrade"' not in str(src.get("extra_json") or "")
                     ):
                         merged_count, merged_slot = (
                             self._merge_stack_into_cross_container_tx(
@@ -18003,6 +18169,8 @@ class CharacterRepository:
                     dst_id == src_id
                     and not is_equipment
                     and bool(meta_src.allows_stack_merge)
+                    and '"monster_card_upgrade"' not in str(src.get("extra_json") or "")
+                    and '"monster_card_upgrade"' not in str(dst.get("extra_json") or "")
                     and int(src.get("expire_time") or 0)
                     == int(dst.get("expire_time") or 0)
                 )
@@ -22319,6 +22487,13 @@ class CharacterRepository:
                     FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS character_license_dungeon_entries (
+                    character_id INTEGER PRIMARY KEY,
+                    day_number INTEGER NOT NULL,
+                    entries INTEGER NOT NULL CHECK (entries > 0),
+                    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS account_special_dungeon_selector_progress (
                     account_id INTEGER NOT NULL,
                     progress_key INTEGER NOT NULL CHECK (
@@ -22540,7 +22715,7 @@ class CharacterRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_character_daily_quest_completions_day
                     ON character_daily_quest_completions(character_id, completed_on);
-                
+
                 CREATE TABLE IF NOT EXISTS character_container_state (
                     character_id INTEGER NOT NULL,
                     list_type INTEGER NOT NULL,
@@ -22584,6 +22759,39 @@ class CharacterRepository:
                     ON character_items(owner_scope, owner_id, list_type, slot_index);
                 CREATE INDEX IF NOT EXISTS idx_character_items_template
                     ON character_items(item_template_id);
+
+                CREATE TABLE IF NOT EXISTS character_collectbox_selection (
+                    character_id INTEGER PRIMARY KEY REFERENCES characters(character_id) ON DELETE CASCADE,
+                    box_id INTEGER NOT NULL CHECK (box_id > 0)
+                );
+                CREATE TABLE IF NOT EXISTS character_collectbox_items (
+                    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+                    box_id INTEGER NOT NULL CHECK (box_id > 0),
+                    item_id INTEGER NOT NULL CHECK (item_id > 0),
+                    item_snapshot TEXT NOT NULL,
+                    PRIMARY KEY (character_id, box_id, item_id)
+                );
+                CREATE TABLE IF NOT EXISTS character_collectbox_expiry (
+                    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+                    box_id INTEGER NOT NULL CHECK (box_id > 0),
+                    expires_at INTEGER NOT NULL CHECK (expires_at > 0),
+                    PRIMARY KEY (character_id, box_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS character_buff_registration_pages (
+                    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+                    page INTEGER NOT NULL CHECK (page IN (1, 2)),
+                    skill INTEGER NOT NULL CHECK (skill > 0),
+                    PRIMARY KEY (character_id, page)
+                );
+                CREATE TABLE IF NOT EXISTS character_buff_registration_slots (
+                    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+                    skill INTEGER NOT NULL CHECK (skill > 0),
+                    slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 26),
+                    item_token TEXT NOT NULL,
+                    item_id INTEGER NOT NULL CHECK (item_id > 0),
+                    PRIMARY KEY (character_id, skill, slot)
+                );
 
                 -- Aiken dynamic part-set records. Equipment instances reference
                 -- set_record_id through extra_json.customability and entry108 +106.

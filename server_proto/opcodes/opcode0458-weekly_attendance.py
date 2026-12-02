@@ -55,7 +55,17 @@ def handle(server, body: bytes, *, session=None):
 
     try:
         action = Action(command)
-        status, packets, note = settle_request(server, session, action, week)
+        if action == Action.STATUS:
+            status, packets, note = settle_request(server, session, action, week)
+        else:
+            from game.player_exchange import service_for
+
+            exchange = service_for(server)
+            with exchange.lock:
+                exchange.prune()
+                if exchange.busy(exchange.owned(session)):
+                    raise AttendanceError("交易期间无法签到或领取奖励。")
+                status, packets, note = settle_request(server, session, action, week)
     except AttendanceError as exc:
         return [server._codec_response(1, OPCODE, b"\x00\x02")], f"C1/0458 WEEKLY_ATTENDANCE {exc}"
     except (ValueError, sqlite3.Error) as exc:

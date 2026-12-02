@@ -198,8 +198,24 @@ class NormalPartyRuns:
                 self._advance(run,cycle)
 
     def _commit_prepared(self, run, cycle):
+        members = self._members(run)
+        if cycle.kind == 'entry':
+            from game.chain_loader import load_chain
+
+            license_dungeon = load_chain('helper-dungeon_license_boss.py')
+            limit = license_dungeon.license_dungeon_entry_limit(run.dungeon_id)
+            if limit is not None:
+                try:
+                    if not license_dungeon.record_license_dungeon_entries(
+                        self.server._repo(), tuple(m.character_id for m in members), limit
+                    ):
+                        self._cancel(run, 'license_dungeon_entry_limit')
+                        return
+                except Exception as exc:
+                    self._cancel(run, 'license_dungeon_entry_error=%s' % type(exc).__name__)
+                    return
         cycle.committed = True
-        for member in self._members(run):
+        for member in members:
             self._queue(member, 'stage', run, cycle)
 
     def _advance(self,run,cycle):
@@ -582,6 +598,8 @@ class NormalPartyRuns:
                 logger('[PartyRun] cid=%s action=restore_town dungeon=%s reason=%s' %
                        (m.character_id,run.dungeon_id,run.failure))
             if valid and (getattr(s,'in_dungeon_run',False) or getattr(s,'in_dungeon_select',False)):
+                if run.failure.startswith('license_dungeon_entry_') and not run.cancel_attempts.get(c):
+                    client.sendall(self.server._codec_response(1, 0x10, b'\x00\x13\x00'))
                 packets,_ = self.server._handle_back_2_village_0084(b'',session=s)
                 for p in packets:client.sendall(p)
         finally:
@@ -612,6 +630,20 @@ class NormalPartyRuns:
             # local loading only for self (or no character). Using the leader
             # here sends followers down the remote-character update branch.
             return self._member(run,session).slot
+
+    def result_context(self, session):
+        with self._metadata():
+            run = self._current(session)
+            if run is None or not self._valid(run):
+                return None
+            members = self._members(run)
+            member = next((row for row in members if row.session is session), None)
+            if member is None or not self._scene(run, member):
+                return None
+            keys = frozenset(row.character_id & 0xFFFF for row in members)
+            if 0 in keys or len(keys) != len(members):
+                return None
+            return run.ticket.run_id, keys
 
     def bind_room(self,session):
         with self._metadata():
@@ -712,6 +744,11 @@ def map_actor_index_for(server,session,default=0):
 def bind_room(server,session):
     s=_service(server)
     return s.bind_room(session) if s else None
+
+def result_context_for(server, session):
+    service = _service(server)
+    return service.result_context(session) if service is not None else None
+
 
 def room_definition_for(server,session,x,y,room):
     s=_service(server)

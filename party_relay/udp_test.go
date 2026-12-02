@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,10 +38,7 @@ func udpHarness(t *testing.T,limits ...udpIngressLimits) *serviceHarness {
 }
 func productTestEdge(t *testing.T, h *serviceHarness, g sessionGrant, actor uint32) (*edgeClient, *net.UDPConn) {
 	t.Helper()
-	scratch := os.Getenv("TEMP")
-	if !filepath.IsAbs(scratch) || strings.ToUpper(filepath.VolumeName(scratch)) != "E:" {
-		t.Fatal("test artifacts require absolute E scratch")
-	}
+	scratch := t.TempDir()
 	cert := filepath.Join(scratch, "udp-test-ca-"+randomHex(8)+".pem")
 	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: h.http.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)

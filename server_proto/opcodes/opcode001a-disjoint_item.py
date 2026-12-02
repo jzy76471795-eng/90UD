@@ -63,6 +63,7 @@ from game.character.disjoint_repository import (
     apply_disjoint_batch,
 )
 from game.character.inventory_item_view import InventoryItemView
+from game.character.inventory_sort_lock_ui import build_main_inventory_lock_restore_packets
 from game.character.item_metadata import (
     resolve_item_metadata,
 )
@@ -882,6 +883,7 @@ class DisjointItem001AService:
         pkt_d_post, mode_d_post = self._emit(0, 0x000D, body_d)
         packets.append(pkt_d_post)
         notes.append("000D_post/%s entries=%d" % (mode_d_post, len(items)))
+        self._append_lock_restore(packets, notes, repo, int(cid))
 
         challenge_packets, challenge_note = self._daily_challenge_progress(
             repo,
@@ -891,6 +893,19 @@ class DisjointItem001AService:
         notes.append(challenge_note)
 
         return packets, "; ".join(notes)
+
+    def _append_lock_restore(
+        self, packets: list[bytes], notes: list[str], repo: Any, character_id: int,
+    ) -> None:
+        try:
+            restore, note = build_main_inventory_lock_restore_packets(
+                self.server, repo, character_id=character_id,
+            )
+        except Exception as exc:
+            note = "lock_restore_failed=%s:%s" % (type(exc).__name__, exc)
+        else:
+            packets.extend(restore)
+        notes.append(note)
 
     @staticmethod
     def _batch_window_seconds() -> float:
@@ -1384,6 +1399,7 @@ class DisjointItem001AService:
         packet_post, mode_post = self._emit(0, 0x000D, body_d)
         packets.append(packet_post)
         notes.append("000D_post/%s entries=%d" % (mode_post, len(items)))
+        self._append_lock_restore(packets, notes, repo, int(cid))
 
         challenge_packets, challenge_note = self._daily_challenge_progress(
             repo,

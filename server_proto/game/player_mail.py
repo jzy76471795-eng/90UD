@@ -275,81 +275,75 @@ def enrich_rows(conn, rows):
 
 
 def restore_item(conn, repo, cid, saved, meta):
-    """Preserve the complete instance; never turn equipment into a GM grant."""
+    """Return the number delivered from a player attachment's original instance."""
     row = dict(saved)
-    count = int(row['stack_count'])
-    if row['item_kind'] == 'stackable':
-        excluded = {'item_uid', 'owner_scope', 'owner_id', 'character_id', 'slot_index', 'created_at', 'updated_at', 'stack_count', 'instance_value'}
-        for value in conn.execute("SELECT * FROM character_items WHERE owner_scope='character' AND owner_id=? AND character_id=? AND list_type=0 AND item_template_id=? ORDER BY slot_index", (cid, cid, row['item_template_id'])).fetchall():
+    requested = remaining = int(row['stack_count'])
+    if requested <= 0 or (row['item_kind'] != 'stackable' and requested != 1):
+        raise MailError('附件实例数量无效。')
+    limit = int(meta.effective_stack_limit or 0xffffffff)
+    if row['item_kind'] == 'stackable' and meta.allows_stack_merge:
+        excluded = {
+            'item_uid', 'owner_scope', 'owner_id', 'character_id', 'slot_index',
+            'created_at', 'updated_at', 'stack_count', 'instance_value',
+        }
+        for value in conn.execute(
+            "SELECT * FROM character_items WHERE owner_scope='character' "
+            "AND owner_id=? AND character_id=? AND list_type=0 AND item_template_id=? ORDER BY slot_index",
+            (cid, cid, row['item_template_id']),
+        ):
             existing = dict(value)
             if any(existing.get(k) != v for k, v in row.items() if k not in excluded):
                 continue
-            room = max(0, int(meta.effective_stack_limit or 0xffffffff) - existing['stack_count'])
-            moved = min(count, room)
+            moved = min(remaining, max(0, limit - existing['stack_count']))
             if moved:
                 total = existing['stack_count'] + moved
-                conn.execute('UPDATE character_items SET stack_count=?,instance_value=?,updated_at=CURRENT_TIMESTAMP WHERE item_uid=?', (total, total, existing['item_uid']))
-                count -= moved
-            if not count:
-                return
-        row.update(stack_count=count, instance_value=count)
-    slot = repo._find_free_main_slot_for_item(conn, cid, row['item_template_id'])
-    if slot is None:
-        raise MailError('背包空间不足，附件仍保留在邮件中。')
-    columns = {r[1] for r in conn.execute('PRAGMA table_info(character_items)')}
+                conn.execute(
+                    'UPDATE character_items SET stack_count=?,instance_value=?,updated_at=CURRENT_TIMESTAMP WHERE item_uid=?',
+                    (total, total, existing['item_uid']),
+                )
+                remaining -= moved
+            if remaining == 0:
+                return requested
+
+    columns = {column[1] for column in conn.execute('PRAGMA table_info(character_items)')}
     if set(row) != columns:
         raise MailError('物品存档结构已变化，请先完成附件兼容。')
     row.pop('item_uid')
-    row.update(owner_scope='character', owner_id=cid, character_id=cid, list_type=0, slot_index=slot)
+    row.update(owner_scope='character', owner_id=cid, character_id=cid, list_type=0)
     names = list(row)
     # Only names confirmed by PRAGMA above become SQL identifiers.
-    conn.execute('INSERT INTO character_items (' + ','.join('"' + n + '"' for n in names) + ') VALUES (' + ','.join('?' for _ in names) + ')', [row[n] for n in names])
+    statement = (
+        'INSERT INTO character_items (' + ','.join('"' + n + '"' for n in names)
+        + ') VALUES (' + ','.join('?' for _ in names) + ')'
+    )
+    while remaining:
+        slot = repo._find_free_main_slot_for_item(conn, cid, row['item_template_id'])
+        if slot is None:
+            break
+        count = min(remaining, limit) if row['item_kind'] == 'stackable' else 1
+        row['slot_index'] = slot
+        if row['item_kind'] == 'stackable':
+            row.update(stack_count=count, instance_value=count)
+        conn.execute(statement, [row[name] for name in names])
+        remaining -= count
+    return requested - remaining
 
 
-def claim_requested(server, session, conn, ids, packets):
-    """Claim player escrow under the mailbox's existing outer transaction."""
-    if not has_schema(conn):
-        return set()
-    from game.native_mailbox import identity, metadata, store_for
-    from game.mail_store import stamp
-    cid = identity(server, session, conn)
-    handled, touched, item_changed = set(), set(), False
-    for wire in ids:
-        if wire >= ITEM_ID_BASE:
-            part = conn.execute('SELECT * FROM gmkit_mail_items WHERE id=?', (wire - ITEM_ID_BASE,)).fetchone()
-            if part is None:
-                continue  # shared mailbox owner validation rejects missing IDs
-            mid, selected = part['mail_id'], [dict(part)]
-        else:
-            mid = wire
-            selected = [dict(r) for r in conn.execute('SELECT * FROM gmkit_mail_items WHERE mail_id=? ORDER BY position', (mid,))]
-        player = conn.execute('SELECT p.*,m.character_id,m.gold,m.status FROM gmkit_player_mails p JOIN gmkit_mails m ON m.id=p.mail_id WHERE p.mail_id=?', (mid,)).fetchone()
-        if player is None:
-            continue
-        if player['character_id'] != cid or player['status'] not in ('pending', 'claimed'):
-            raise MailError('邮件不属于当前角色或已删除。')
-        handled.add(wire)
-        if player['status'] == 'claimed':
-            continue  # Replays must not rewrite the original claim receipt.
-        touched.add(mid)
-        for part in selected:
-            if part['status'] == 'claimed':
-                continue
-            saved = conn.execute('SELECT item_json FROM gmkit_player_mail_items WHERE attachment_id=?', (part['id'],)).fetchone()
-            if saved is None:
-                raise MailError('附件实例缺失，未发放替代物品。')
-            restore_item(conn, server._repo(), cid, json.loads(saved[0]), metadata(part['item_id']))
-            conn.execute("UPDATE gmkit_mail_items SET status='claimed',claimed_at=? WHERE id=?", (stamp(), part['id']))
-            item_changed = True
-        if wire < ITEM_ID_BASE and not player['gold_claimed']:
-            result, _, _ = server.gm_currency_commands.add_gold({'amount': int(player['gold'])}, session)
-            packets.extend(result)
-            conn.execute('UPDATE gmkit_player_mails SET gold_claimed=1 WHERE mail_id=?', (mid,))
-    for mid in touched:
-        if not conn.execute("SELECT 1 FROM gmkit_mail_items WHERE mail_id=? AND status='pending'", (mid,)).fetchone() and conn.execute('SELECT gold_claimed FROM gmkit_player_mails WHERE mail_id=?', (mid,)).fetchone()[0]:
-            conn.execute("UPDATE gmkit_mails SET status='claimed',claimed_at=? WHERE id=?", (stamp(), mid))
-        conn.execute('INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,2) ON CONFLICT(mail_id) DO UPDATE SET read_state=2', (mid,))
-        store_for(server).audit('mail.player.claim', f'角色#{cid}领取玩家邮件#{mid}', str(cid), conn=conn)
-    if item_changed:
-        packets.extend(inventory_packets(server, session))
-    return handled
+def restore_attachment(conn, repo, cid, part, meta):
+    stored = conn.execute(
+        'SELECT item_json FROM gmkit_player_mail_items WHERE attachment_id=?', (part['id'],),
+    ).fetchone()
+    if stored is None:
+        raise MailError('附件实例缺失，未发放替代物品。')
+    saved = json.loads(stored[0])
+    quantity = int(part['quantity'])
+    if int(saved['stack_count']) != quantity or int(saved['item_template_id']) != part['item_id']:
+        raise MailError('附件实例与邮件数量或道具不符。')
+    moved = restore_item(conn, repo, cid, saved, meta)
+    if 0 < moved < quantity:
+        saved.update(stack_count=quantity - moved, instance_value=quantity - moved)
+        conn.execute(
+            'UPDATE gmkit_player_mail_items SET item_json=? WHERE attachment_id=?',
+            (json.dumps(saved, ensure_ascii=False, separators=(',', ':')), part['id']),
+        )
+    return moved

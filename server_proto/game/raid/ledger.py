@@ -5,10 +5,33 @@ This module does not choose alternative tickets, reset times, or loot rolls.
 """
 from pathlib import Path
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from time import time
 import hashlib
 import json
 
-from game.quest.adventure_season1 import record_raid_clear
+from game.quest.adventure_season1 import record_raid_clear, record_raid_fate_award
+
+
+FATE = 10304529
+FATE_WEEKLY_LIMIT = 2500
+FATE_PARTY_REWARDS = {("anton", 0): 30, ("anton", 1): 45, ("luke", 0): 100}
+_BEIJING = timezone(timedelta(hours=8))
+
+
+def fate_party_reward(entitlement):
+    from game.character.adventure_raid_shop import enabled
+
+    if entitlement.kind == 1 and enabled():
+        return FATE_PARTY_REWARDS.get((entitlement.family, entitlement.phase), 0)
+    return 0
+
+
+def reward_inventory_lists(entitlement, plan):
+    lists = {item.list_type for item in plan.items}
+    if fate_party_reward(entitlement):
+        lists.add(0)
+    return sorted(lists)
 
 
 class LedgerError(ValueError):
@@ -52,6 +75,12 @@ class RaidLedger:
                          'PRIMARY KEY(instance_id,character_id))')
             conn.execute('CREATE INDEX IF NOT EXISTS raid_character_clear_period '
                          'ON raid_character_clears(character_id,family,week_key,day_key)')
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS raid_fate_weekly ("
+                "account_id INTEGER NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE, "
+                "week_start TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 2500), "
+                "PRIMARY KEY(account_id, week_start))"
+            )
             from .ticket_refunds import schema
             schema(conn)
             from .reward_checkpoints import schema as checkpoint_schema
@@ -248,7 +277,42 @@ class RaidLedger:
                 if not ok:
                     raise LedgerError('reward grant failed: ' + str(note))
             conn.execute('INSERT INTO raid_reward_receipts(instance_id,phase,kind,character_id,account_id,plan_sha256) VALUES(?,?,?,?,?,?)', (instance_id, phase, kind, character_id, account_id, fingerprint))
+            fate = sum(count for item_id, count in items if item_id == 10304529)
+            if fate > 0:
+                record_raid_fate_award(conn, account_id, f"{instance_id}:{phase}:{kind}:{character_id}", fate)
         return True
+
+    def _grant_fate(self, conn, entitlement, character_id, account_id, reward_key):
+        quantity = fate_party_reward(entitlement)
+        if not quantity:
+            return
+        now = time()
+        day = (datetime.fromtimestamp(now, _BEIJING) - timedelta(hours=6)).date()
+        week_start = (day - timedelta(days=(day.weekday() - 3) % 7)).isoformat()
+        row = conn.execute(
+            "SELECT quantity FROM raid_fate_weekly WHERE account_id=? AND week_start=?",
+            (account_id, week_start),
+        ).fetchone()
+        used = row[0] if row else 0
+        granted = min(quantity, FATE_WEEKLY_LIMIT - used)
+        if not granted:
+            return
+        from game.character.adventure_raid_shop import fate_metadata
+
+        meta = fate_metadata()
+        if meta is None:
+            raise LedgerError("raid Fate reward item is unavailable")
+        ok, note, _ = self.repo.grant_inventory_item(
+            character_id, FATE, granted, metadata=meta, require_full_capacity=True,
+        )
+        if not ok:
+            raise LedgerError("reward grant failed: " + str(note))
+        conn.execute(
+            "INSERT INTO raid_fate_weekly(account_id,week_start,quantity) VALUES(?,?,?) "
+            "ON CONFLICT(account_id,week_start) DO UPDATE SET quantity=excluded.quantity",
+            (account_id, week_start, used + granted),
+        )
+        record_raid_fate_award(conn, account_id, reward_key, granted, now=now)
 
     def grant_entitlement(self, entitlement, plan, resolver):
         from .runtime import RewardEntitlement
@@ -302,6 +366,12 @@ class RaidLedger:
                     if not ok:
                         raise LedgerError('reward grant failed: ' + str(note))
                 if daily is not None:mark_granted(conn,daily[0],entitlement.instance_id,entitlement.completed_at)
+                reward_key = ":".join(map(str, key))
+                fate = sum(item.quantity for item in plan.items if item.item_id == FATE)
+                if fate:
+                    record_raid_fate_award(conn, aid, reward_key, fate)
+                else:
+                    self._grant_fate(conn, entitlement, cid, aid, reward_key)
             conn.execute('INSERT INTO raid_reward_receipts(instance_id,phase,kind,character_id,account_id,plan_sha256) VALUES(?,?,?,?,?,?)',
                          key + (aid, fingerprint))
             from .reward_checkpoints import complete_claim

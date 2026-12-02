@@ -91,6 +91,8 @@ def pack_dungeon_levelup_userinfo1_refresh(
             prefer_live_db=True,
         )
         skills, skill_note = _load_skill_page(repo, character)
+        from game.character.collectbox_buff_panel import preserve_dungeon_skill_projection
+        skills = preserve_dungeon_skill_projection(repo, session, cid, skills)
         quest_snapshot = load_chain(
             "helper-quest_completion_snapshot.py"
         ).load_finished_quest_snapshot(repo, cid)
@@ -106,6 +108,7 @@ def pack_dungeon_levelup_userinfo1_refresh(
             finished_quest_ids=quest_snapshot.finished_quest_ids,
             adventure_group_level=adventure_level,
             guild_membership_active=guild_active,
+            collection_repo=repo,
         )
         if not body or body[0] != 1:
             raise ValueError("USERINFO1 subtype1 body validation failed")

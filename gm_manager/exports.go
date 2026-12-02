@@ -58,7 +58,7 @@ func exportRows(name string, header []string, rows [][]string) (string, error) {
 	return path, nil
 }
 func (r *recordsUI) export() {
-	path, err := exportRows("游戏记录本页", []string{"时间", "类型", "账号", "角色", "方向", "数量或内容", "地图或副本", "通关时间", "结果"}, r.model.rows)
+	path, err := exportRows("游戏记录本页", []string{"时间", "类型", "账号", "角色", "方向", "数量或内容", "副本或来源", "进出图耗时", "结果"}, r.model.rows)
 	if err != nil {
 		r.detail.SetText(err.Error())
 		return
@@ -73,4 +73,10 @@ func (a *operationLogUI) export() {
 	}
 	a.detail.SetText("本页已导出：\r\n" + path)
 }
-func (r *recordsUI) queryFirst() { r.pageNumber = 1; r.query() }
+func (r *recordsUI) queryFirst() {
+	if r.syncingFilters {
+		return
+	}
+	r.pageNumber = 1
+	r.query()
+}

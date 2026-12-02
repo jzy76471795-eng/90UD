@@ -119,7 +119,9 @@ def apply_new_character_contract(
         ex_equip_slot_state=default_unlocks.EX_EQUIP_ALL_OPEN_STATE,
     )
     _require(bool(unlock_ok), "default_unlock_failed %r" % unlock_result)
-    finished = {int(quest_id) for quest_id, _flag in repo.list_finished_quests(cid)}
+    from game.quest.achievement_refresh import finished_quest_access_rows
+
+    finished = {int(quest_id) for quest_id, _flag in finished_quest_access_rows(repo, cid)}
     missing_quests = sorted(set(quest_ids) - finished)
     _require(not missing_quests, "default_unlock_missing quests=%r" % missing_quests)
     refreshed = _find_character(repo, cid)

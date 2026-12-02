@@ -219,6 +219,7 @@ class GmProfessionControlCommands:
                     finished_quest_ids=quest_snapshot.finished_quest_ids,
                     adventure_group_level=adventure_group_level,
                     guild_membership_active=guild_membership_active,
+                    collection_repo=repo,
                 ),
             ),
         ]

@@ -14,7 +14,7 @@ Wire notes (Stage3 live + S4A12)：
 - 账号金库 list_type=12（账户级，全角色共享 account_cargo_items）：
   - 与个人金库同 wire（C1/0013）；规则对齐 list2
   - 成功后刷 S0/000D list12（selection_key + gold + entries）
-- 快捷栏互换：Main list0 内 swap
+- 快捷栏与消耗品：兼容同款合堆，其他 Main list0 拖动沿用互换
 - 公会背包 internal list36：勋章页 0..48、守护珠页 49..97；
   全量刷新走 S0/000D discriminator 39，勋章穿戴位为 list3/slot31
 """
@@ -29,6 +29,7 @@ from game.character.enchant_by_bead import parse_enchant_state
 from game.character.inventory_equipment_lock_ui import (
     build_equipment_lock_restore_packets,
 )
+from game.character.inventory_sort_repository import try_merge_consumable_stacks
 from game.character.inventory_sort_lock_ui import (
     build_inventory_sort_lock_restore_packets,
 )
@@ -136,7 +137,7 @@ def build_move_itemspace_ack_ok(
     return (
         bytes([0x01, int(source_list_type) & 0xFF])
         + struct.pack("<h", int(source_slot))
-        + struct.pack("<i", int(move_value32) & 0xFFFFFFFF)
+        + struct.pack("<I", int(move_value32) & 0xFFFFFFFF)
         + bytes([int(destination_list_type) & 0xFF])
         + struct.pack("<h", int(destination_slot))
     )
@@ -495,18 +496,33 @@ class MoveItemspace0013Service:
                 or (source_list_type == 3 and destination_list_type in (1, 7))
             ):
                 source_value = resolve_mileage_inventory_item(source_value)
-            ok, note, result = repo.try_move_itemspace(
-                int(cid),
-                source_list_type=source_list_type,
-                source_slot=int(parsed["source_slot"]),
-                source_instance_value=source_value,
-                move_count=int(parsed["move_count"]),
-                destination_list_type=int(parsed["destination_list_type"]),
-                destination_slot=int(parsed["destination_slot"]),
-                job=int(job),
-                level=int(level),
-                equipment_level_reduction=equip_level_reduction,
-            )
+            source_slot = int(parsed["source_slot"])
+            destination_slot = int(parsed["destination_slot"])
+            move_count = int(parsed["move_count"])
+            merged = None
+            if source_list_type == destination_list_type == 0:
+                merged = try_merge_consumable_stacks(
+                    repo,
+                    int(cid),
+                    source_slot=source_slot,
+                    destination_slot=destination_slot,
+                    source_item_id=source_value & 0xFFFFFFFF,
+                    move_count=move_count,
+                )
+            if merged is None:
+                merged = repo.try_move_itemspace(
+                    int(cid),
+                    source_list_type=source_list_type,
+                    source_slot=source_slot,
+                    source_instance_value=source_value,
+                    move_count=move_count,
+                    destination_list_type=destination_list_type,
+                    destination_slot=destination_slot,
+                    job=int(job),
+                    level=int(level),
+                    equipment_level_reduction=equip_level_reduction,
+                )
+            ok, note, result = merged
         else:
             ok, note, result = False, title_transition_note, {}
 

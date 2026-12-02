@@ -147,6 +147,18 @@ func directCredit(ctx context.Context, tx *sql.Tx, t directTarget, currency stri
 	return map[string]any{"account_id": t.account, "character_id": t.character, "currency": currency, "amount": amount, "balance_before": before, "balance_after": after}, err
 }
 
+// directBanAccount writes the account-only rule and its legacy login mirror.
+func directBanAccount(ctx context.Context, tx *sql.Tx, account int, reason string) error {
+	stamp := gameStamp()
+	if _, err := tx.ExecContext(ctx, "INSERT INTO gmkit_ban_rules(kind,value,account_id,reason,created_at,expires_at,revoked_at) VALUES('account',?,?,?,?,NULL,NULL) ON CONFLICT(kind,value) DO UPDATE SET account_id=excluded.account_id,reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL,revoked_at=NULL", strconv.Itoa(account), account, reason, stamp); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO gmkit_bans(account_id,reason,created_at,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(account_id) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL", account, reason, stamp); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body adminapi.Action) {
 	switch body.Name {
 	case "currency.credit", "mail.send", "account.ban", "account.unban":
@@ -253,10 +265,7 @@ func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body admi
 				if len([]rune(reason)) > 300 {
 					return nil, fail(400, "invalid_reason", "封禁原因最多300字")
 				}
-				if _, err = tx.ExecContext(r.Context(), "INSERT INTO gmkit_ban_rules(kind,value,account_id,reason,created_at,expires_at,revoked_at) VALUES('account',?,?,?,?,NULL,NULL) ON CONFLICT(kind,value) DO UPDATE SET account_id=excluded.account_id,reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL,revoked_at=NULL", strconv.Itoa(target.account), target.account, reason, gameStamp()); err != nil {
-					return nil, err
-				}
-				if _, err = tx.ExecContext(r.Context(), "INSERT INTO gmkit_bans(account_id,reason,created_at,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(account_id) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL", target.account, reason, gameStamp()); err != nil {
+				if err := directBanAccount(r.Context(), tx, target.account, reason); err != nil {
 					return nil, err
 				}
 				results = append(results, map[string]any{"account_id": target.account, "banned": true})

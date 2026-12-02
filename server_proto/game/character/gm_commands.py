@@ -150,7 +150,7 @@ class GmItemControlCommands:
             result["total"],
         )
 
-    def grant_item(self, params: dict[str, Any], session: Any):
+    def grant_item(self, params: dict[str, Any], session: Any, *, mail_delivery: bool = False):
         if not isinstance(params, dict) or not set(params).issubset({"item_id", "count"}):
             raise ControlApiError("INVALID_PARAMS", "invalid inventory.grant_item parameters", status=400)
         if "item_id" not in params:
@@ -160,11 +160,12 @@ class GmItemControlCommands:
             count = int(params.get("count", 1))
         except (TypeError, ValueError):
             raise ControlApiError("INVALID_PARAMS", "item_id and count must be integers", status=400)
-        if item_id <= 0 or not 1 <= count <= GM_GRANT_COUNT_MAX:
+        limit = 0xFFFFFFFF if mail_delivery else GM_GRANT_COUNT_MAX
+        if item_id <= 0 or not 1 <= count <= limit:
             raise ControlApiError(
                 "INVALID_PARAMS",
                 "item_id must be positive and count must be between 1 and %d"
-                % GM_GRANT_COUNT_MAX,
+                % limit,
                 status=400,
             )
         character_id = self._character_id(session)
@@ -174,6 +175,7 @@ class GmItemControlCommands:
             character_id=character_id,
             item_id=item_id,
             count=count,
+            mail_delivery=mail_delivery,
         )
         if not ok:
             code = "INVENTORY_FULL" if note == "container_full" else "ITEM_GRANT_FAILED"
@@ -191,8 +193,16 @@ class GmItemControlCommands:
             result["changed_slots"] = []
             return [packet], result, "GM item grant %s" % note
 
-        list_type = int(result["list_type"])
-        changed_slots = {int(value) for value in result["changed_slots"]}
+        if mail_delivery:
+            return [], result, "GM item grant %s" % note
+
+        packets = self.inventory_grant_packets(session, result["list_type"], set(result["changed_slots"]))
+        result["packet_flow"] = ["S0/000E", "S0/000D"]
+        return packets, result, "GM item grant %s" % note
+
+    def inventory_grant_packets(self, session, list_type: int, changed_slots: set[int]) -> list[bytes]:
+        repo = self.server._repo()
+        character_id = self._character_id(session)
         now_unix = int(time.time())
         rows = repo.list_inventory_items(character_id, list_type=list_type, now_unix=now_unix)
         all_items = [InventoryItemView(row) for row in rows]
@@ -233,8 +243,7 @@ class GmItemControlCommands:
             self.server._codec_response(0, 0x000E, update),
             self.server._codec_response(0, 0x000D, full),
         ]
-        result["packet_flow"] = ["S0/000E", "S0/000D"]
-        return packets, result, "GM item grant %s" % note
+        return packets
 
     @staticmethod
     def _section_for_slot(list_type: int, slot_index: int) -> str | None:

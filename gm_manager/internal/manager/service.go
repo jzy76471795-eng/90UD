@@ -181,6 +181,8 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /manage/v1/announcements", s.sendAnnouncement)
 	mux.HandleFunc("GET /manage/v1/audit", s.audit)
 	mux.HandleFunc("GET /manage/v1/records", s.records)
+	mux.HandleFunc("GET /manage/v1/player-reports", s.playerReports)
+	mux.HandleFunc("POST /manage/v1/player-reports/{id}/review", s.reviewPlayerReport)
 	mux.HandleFunc("GET /manage/v1/records/cleanup", s.previewRecordCleanup)
 	mux.HandleFunc("POST /manage/v1/records/cleanup", s.cleanRecords)
 	mux.HandleFunc("POST /manage/v1/actions", s.action)
@@ -313,10 +315,10 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	var memory runtime.MemStats
 	runtime.ReadMemStats(&memory)
 	hostname, _ := os.Hostname()
-	result := adminapi.Status{Version: adminapi.Version, Language: "go", OS: runtime.GOOS + "/" + runtime.GOARCH, Hostname: hostname, UptimeSeconds: int64(time.Since(s.started).Seconds()), MemoryBytes: memory.Alloc, Goroutines: runtime.NumGoroutine(), PID: os.Getpid(), ServerRoot: s.config.ServerRoot, Database: s.config.GameDatabase, DatabaseState: "unconfigured", GameState: "unknown", Ports: []adminapi.Port{}, CheckedAt: time.Now().UTC(), Capabilities: []string{"status", "config", "codes", "audit", "accounts.query", "characters.query", "records.query"}}
+	result := adminapi.Status{Version: adminapi.Version, Language: "go", OS: runtime.GOOS + "/" + runtime.GOARCH, Hostname: hostname, UptimeSeconds: int64(time.Since(s.started).Seconds()), MemoryBytes: memory.Alloc, Goroutines: runtime.NumGoroutine(), PID: os.Getpid(), ServerRoot: s.config.ServerRoot, Database: s.config.GameDatabase, DatabaseState: "unconfigured", GameState: "unknown", Ports: []adminapi.Port{}, CheckedAt: time.Now().UTC(), Capabilities: []string{"status", "config", "codes", "audit", "accounts.query", "characters.query", "records.query", "player_reports.query"}}
 	if s.config.DirectDatabase {
 		result.WriteMode = "direct_sqlite"
-		result.Capabilities = append(result.Capabilities, "database.direct", "currency.credit", "mail.send", "account.ban", "account.unban", "codes.game_database", "records.cleanup")
+		result.Capabilities = append(result.Capabilities, "database.direct", "currency.credit", "mail.send", "account.ban", "account.unban", "codes.game_database", "records.cleanup", "player_reports.review")
 	}
 	if s.config.GameDatabase != "" {
 		db, err := s.reader.open()

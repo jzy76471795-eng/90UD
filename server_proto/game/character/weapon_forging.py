@@ -12,6 +12,7 @@ from pvf import pvf_runtime
 
 
 WEAPON_FORGING_PVF_PATH = "etc/upgrade_separate.etc"
+PORTABLE_FORGING_FURNACE = 490008445
 FORGING_LEVEL_KEY = "forging_level"
 _LOCK = threading.RLock()
 _CONFIG: "WeaponForgingConfig | None" = None
@@ -36,6 +37,22 @@ def _numbers(text: str) -> list[float]:
 
 def _positive_int(value: float) -> int:
     return max(0, int(math.floor(float(value))))
+
+
+def portable_furnace_equipment_range(metadata: Any) -> tuple[int, int] | None:
+    if (metadata.item_id != PORTABLE_FORGING_FURNACE or not metadata.is_stackable
+            or metadata.action_type != "[portable genuine damage upgrade upgrede]"
+            or metadata.action_values):
+        return None
+    try:
+        body = _section(pvf_runtime.read_text(metadata.source_path), "check usable itemlevel")
+    except (OSError, KeyError, ValueError):
+        return None
+    values = body.split()
+    if len(values) != 2 or any(re.fullmatch(r"[0-9]{1,3}", value) is None for value in values):
+        return None
+    minimum, maximum = map(int, values)
+    return (minimum, maximum) if 0 < minimum <= maximum else None
 
 
 def parse_anti_evil_upgrade(

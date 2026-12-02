@@ -4,10 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"modernc.org/sqlite"
@@ -49,121 +49,127 @@ func init() {
 
 type recordSQLSource struct{ query, note string }
 
-var recordSQLFields = []string{"stamp", "kind", "account", "character", "direction", "content", "place", "result", "name", "code", "points", "item_id", "quantity", "reward_json", "clear_ms", "source_order", "sort_key", "variant"}
+var recordSQLFields = []string{
+	"stamp", "kind", "account", "account_id", "character", "character_id", "direction",
+	"content", "place", "result", "peer", "peer_account_id", "peer_character_id",
+	"clear_ms", "source_order", "sort_key",
+}
 
 func recordSource(from, note string, order int, fields map[string]string) recordSQLSource {
-	defaults := map[string]string{"stamp": "''", "kind": "''", "account": "''", "character": "''", "direction": "''", "content": "''", "place": "''", "result": "''", "name": "''", "code": "''", "points": "0", "item_id": "0", "quantity": "0", "reward_json": "''", "clear_ms": "0", "source_order": fmt.Sprint(order), "sort_key": "''", "variant": "0"}
-	for k, v := range fields {
-		defaults[k] = v
+	defaults := map[string]string{
+		"account_id": "0", "character_id": "0", "peer_account_id": "0", "peer_character_id": "0",
+		"clear_ms": "0", "source_order": strconv.Itoa(order), "sort_key": "0",
+	}
+	for key, value := range fields {
+		defaults[key] = value
 	}
 	columns := make([]string, 0, len(recordSQLFields))
 	for _, name := range recordSQLFields {
-		columns = append(columns, defaults[name]+" AS "+name)
+		expression, ok := defaults[name]
+		if !ok {
+			expression = "''"
+		}
+		columns = append(columns, expression+" AS "+name)
 	}
 	return recordSQLSource{query: "SELECT " + strings.Join(columns, ",") + " FROM " + from, note: note}
 }
+
 func recordText(expression string) string { return "gm_record_text_v1(" + expression + ")" }
+
+func mailRecordSources(ctx context.Context, db *sql.DB) []recordSQLSource {
+	columns := sqlColumns(ctx, db, "gmkit_mails")
+	if !columns["id"] {
+		return nil
+	}
+	peer := "'发件方未记录'"
+	attached := "'邮件编号 #'||m.id"
+	if columns["gold"] {
+		attached += "||CASE WHEN m.gold>0 THEN printf(' / %d 金币',m.gold) ELSE '' END"
+	}
+	if columns["item_id"] && columns["quantity"] {
+		attached += "||CASE WHEN m.item_id>0 AND m.quantity>0 THEN printf(' / 物品 %d × %d',m.item_id,m.quantity) ELSE '' END"
+	}
+	if sqlColumns(ctx, db, "gmkit_mail_items")["mail_id"] {
+		attached += "||CASE WHEN EXISTS(SELECT 1 FROM gmkit_mail_items i WHERE i.mail_id=m.id) THEN printf(' / %d 个物品附件',(SELECT count(*) FROM gmkit_mail_items i WHERE i.mail_id=m.id)) ELSE '' END"
+	}
+	status := `CASE m.status WHEN 'pending' THEN '待领取' WHEN 'unread' THEN '未读'
+		WHEN 'claimed' THEN '已领取' WHEN 'deleted' THEN '已删除' ELSE ` + recordText("m.status") + " END"
+	if columns["claimed_at"] {
+		status += "||CASE WHEN m.status='claimed' AND COALESCE(m.claimed_at,'')<>'' THEN ' / 领取时间 '||m.claimed_at ELSE '' END"
+	}
+	from := "gmkit_mails m LEFT JOIN characters c ON c.character_id=m.character_id LEFT JOIN accounts a ON a.account_id=c.account_id"
+	hasSender := sqlColumns(ctx, db, "gmkit_player_mails")["mail_id"]
+	if hasSender {
+		from += " LEFT JOIN gmkit_player_mails pm ON pm.mail_id=m.id LEFT JOIN characters sender ON sender.character_id=pm.sender_character_id"
+		peer = "CASE WHEN pm.mail_id IS NULL THEN '发件方未记录' ELSE " + recordText("pm.sender_name") + " END"
+	}
+	content := recordText("m.title") + "||' / '||" + recordText("m.body")
+	receive := map[string]string{
+		"stamp": "m.created_at", "kind": "'邮件收发'", "account": recordText("a.m_id"),
+		"account_id": "COALESCE(c.account_id,0)", "character": recordText("c.name"), "character_id": "m.character_id",
+		"direction": "'接收'", "content": content, "peer": peer, "place": attached, "result": status, "sort_key": "m.id",
+	}
+	note := "邮件发送与收件状态"
+	if hasSender {
+		receive["peer_account_id"], receive["peer_character_id"] = "COALESCE(sender.account_id,0)", "COALESCE(pm.sender_character_id,0)"
+	}
+	sources := []recordSQLSource{recordSource(from, note, 0, receive)}
+	if hasSender {
+		send := map[string]string{
+			"stamp": "m.created_at", "kind": "'邮件收发'", "account": recordText("a.m_id"),
+			"account_id": "COALESCE(sender.account_id,0)", "character": recordText("pm.sender_name"), "character_id": "pm.sender_character_id",
+			"direction": "'发送'", "content": content, "peer": recordText("c.name"), "peer_account_id": "COALESCE(c.account_id,0)",
+			"peer_character_id": "m.character_id", "place": attached, "result": status, "sort_key": "m.id",
+		}
+		from := "gmkit_player_mails pm JOIN gmkit_mails m ON m.id=pm.mail_id LEFT JOIN characters sender ON sender.character_id=pm.sender_character_id LEFT JOIN accounts a ON a.account_id=sender.account_id LEFT JOIN characters c ON c.character_id=m.character_id"
+		sources = append(sources, recordSource(from, note, 1, send))
+	}
+	return sources
+}
+
 func (s *Service) recordSources(ctx context.Context, db *sql.DB, kind string) ([]recordSQLSource, error) {
 	var sources []recordSQLSource
-	has := func(table, column string) bool { return sqlColumns(ctx, db, table)[column] }
-	account, character := recordText("a.m_id"), recordText("c.name")
-	extras := []struct {
-		kind, table string
-		order       int
-	}{{"best", "character_dungeon_best_times", 0}, {"raid", "gmkit_raid_ledger", 1}, {"item", "item_audit_log", 2}, {"revive", "account_revive_coin_ledger", 3}}
-	for _, extra := range extras {
-		if kind != extra.kind && kind != "all" {
-			continue
-		}
-		if len(sqlColumns(ctx, db, extra.table)) == 0 {
-			continue
-		}
-		fields := map[string]string{"stamp": "r.created_at", "account": account, "character": character}
-		var from string
-		switch extra.kind {
-		case "best":
-			from = "character_dungeon_best_times r JOIN characters c ON c.character_id=r.character_id JOIN accounts a ON a.account_id=c.account_id"
-			fields["stamp"] = "r.updated_at"
-			fields["kind"] = "'副本最佳成绩'"
-			fields["place"] = "printf('副本ID %d / 难度 %d',r.dungeon_id,r.difficulty)"
-			fields["content"] = "printf('%d毫秒',r.best_time_ms)"
-			fields["result"] = "'当前最佳成绩，非完整通关历史'"
-			fields["clear_ms"] = "r.best_time_ms"
-			fields["sort_key"] = "printf('%020d:%020d:%020d',r.character_id,r.dungeon_id,r.difficulty)"
-		case "raid":
-			from = "gmkit_raid_ledger r LEFT JOIN characters c ON c.character_id=r.character_id LEFT JOIN accounts a ON a.account_id=r.account_id"
-			fields["kind"] = "'团本凭据'"
-			fields["place"] = recordText("r.family") + "||' / '||" + recordText("r.instance_id")
-			fields["content"] = recordText("r.event_name") + "||'；'||" + recordText("r.payload_json")
-			fields["result"] = "'原业务已提交凭据'"
-			fields["sort_key"] = "printf('%020d',r.id)"
-		case "item":
-			from = "item_audit_log r LEFT JOIN characters c ON c.character_id=r.character_id LEFT JOIN accounts a ON a.account_id=CASE WHEN r.owner_scope='account' THEN r.owner_id ELSE c.account_id END"
-			fields["kind"] = "'物品变动'"
-			fields["direction"] = "CASE WHEN r.delta_stack_count<0 THEN '支出' ELSE '收入' END"
-			fields["content"] = "printf('%s；物品%d，数量%+d；%s'," + recordText("r.action_name") + ",r.item_template_id,r.delta_stack_count," + recordText("r.payload_json") + ")"
-			fields["result"] = "'原业务记录'"
-			fields["sort_key"] = "printf('%020d',r.audit_id)"
-		case "revive":
-			from = "account_revive_coin_ledger r LEFT JOIN characters c ON c.character_id=r.character_id LEFT JOIN accounts a ON a.account_id=r.account_id"
-			fields["kind"] = "'复活币流水'"
-			fields["direction"] = "CASE WHEN r.delta<0 THEN '支出' ELSE '收入' END"
-			fields["content"] = "printf('%s；%+d（%d → %d）'," + recordText("r.reason") + ",r.delta,r.balance_before,r.balance_after)"
-			fields["result"] = "'已提交'"
-			fields["sort_key"] = "printf('%020d',r.ledger_id)"
-		}
-		sources = append(sources, recordSource(from, extra.table, extra.order, fields))
-	}
+	account := recordText("a.m_id")
 	if kind == "all" || kind == "mail" {
-		if has("gmkit_mails", "id") {
-			sources = append(sources, recordSource("gmkit_mails m LEFT JOIN characters c ON c.character_id=m.character_id LEFT JOIN accounts a ON a.account_id=c.account_id", "gmkit_mails（当前邮件状态）", 4, map[string]string{"stamp": "m.created_at", "kind": "'邮件收发'", "account": account, "character": character, "direction": "'发送'", "content": recordText("m.title") + "||'：'||" + recordText("m.body"), "result": "'邮件记录状态：'||" + recordText("m.status"), "sort_key": "printf('%020d',m.id)"}))
-		} else if kind == "mail" {
-			return nil, fail(501, "record_not_collected", "游戏库没有邮件记录表")
-		}
+		sources = append(sources, mailRecordSources(ctx, db)...)
 	}
-	if kind == "all" || kind == "cera" || kind == "token" {
-		if has("gmkit_cera_ledger", "id") {
-			for variant, currency := range []string{"cera", "token"} {
-				if kind != "all" && kind != currency {
-					continue
-				}
-				title, before, after, delta := "点卷进出", "r.cera_before", "r.cera_after", "r.cera_delta"
-				if currency == "token" {
-					title, before, after, delta = "代币进出", "r.token_before", "r.token_after", "r.token_delta"
-				}
-				from := "gmkit_cera_ledger r LEFT JOIN accounts a ON a.account_id=r.account_id WHERE " + delta + "!=0"
-				sources = append(sources, recordSource(from, "gmkit_cera_ledger（实际余额变动）", 5, map[string]string{"stamp": "r.created_at", "kind": "'" + title + "'", "account": account, "direction": "CASE WHEN " + delta + "<0 THEN '支出' ELSE '收入' END", "content": "printf('%+d（%d → %d）'," + delta + "," + before + "," + after + ")", "result": "'已提交；角色与消费原因未知'", "sort_key": "printf('%020d',r.id)", "variant": fmt.Sprint(variant)}))
-			}
-		} else if kind == "cera" || kind == "token" {
-			return nil, fail(501, "record_not_collected", "游戏库未采集币种余额流水")
-		}
+	if (kind == "all" || kind == "cera") && sqlColumns(ctx, db, "gmkit_cera_ledger")["id"] {
+		from := "gmkit_cera_ledger r LEFT JOIN accounts a ON a.account_id=r.account_id WHERE r.cera_delta<>0"
+		sources = append(sources, recordSource(from, "点券实际余额变动", 2, map[string]string{
+			"stamp": "r.created_at", "kind": "'点券进出'", "account": account, "account_id": "r.account_id",
+			"direction": "CASE WHEN r.cera_delta<0 THEN '支出' ELSE '收入' END",
+			"content":   "printf('%+d（%d → %d）',r.cera_delta,r.cera_before,r.cera_after)", "result": "'余额已变动'", "sort_key": "r.id",
+		}))
 	}
-	if kind == "all" || kind == "gold" {
-		if len(sqlColumns(ctx, db, "manager_gold_ledger")) > 0 {
-			sources = append(sources, recordSource("manager_gold_ledger r LEFT JOIN accounts a ON a.account_id=r.account_id LEFT JOIN characters c ON c.character_id=r.character_id", "角色钱包余额流水（采集启用后）", 6, map[string]string{"stamp": "r.created_at", "kind": "'金币进出'", "account": account, "character": character, "direction": "CASE WHEN r.delta<0 THEN '支出' ELSE '收入' END", "content": "printf('%+d（%d → %d）',r.delta,r.balance_before,r.balance_after)", "result": "'实际角色钱包余额变动；场景未知'", "sort_key": "printf('%020d',r.id)"}))
+	if (kind == "all" || kind == "scene") && sqlColumns(ctx, db, "supervision_dungeon_runs")["id"] {
+		exitVerified := "0"
+		if sqlColumns(ctx, db, "supervision_dungeon_runs")["exit_verified"] {
+			exitVerified = "r.exit_verified"
 		}
-		if has("gmkit_value_credits", "request_id") {
-			from := "gmkit_value_credits r LEFT JOIN accounts a ON a.account_id=r.account_id LEFT JOIN characters c ON c.character_id=r.character_id WHERE r.currency='gold'"
-			if len(sqlColumns(ctx, db, "manager_record_coverage")) > 0 {
-				from += " AND r.rowid<=(SELECT baseline_id FROM manager_record_coverage WHERE kind='gold')"
-			}
-			sources = append(sources, recordSource(from, "gmkit_value_credits（仅GM追加，非全部金币收支）", 7, map[string]string{"stamp": "r.created_at", "kind": "'金币进出'", "account": account, "character": character, "direction": "'收入'", "content": "printf('GM追加 %+d（%d → %d）',r.amount,r.balance_before,r.balance_after)", "result": "'仅GM追加凭据'", "sort_key": "printf('%020d',r.rowid)"}))
-		} else if kind == "gold" {
-			return nil, fail(501, "record_not_collected", "游戏库没有可核对的金币追加凭据")
-		}
+		difficulty := "CASE r.difficulty WHEN 0 THEN '普通' WHEN 1 THEN '冒险' WHEN 2 THEN '勇士' WHEN 3 THEN '王者' WHEN 4 THEN '地狱' ELSE printf('难度 %d',r.difficulty) END"
+		from := "supervision_dungeon_runs r LEFT JOIN accounts a ON a.account_id=r.account_id"
+		sources = append(sources, recordSource(from, "刷图逐局出图记录", 3, map[string]string{
+			"stamp": "datetime(r.ended_at,'unixepoch')", "kind": "'刷图记录'", "account": account, "account_id": "r.account_id",
+			"character": recordText("r.character_name"), "character_id": "r.character_id",
+			"place":    recordText("r.dungeon_name") + "||' / '||" + difficulty,
+			"content":  "printf('房间 %d / 地图 ID %d',r.rooms,r.dungeon_id)",
+			"result":   "CASE WHEN r.cleared=0 THEN '未通关' WHEN " + exitVerified + "=1 THEN '已通关' ELSE '通关未核验' END",
+			"clear_ms": "CASE WHEN " + exitVerified + "=1 THEN r.duration_ms ELSE 0 END", "sort_key": "r.id",
+		}))
 	}
-	if kind == "all" || kind == "cdk" {
-		if !has("gmkit_redemptions", "id") {
-			return nil, fail(501, "record_not_collected", "游戏库没有CDK兑换记录")
-		}
-		rewards := "''"
-		if has("gmkit_cdks", "rewards_json") {
-			rewards = "COALESCE(d.rewards_json,'')"
-		}
-		sources = append(sources, recordSource("gmkit_redemptions r LEFT JOIN accounts a ON a.account_id=r.account_id LEFT JOIN characters c ON c.character_id=r.character_id JOIN gmkit_cdks d ON d.id=r.cdk_id", "gmkit_redemptions", 8, map[string]string{"stamp": "r.created_at", "kind": "'CDK兑换'", "account": account, "character": character, "name": recordText("d.name"), "code": recordText("d.code"), "points": "d.points", "item_id": "d.item_id", "quantity": "d.quantity", "reward_json": rewards, "content": recordText("d.name") + "||' / '||" + recordText("d.code"), "result": "'兑换凭据存在；显示奖励方案，分项发放状态需另核对'", "sort_key": "printf('%020d',r.id)"}))
+	if (kind == "all" || kind == "chat") && sqlColumns(ctx, db, "manager_chat_records")["id"] {
+		from := "manager_chat_records r LEFT JOIN accounts a ON a.account_id=r.account_id"
+		channel := `CASE r.scope WHEN 'town' THEN '城镇' WHEN 'dungeon_self' THEN '副本' WHEN 'whisper' THEN '私聊'
+			WHEN 'raid' THEN '团本' WHEN 'raid_notice' THEN '团本公告' ELSE '队伍' END`
+		sources = append(sources, recordSource(from, "新版启用后接收的游戏聊天", 4, map[string]string{
+			"stamp": "datetime(r.created_at,'unixepoch')", "kind": "'聊天记录'", "account": account, "account_id": "r.account_id",
+			"character": recordText("r.character_name"), "character_id": "r.character_id",
+			"peer": recordText("r.peer_name"), "peer_account_id": "r.peer_account_id", "peer_character_id": "r.peer_character_id",
+			"place": channel + "||printf(' / 频道 %d',r.channel_id)", "content": recordText("r.message"), "result": "'已受理'", "sort_key": "r.id",
+		}))
 	}
 	if len(sources) == 0 {
-		return nil, fail(501, "record_not_collected", "没有可核对的记录来源")
+		return nil, fail(501, "record_not_collected", "当前游戏库尚无该类记录来源")
 	}
 	return sources, nil
 }
@@ -192,12 +198,8 @@ func (s *Service) records(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "all"
 	}
-	if kind == "chat" || kind == "scene" || kind == "dungeon" {
-		writeError(w, fail(501, "record_not_collected", "现有游戏库未证明采集了此类完整记录，不能回溯或使用示例替代"), "")
-		return
-	}
 	switch kind {
-	case "all", "mail", "cera", "token", "gold", "cdk", "best", "raid", "item", "revive":
+	case "all", "mail", "cera", "scene", "chat":
 	default:
 		writeError(w, fail(400, "unknown_record", "记录类型无效"), "")
 		return
@@ -238,13 +240,18 @@ func (s *Service) records(w http.ResponseWriter, r *http.Request) {
 		where = append(where, "direction=?")
 		args = append(args, direction)
 	}
-	if account := q.Get("account"); strings.TrimSpace(account) != "" {
-		where = append(where, "gm_record_match_v1(?,account,character)=1")
-		args = append(args, account)
+	if identity := strings.TrimSpace(q.Get("account")); identity != "" {
+		if id, err := strconv.ParseInt(identity, 10, 64); err == nil && id > 0 {
+			where = append(where, "(account_id=? OR character_id=? OR peer_account_id=? OR peer_character_id=?)")
+			args = append(args, id, id, id, id)
+		} else {
+			where = append(where, "(gm_record_match_v1(?,account,character)=1 OR gm_record_match_v1(?,peer,'')=1)")
+			args = append(args, identity, identity)
+		}
 	}
 	if keyword := q.Get("keyword"); strings.TrimSpace(keyword) != "" {
-		where = append(where, "gm_record_match_v1(?,content,place)=1")
-		args = append(args, keyword)
+		where = append(where, "(gm_record_match_v1(?,content,place)=1 OR gm_record_match_v1(?,peer,result)=1)")
+		args = append(args, keyword, keyword)
 	}
 	cte := "WITH records AS (" + strings.Join(parts, " UNION ALL ") + "),filtered AS (SELECT * FROM records WHERE " + strings.Join(where, " AND ") + ") "
 	// The reader connection is opened with mode=ro. One snapshot keeps count and page consistent.
@@ -260,7 +267,7 @@ func (s *Service) records(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pageArgs := append(append([]any{}, args...), size, int64(p-1)*int64(size))
-	query := cte + "SELECT stamp,kind,account,character,direction,content,place,result,name,code,points,item_id,quantity,reward_json,clear_ms FROM filtered ORDER BY gm_record_stamp_v1(stamp) DESC,source_order ASC,sort_key DESC,variant ASC LIMIT ? OFFSET ?"
+	query := cte + "SELECT stamp,kind,account,account_id,character,character_id,direction,content,place,result,peer,clear_ms FROM filtered ORDER BY gm_record_stamp_v1(stamp) DESC,source_order ASC,sort_key DESC LIMIT ? OFFSET ?"
 	rows, err := tx.QueryContext(r.Context(), query, pageArgs...)
 	if err != nil {
 		writeError(w, recordQueryError(err), "")
@@ -269,9 +276,9 @@ func (s *Service) records(w http.ResponseWriter, r *http.Request) {
 	items := []adminapi.Record{}
 	for rows.Next() {
 		var record adminapi.Record
-		var stamp, rewardJSON string
-		var points, itemID, quantity int64
-		if err = rows.Scan(&stamp, &record.Kind, &record.Account, &record.Character, &record.Direction, &record.Content, &record.Place, &record.Result, &record.Name, &record.Code, &points, &itemID, &quantity, &rewardJSON, &record.ClearMS); err != nil {
+		var stamp string
+		if err = rows.Scan(&stamp, &record.Kind, &record.Account, &record.AccountID, &record.Character, &record.CharacterID,
+			&record.Direction, &record.Content, &record.Place, &record.Result, &record.Peer, &record.ClearMS); err != nil {
 			break
 		}
 		var ok bool
@@ -279,9 +286,6 @@ func (s *Service) records(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			err = fmt.Errorf("GM_RECORD_TIME_INVALID")
 			break
-		}
-		if record.Kind == "CDK兑换" {
-			record.Reward = recordCDKReward(points, itemID, quantity, rewardJSON)
 		}
 		items = append(items, record)
 	}
@@ -295,37 +299,4 @@ func (s *Service) records(w http.ResponseWriter, r *http.Request) {
 	}
 	page := adminapi.Page[adminapi.Record]{Items: items, Total: total, Page: p, PageSize: size, Source: strings.Join(notes, "；") + "；筛选后分页，无历史条数截断；仅覆盖已有记录"}
 	write(w, 200, adminapi.Envelope{OK: true, Data: page})
-}
-
-func recordCDKReward(points, itemID, quantity int64, rewardJSON string) *adminapi.Reward {
-	reward := &adminapi.Reward{Points: points}
-	if itemID > 0 && quantity > 0 {
-		reward.Items = []adminapi.Item{{ID: itemID, Quantity: quantity}}
-	}
-	if rewardJSON == "" || rewardJSON == "[]" {
-		return reward
-	}
-	var native []struct {
-		Kind     string `json:"kind"`
-		ItemID   int64  `json:"itemId"`
-		Quantity int64  `json:"quantity"`
-		Amount   int64  `json:"amount"`
-	}
-	if json.Unmarshal([]byte(rewardJSON), &native) != nil {
-		return nil
-	}
-	reward = &adminapi.Reward{}
-	for _, entry := range native {
-		switch entry.Kind {
-		case "points":
-			reward.Points += entry.Amount
-		case "gold":
-			reward.Gold += entry.Amount
-		case "item":
-			reward.Items = append(reward.Items, adminapi.Item{ID: entry.ItemID, Quantity: entry.Quantity})
-		default:
-			return nil
-		}
-	}
-	return reward
 }

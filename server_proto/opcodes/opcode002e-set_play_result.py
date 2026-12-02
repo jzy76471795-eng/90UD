@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import struct
 import time
 from typing import Any, Optional, Tuple
 
@@ -127,6 +128,28 @@ def _extract_client_rank_point(body: bytes) -> int:
     if len(raw) > 10:
         return int(raw[10]) & 0xFF
     return int(raw[0]) & 0xFF
+
+
+_RESULT_PLAYER = struct.Struct("<HIB")
+
+
+def _adventure_rank_point(body: bytes, player_key: int, actor_keys) -> Optional[int]:
+    if len(body) < 4 or body[0] != 0 or not 1 <= body[3] <= min(8, len(actor_keys)):
+        return None
+    # The player rows are followed by eight pairs of u32, the maximum grade,
+    # and the common part of the result tail.
+    players_end = 4 + body[3] * _RESULT_PLAYER.size
+    maximum_grade_offset = players_end + 8 * 8
+    minimum_result_size = maximum_grade_offset + 1 + 37
+    if len(body) < minimum_result_size or player_key <= 0:
+        return None
+    grades = {key: grade for key, _, grade in _RESULT_PLAYER.iter_unpack(body[4:players_end])}
+    if len(grades) != body[3] or player_key not in grades or not grades.keys() <= actor_keys:
+        return None
+    if not set(grades.values()) <= {0, *_exp.load_clear_rank_grades()}:
+        return None
+    maximum = body[maximum_grade_offset]
+    return maximum if maximum == max(grades.values()) else None
 
 
 def _cleared_hell_party(session: Any) -> bool:
@@ -577,10 +600,21 @@ class SetPlayResult002EService:
                 except Exception as exc:
                     notes.append("mirror_reward_000e err=%s" % type(exc).__name__)
 
+        adventure_rank = rank_party_run_id = None
+        if phase == 1 and getattr(session, "adventure_season1_run", None):
+            actor_key = int(getattr(session, "dungeon_player_actor_key", 0) or user_key)
+            actor_keys = frozenset((actor_key,))
+            if getattr(session, "adventure_season1_rank_only", False):
+                from game.normal_party_run import result_context_for
+
+                context = result_context_for(self.server, session)
+                rank_party_run_id, actor_keys = context if context is not None else (None, frozenset())
+            adventure_rank = _adventure_rank_point(body, actor_key, actor_keys)
         body_0022 = build_play_result_0022(
             play_time_ms=play_time_ms,
             best_time_ms=best_time_ms,
             user_key=user_key,
+            client_rank_point=adventure_rank if adventure_rank is not None else 99,
         )
         pkt, mode = self._emit(0, 0x0022, body_0022, "codec")
         packets.append(pkt)
@@ -1290,7 +1324,7 @@ class SetPlayResult002EService:
                         % (user_key, cid)
                     )
 
-        grief_tower_cleared = False
+        grief_floor_cleared = False
         if cid > 0:
             grief_floor = floor_for_dungeon("grief", dungeon_id)
             if grief_floor is not None:
@@ -1304,7 +1338,7 @@ class SetPlayResult002EService:
                         "grief",
                         grief_floor,
                     )
-                    grief_tower_cleared = grief_floor == grief_progress == 100
+                    grief_floor_cleared = grief_progress >= grief_floor
                     body_050e = build_grief_progress_050e(grief_progress)
                     packet_050e, mode_050e = self._emit(
                         0,
@@ -1403,8 +1437,10 @@ class SetPlayResult002EService:
             try:
                 if record_adventure_season1_clear(
                     self.server, session, despair_floor_cleared=despair_floor_cleared,
-                    grief_tower_cleared=grief_tower_cleared,
+                    grief_tower_cleared=grief_floor_cleared,
                     hell_party_cleared=_cleared_hell_party(session),
+                    s_rank_cleared=adventure_rank is not None and _exp.clear_rank_bonus_index(adventure_rank) >= 2,
+                    s_rank_party_run_id=rank_party_run_id,
                 ):
                     notes.append("adventure_season1_clear=1")
             except (OSError, ValueError, sqlite3.Error) as exc:

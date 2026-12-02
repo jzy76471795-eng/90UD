@@ -40,6 +40,8 @@ def build_profiles(server, member):
         record, enabled=True, backfill_from_pvf=False, repo=repo, prefer_live_db=True)
     helper = load_chain('helper-dungeon_preselect_weapon_avatar_userinfo1.py')
     skills, _ = helper._load_skill_page(repo, record)
+    from game.character.collectbox_buff_panel import project_dungeon_peer_skills
+    skills = project_dungeon_peer_skills(repo, (member.character_id, member.account_id), skills)
     quests = load_chain('helper-quest_completion_snapshot.py').load_finished_quest_snapshot(
         repo, member.character_id)
     adventure = calculate_adventure_group_for_character(repo, record)

@@ -242,8 +242,11 @@ class AcceptQuest001FService:
                 correction_note = "S0/0164 correction skip=no_ack"
             return packets, base + "; reject=already_finished; " + correction_note
 
+        from game.quest.achievement_refresh import archived_achievement_flags, is_player_achievement
+
         active_rows = repo.list_active_quests(int(cid))
         finished_rows = repo.list_finished_quests(int(cid))
+        historical = archived_achievement_flags(repo, int(cid))
         active_ids = [int(q) for _s, q, _t in active_rows]
         finished_ids = [int(q) for q, _f in finished_rows]
         finished_flags = {
@@ -259,6 +262,7 @@ class AcceptQuest001FService:
                 active_ids=active_ids,
                 finished_ids=finished_ids,
                 finished_flags=finished_flags,
+                archived_flags=historical,
                 daily_completed_ids=daily_completed_ids,
             )
             # 空可接列表也要拦：列表外（含“当前没有任何可接”）不得绕过资格门禁。
@@ -277,15 +281,18 @@ class AcceptQuest001FService:
                     )
                 return packets, base + "; reject=not_in_acceptable"
 
+        trigger_finished_ids = finished_ids
+        if historical and (qid not in historical or not is_player_achievement(meta)):
+            trigger_finished_ids = list(set(finished_ids) | historical.keys())
         init_trigger = 0
         try:
             init_trigger = int(
                 compute_quest_init_trigger(
                     qid,
                     finished_quest_ids=(
-                        [finished_id for finished_id in finished_ids if finished_id != qid]
+                        [finished_id for finished_id in trigger_finished_ids if finished_id != qid]
                         if already_finished and is_repeatable
-                        else finished_ids
+                        else trigger_finished_ids
                     ),
                 )
             ) & 0xFFFFFFFF

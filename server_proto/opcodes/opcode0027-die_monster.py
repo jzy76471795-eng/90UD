@@ -26,6 +26,7 @@ from game.raid.local_bindings import local_raid_hooks
 import os
 import random
 import sqlite3
+import time
 from contextlib import nullcontext
 from typing import Any
 
@@ -1767,6 +1768,7 @@ class DieMonster0027Service:
             except Exception as exc:
                 notes.append("premium_exp_err=%r" % (exc,))
         fatigue_burn_bonus = 0
+        guild_bonus = 0
         if base_gained > 0 and cid is not None:
             try:
                 fatigue_burn_bonus = (
@@ -1779,11 +1781,15 @@ class DieMonster0027Service:
                 )
             except Exception as exc:
                 notes.append("fatigue_burning_exp_err=%r" % (exc,))
+            guild_bonus = self.server.guild_member_list_0043._repository().dungeon_hunting_exp_bonus(
+                int(cid), int(base_gained), time.time()
+            )
         gained = min(
             0xFFFFFFFF,
             int(base_gained)
             + int(premium_exp_bonus)
-            + int(fatigue_burn_bonus),
+            + int(fatigue_burn_bonus)
+            + guild_bonus,
         )
         try:
             session.dungeon_run_kill_exp = int(
@@ -1805,7 +1811,7 @@ class DieMonster0027Service:
             pass
         notes.append(
             "kill seq=%d type=%d lv=%d weight=%.3f diff=%d base=%d "
-            "premium=%d@%d%% growth=%d neo=%d fatigue_burn=%d@%d%% gained=%d "
+            "premium=%d@%d%% growth=%d neo=%d fatigue_burn=%d@%d%% guild=%d gained=%d "
             "kill_exp=%s char_lv=%s"
             % (
                 seq_i,
@@ -1824,6 +1830,7 @@ class DieMonster0027Service:
                     if fatigue_burn_bonus > 0
                     else 0
                 ),
+                guild_bonus,
                 gained,
                 getattr(session, "dungeon_run_kill_exp", 0),
                 char_level,
@@ -2135,6 +2142,9 @@ class DieMonster0027Service:
                     except Exception:
                         pass
                 if skills:
+                    if cid is not None and getattr(session, "buff_projected_character_id", None) == cid:
+                        from game.character.collectbox_buff_panel import preserve_dungeon_skill_projection
+                        skills = preserve_dungeon_skill_projection(self.server._repo(), session, int(cid), skills)
                     with self._stage("packet_build"):
                         body_0013 = build_skillinfo_from_pvf(
                             skills,

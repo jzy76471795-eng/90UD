@@ -461,6 +461,14 @@ def _c2s_plain_wire_enabled() -> bool:
     )
 
 
+def _is_native_guild_text(opcode: int, body: bytes) -> bool:
+    if opcode not in (0x007E, 0x009A, 0x009B, 0x0155, 0x02E3, 0x02EC):
+        return False
+    from game.guild.panel import is_compact_text_request
+
+    return is_compact_text_request(opcode, body)
+
+
 def _is_native_name_body(opcode: int, body: bytes) -> bool:
     """Recognize the frozen client's length-prefixed names before codec guessing."""
     if opcode in (0x02B5, 0x0144):
@@ -481,6 +489,17 @@ def _is_native_name_body(opcode: int, body: bytes) -> bool:
             10 + len(parsed["old_name"].encode("utf-8")) + len(parsed["new_name"].encode("utf-8"))
         )
     return False
+
+
+def _is_native_mail_claim_body(body: bytes) -> bool:
+    """Recognize a stock compact attachment request before attempting codecs."""
+    from game.native_mailbox import parse_ids
+
+    try:
+        parse_ids(body)
+    except ValueError:
+        return False
+    return True
 
 
 def _s2c_plain_wire_enabled() -> bool:
@@ -3863,8 +3882,10 @@ class GameServer:
         body: bytes,
         *,
         session: GameSessionState | None = None,
+        sequence: int | None = None,
+        legacy_xor: bool = False,
     ) -> tuple[list[bytes], str]:
-        return self.monster_hit_0026.handle(body, session=session)
+        return self.monster_hit_0026.handle(body, session=session, sequence=sequence, legacy_xor=legacy_xor)
 
     def _handle_move_map_002d(
         self,
@@ -4325,6 +4346,8 @@ class GameServer:
                     pump_normal_party(self, session_state, client)
                     from game.character.daily_item_expiry import pump as pump_daily_items
                     pump_daily_items(self, session_state, client)
+                    from game.character.collectbox_expiry import pump as pump_collectbox_expiry
+                    pump_collectbox_expiry(self, session_state, client)
                     from game.quest.daily_rollover import pump as pump_daily_rollover
                     pump_daily_rollover(self, session_state, client)
                     pump_local_raid(self, session_state, client)
@@ -4471,12 +4494,23 @@ class GameServer:
                         )
                         self._log_plain_wire_packet("recv", packet)
                     elif (header.flag_or_magic == 1 and header.length == 0x0F
-                          and header.opcode in (0x0004, 0x001B, 0x01FE, 0x0578)):
+                          and header.opcode in (0x0004, 0x001B, 0x00A0, 0x0198, 0x01FE, 0x0578)):
                         # These stock writers put their u16 argument directly after
                         # the 13-byte client header on the protected Stage3 client.
                         decode = DecodeResult(True, header.codec_index,
                                               game_packet_body(packet, header),
                                               "compact u16 command body")
+                    elif (header.flag_or_magic == 1 and header.length == COMPACT_GAME_HEADER_SIZE + 3
+                          and header.opcode in (0x010B, 0x02CA, 0x02CB)):
+                        # These Stage3 lock writers send u8 list type and i16 slot.
+                        # All three bytes are in the diagnostic header's reserved view.
+                        decode = DecodeResult(True, header.codec_index,
+                                              game_packet_body(packet, header),
+                                              "compact item lock position body")
+                    elif header.flag_or_magic == 1 and header.opcode == 0x015A and header.length == 0x11:
+                        decode = DecodeResult(True, header.codec_index,
+                                              game_packet_body(packet, header),
+                                              "native compact guild gold donation")
                     else:
                         # Important Stage3 wire quirk:
                         #
@@ -4502,6 +4536,11 @@ class GameServer:
                         if (header.flag_or_magic == 1 and op in (0x0005, 0x0087, 0x0144, 0x02B5)
                                 and _is_native_name_body(op, codec_body)):
                             decode = DecodeResult(True, header.codec_index, codec_body, "native UTF-8 name body")
+                        elif header.flag_or_magic == 1 and _is_native_guild_text(op, codec_body):
+                            decode = DecodeResult(True, header.codec_index, codec_body, "native compact guild text")
+                        elif (header.flag_or_magic == 1 and op == 0x005F
+                              and _is_native_mail_claim_body(codec_body)):
+                            decode = DecodeResult(True, header.codec_index, codec_body, "native compact mail attachment body")
                         elif op == 0x001A and codec_body:
                             try:
                                 _dj = load_chain("opcode001a-disjoint_item.py")
@@ -5433,6 +5472,8 @@ class GameServer:
                                 session=session_state,
                                 create_character_userinfo_refresh_pending=create_character_userinfo_refresh_pending,
                                 charselect_0004_sent=charselect_0004_sent,
+                                packet_sequence=header.sub_or_seq,
+                                skill_packet_xor=decode.note == "idx10 fixed XOR-dword candidate",
                             )
                         except Exception as exc:
                             # A failed handler must not leak its partial output

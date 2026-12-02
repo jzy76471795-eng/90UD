@@ -1,0 +1,155 @@
+"""Start a standalone Windows game and management instance."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER = ROOT / "server_proto"
+STATE = ROOT / "instance"
+DATABASE = STATE / "game.sqlite3"
+MANAGER_CONFIG = STATE / "go-manager.json"
+SCHEMA = ROOT / "server-pack-win10" / "resources" / "schema_inventory_full.sql"
+GM_SCHEMA = SERVER / "data" / "resources" / "selfhost-gm-schema.sql"
+LOOPBACK = "127.0.0.1"
+
+
+def initialize() -> None:
+    STATE.mkdir(exist_ok=True)
+    if not DATABASE.exists():
+        with tempfile.NamedTemporaryFile(dir=STATE, suffix=".sqlite3", delete=False) as temp:
+            path = Path(temp.name)
+        try:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executescript(SCHEMA.read_text(encoding="utf-8") + GM_SCHEMA.read_text(encoding="utf-8"))
+                db.execute("INSERT INTO gmkit_config(section,value) VALUES (?,?)", (
+                    "maintenancePolicy", json.dumps({"enabled": False, "allowAccountIds": []}),
+                ))
+            sys.path.insert(0, str(SERVER))
+            from login.pvf_releases import PvfReleaseRegistry
+
+            PvfReleaseRegistry(path).initialize()
+            try:
+                path.rename(DATABASE)
+            except FileExistsError:
+                pass
+        finally:
+            path.unlink(missing_ok=True)
+    if not MANAGER_CONFIG.exists():
+        config = {
+            "listen": f"{LOOPBACK}:17890",
+            "token": secrets.token_hex(32),
+            "data_directory": str(STATE / "gm"),
+            "game_database": str(DATABASE),
+            "control_endpoint_file": str(SERVER / "log" / "control_endpoint.json"),
+            "direct_database": True,
+        }
+        try:
+            with MANAGER_CONFIG.open("x", encoding="utf-8") as file:
+                json.dump(config, file, indent=2, ensure_ascii=False)
+        except FileExistsError:
+            pass
+
+
+def wait_for_control(game: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        if game.poll() is not None:
+            raise RuntimeError(f"Game service exited with code {game.returncode}.")
+        try:
+            with socket.create_connection((LOOPBACK, 17600), timeout=1):
+                return
+        except OSError:
+            time.sleep(0.5)
+    raise RuntimeError("Game control service did not start within five minutes.")
+
+
+def stop(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pvf", type=Path, default=ROOT / "Script.pvf")
+    parser.add_argument("--init-only", action="store_true")
+    parser.add_argument("--host", type=ipaddress.IPv4Address, default=ipaddress.IPv4Address(LOOPBACK))
+    parser.add_argument("--advertise-host", type=ipaddress.IPv4Address, default=ipaddress.IPv4Address(LOOPBACK))
+    parser.add_argument("--channel-port", type=int, choices=range(1, 65536), default=7001, metavar="PORT")
+    parser.add_argument("--game-port", type=int, choices=range(1, 65536), default=10052, metavar="PORT")
+    args = parser.parse_args()
+
+    if os.name != "nt":
+        parser.error("This release requires Windows x64.")
+    if sys.version_info[:3] != (3, 12, 10) or sys.maxsize <= 2**32:
+        parser.error("Use the included CPython 3.12.10 x64.")
+    if args.init_only:
+        initialize()
+        print(f"Instance files are ready in {STATE}")
+        return
+
+    pvf = args.pvf.resolve()
+    gm_exe = ROOT / "gm_manager" / "gmserver.exe"
+    if not pvf.is_file():
+        parser.error("Supply a compatible Script.pvf with --pvf or place it beside Start-90UD.cmd.")
+    if not gm_exe.is_file():
+        parser.error("Extract the Windows release ZIP to obtain the management executable.")
+    initialize()
+    env = os.environ.copy()
+    env.update({
+        "USDOF_SERVER_HOME": str(SERVER),
+        "USDOF_REPO_ROOT": str(ROOT),
+        "USDOF_PATH_BASE": str(ROOT),
+        "USDOF_PVF_PATH": str(pvf),
+        "USDOF_ITEM_PVF": str(pvf),
+        "USDOF_SQLITE_DB": str(DATABASE),
+        "USDOF_LAUNCHER_TOKEN": secrets.token_hex(32),
+    })
+    if args.game_port != 10052:
+        env.setdefault("USDOF_CHANNELINFO_PORT_BASE", str(args.game_port))
+    command = [
+        sys.executable, "-B", "-X", "utf8", str(SERVER / "start.py"),
+        "--host", str(args.host), "--advertise-host", str(args.advertise_host),
+        "--channel-port", str(args.channel_port), "--game-port", str(args.game_port),
+        "--control-host", LOOPBACK, "--login-host", LOOPBACK,
+        "--db-path", str(DATABASE), "--game-db-userinfo",
+    ]
+    game = subprocess.Popen(command, cwd=ROOT, env=env)
+    try:
+        wait_for_control(game)
+        manager = subprocess.Popen([str(gm_exe), "-config", str(MANAGER_CONFIG)], cwd=ROOT)
+        try:
+            print("Management service is starting. Press Ctrl+C to stop both services.", flush=True)
+            while game.poll() is None and manager.poll() is None:
+                time.sleep(0.5)
+            service, code = ("Game", game.returncode) if game.returncode is not None else ("Management", manager.returncode)
+            raise RuntimeError(f"{service} service exited with code {code}.")
+        finally:
+            stop(manager)
+    finally:
+        stop(game)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        sys.exit(str(exc))

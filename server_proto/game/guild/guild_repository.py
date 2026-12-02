@@ -7,8 +7,11 @@ import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from time import time
 from typing import Iterator, Optional, Union
+from uuid import uuid4
 
+from game.guild import activity
 
 @dataclass(frozen=True)
 class GuildRecord:
@@ -29,6 +32,7 @@ class GuildMemberRecord:
     grow_type: int
     level: int
     member_role: int
+    last_active_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,14 @@ class GuildMemberList:
 
     guild: GuildRecord
     members: tuple[GuildMemberRecord, ...]
+
+
+@dataclass(frozen=True)
+class GuildContribution:
+    member_current: int = 0
+    guild_current: int = 0
+    member_total: int = 0
+    guild_total: int = 0
 
 
 @dataclass(frozen=True)
@@ -124,6 +136,44 @@ def _sqlite_blob_bytes(value: object) -> bytes:
     return str(value).encode("utf-8")
 
 
+def _record_contribution(conn, guild_id, character_id, key, mileage_key, points, now):
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS guild_contribution_credits (
+           run_id TEXT NOT NULL,
+           character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+           guild_id INTEGER NOT NULL REFERENCES guilds(guild_id) ON DELETE CASCADE,
+           points INTEGER NOT NULL, credited_at INTEGER NOT NULL, PRIMARY KEY(run_id, character_id))""",
+    )
+    added = conn.execute(
+        """INSERT INTO guild_contribution_credits VALUES (?,?,?,?,?)
+           ON CONFLICT(run_id, character_id) DO NOTHING""",
+        (key, character_id, guild_id, points, int(now)),
+    ).rowcount
+    if added:
+        activity.add_mileage(conn, guild_id, character_id, mileage_key, points, now)
+    return bool(added)
+
+
+def credit_recommended_clear(conn: sqlite3.Connection, character_id: int, run_id: str, now: float) -> int:
+    """Credit the current guild member once within the caller's clear transaction."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_members'",
+    ).fetchone() is None:
+        return 0
+    member = conn.execute(
+        """SELECT m.guild_id FROM guild_members m JOIN guilds g USING (guild_id)
+           WHERE m.character_id=?""",
+        (character_id,),
+    ).fetchone()
+    if member is None:
+        return 0
+    points = activity.contribution_rate("[proper dungeon clear]")
+    if points <= 0:
+        return 0
+    added = _record_contribution(conn, member[0], character_id, run_id, "clear:" + run_id, points, now)
+    return points if added else 0
+
+
 class GuildRepository:
     """Own the small guild table without coupling it to character internals."""
 
@@ -149,6 +199,7 @@ class GuildRepository:
             if self._schema_ready:
                 return
             with self._open() as conn:
+                activity.migrate(conn)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS guilds (
@@ -176,6 +227,24 @@ class GuildRepository:
                     CREATE INDEX IF NOT EXISTS idx_guild_members_guild_id
                     ON guild_members (guild_id, character_id)
                     """
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS guild_panel_notices (
+                       guild_id INTEGER PRIMARY KEY, message BLOB NOT NULL)"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS guild_board_posts (
+                       post_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL,
+                       author_id INTEGER NOT NULL, author_name BLOB NOT NULL,
+                       message BLOB NOT NULL, posted_at INTEGER NOT NULL)"""
+                )
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_guild_board_posts_guild
+                       ON guild_board_posts(guild_id, post_id)"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS guild_rejoin_cooldowns (
+                       character_id INTEGER PRIMARY KEY, eligible_at INTEGER NOT NULL)"""
                 )
                 conn.execute(
                     """
@@ -279,6 +348,13 @@ class GuildRepository:
             (int(character_id), int(character_id)),
         ).fetchone()
         return row is not None
+
+    @staticmethod
+    def _guild_rejoin_allowed_tx(conn, character_id: int) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM guild_rejoin_cooldowns WHERE character_id=? AND eligible_at>?",
+            (character_id, int(time())),
+        ).fetchone() is None
 
     @staticmethod
     def _permit_from_row(row: sqlite3.Row) -> GuildCreatePermit:
@@ -451,6 +527,9 @@ class GuildRepository:
             if self._character_has_guild_tx(conn, requester_id):
                 conn.rollback()
                 return None, "requester_has_guild"
+            if not self._guild_rejoin_allowed_tx(conn, requester_id):
+                conn.rollback()
+                return None, "guild_rejoin_cooldown"
 
             existing = conn.execute(
                 """
@@ -544,6 +623,12 @@ class GuildRepository:
                 return None, "approver_has_no_guild"
 
             guild_id = int(guild_row["guild_id"])
+            if guild_row["leader_character_id"] != approver_id:
+                try:
+                    self._require_guild_permission(conn, guild_id, approver_id, activity.GUILD_PERMISSION_APPROVE_JOIN)
+                except ValueError:
+                    conn.rollback()
+                    return None, "approver_permission_missing"
             application_row = conn.execute(
                 """
                 SELECT application_id, state
@@ -589,7 +674,17 @@ class GuildRepository:
             elif member_guild_row is not None:
                 conn.rollback()
                 return None, "applicant_has_guild"
+            elif not self._guild_rejoin_allowed_tx(conn, applicant_id):
+                conn.rollback()
+                return None, "guild_rejoin_cooldown"
             else:
+                capacity = activity.member_capacity(activity.active_contents(conn, guild_id, time()))
+                member_count = conn.execute(
+                    """SELECT COUNT(*) FROM guild_members m JOIN characters c USING(character_id)
+                       WHERE m.guild_id=? AND c.delete_flag=0""", (guild_id,),
+                ).fetchone()[0]
+                if member_count >= capacity:
+                    return None, "guild_at_capacity"
                 conn.execute(
                     """
                     INSERT INTO guild_members (guild_id, character_id, member_role)
@@ -936,7 +1031,8 @@ class GuildRepository:
                 """
                 SELECT m.guild_id, m.character_id, m.member_role,
                        c.name_bytes, CAST(c.name AS BLOB) AS name_blob,
-                       c.job, c.grow_type, c.level
+                       c.job, c.grow_type, c.level,
+                       CAST(strftime('%s', c.updated_at) AS INTEGER) AS last_active_at
                 FROM guild_members AS m
                 INNER JOIN characters AS c ON c.character_id = m.character_id
                 WHERE m.guild_id = ? AND c.delete_flag = 0
@@ -966,10 +1062,380 @@ class GuildRepository:
                 grow_type=int(row["grow_type"]) & 0xFF,
                 level=max(0, int(row["level"])) & 0xFFFF,
                 member_role=int(row["member_role"]) & 0xFF,
+                last_active_at=row["last_active_at"],
             )
             for row in member_rows
         )
         return GuildMemberList(guild=guild, members=members)
+
+    @staticmethod
+    def _active_membership(conn, account_id: int, character_id: int):
+        row = conn.execute(
+            """SELECT g.guild_id, g.leader_character_id, c.name_bytes, CAST(c.name AS BLOB)
+               FROM guild_members m JOIN guilds g USING (guild_id)
+               JOIN characters c ON c.character_id = m.character_id
+               WHERE m.character_id = ? AND c.account_id = ? AND c.delete_flag = 0""",
+            (character_id, account_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("active guild membership required")
+        return row
+
+    def get_guild_notice(self, guild_id: int) -> bytes:
+        with self._open() as conn:
+            row = conn.execute(
+                "SELECT message FROM guild_panel_notices WHERE guild_id = ?", (guild_id,)
+            ).fetchone()
+        return bytes(row[0]) if row is not None else b""
+
+    def get_guild_introduction(self, guild_id: int) -> bytes:
+        with self._open() as conn:
+            row = conn.execute("SELECT message FROM guild_introductions WHERE guild_id=?", (guild_id,)).fetchone()
+        return bytes(row[0]) if row is not None else b""
+
+    def get_active_guild_id(self, account_id: int, character_id: int) -> int:
+        with self._open() as conn:
+            return int(self._active_membership(conn, account_id, character_id)[0])
+
+    def record_daily_attendance(self, account_id: int, character_id: int, now: float) -> bool:
+        day = activity.game_day(now)
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            result = conn.execute(
+                """INSERT INTO guild_daily_attendance(guild_id, character_id, game_day, attended_at)
+                   SELECT g.guild_id, c.character_id, ?, ?
+                   FROM guild_members m JOIN guilds g USING(guild_id)
+                   JOIN characters c USING(character_id)
+                   WHERE c.account_id=? AND c.character_id=? AND c.delete_flag=0
+                   ON CONFLICT(guild_id, character_id, game_day) DO NOTHING""",
+                (day, int(now), account_id, character_id),
+            )
+            if not result.rowcount:
+                return False
+            guild_id = self._active_membership(conn, account_id, character_id)[0]
+            activity.add_mileage(conn, guild_id, character_id, "attendance:" + day,
+                                 activity.ATTENDANCE_MILEAGE, now)
+        return True
+
+    @staticmethod
+    def _attendance_rows(conn, guild_id: int, now: float):
+        return conn.execute(
+            """SELECT c.name FROM guild_daily_attendance a
+               JOIN guild_members m USING(guild_id, character_id)
+               JOIN characters c USING(character_id)
+               WHERE a.guild_id=? AND a.game_day=? AND c.delete_flag=0
+               ORDER BY a.attended_at, a.character_id""", (guild_id, activity.game_day(now)),
+        )
+
+    def attendance_names(self, account_id: int, character_id: int, now: float) -> tuple[str, ...]:
+        with self._open() as conn:
+            guild_id = self._active_membership(conn, account_id, character_id)[0]
+            return tuple(row[0] for row in self._attendance_rows(conn, guild_id, now))
+
+    def panel_activity(self, guild_id: int, now: float) -> activity.GuildPanelActivity:
+        with self._open() as conn, conn:
+            conn.execute("BEGIN")
+            mark = conn.execute("SELECT mark_index FROM guild_marks WHERE guild_id=?", (guild_id,)).fetchone()
+            owned = activity.active_contents(conn, guild_id, now)
+            content = tuple(
+                (kind, int(expires or 0x7FFFFFFF), 0, activity.content_catalog()[catalog_id].value)
+                for kind, catalog_id, expires in owned
+            )
+            return activity.GuildPanelActivity(
+                mark[0] if mark else 0, activity.mileage(conn, guild_id),
+                sum(1 for _ in self._attendance_rows(conn, guild_id, now)),
+                content, activity.guild_grade_rows(conn, guild_id),
+            )
+
+    def set_guild_mark(self, account_id: int, character_id: int, mark: int) -> int:
+        if not 1 <= mark <= 100:
+            raise ValueError("invalid built-in guild mark")
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            if leader_id != character_id:
+                raise ValueError("guild mark requires the guild leader")
+            conn.execute(
+                """INSERT INTO guild_marks VALUES (?,?)
+                   ON CONFLICT(guild_id) DO UPDATE SET mark_index=excluded.mark_index""", (guild_id, mark),
+            )
+        return guild_id
+
+    @staticmethod
+    def _require_guild_permission(conn, guild_id: int, character_id: int, permission: int) -> None:
+        record = conn.execute(
+            "SELECT member_role FROM guild_members WHERE guild_id=? AND character_id=?", (guild_id, character_id),
+        ).fetchone()
+        if record is None:
+            raise ValueError("active guild membership required")
+        grade = activity.stage3_guild_grade_for_member_role(record[0])
+        if not activity.guild_grade_rows(conn, guild_id)[grade][0] & permission:
+            raise ValueError("guild rank does not grant this permission")
+
+    def set_guild_grade_permissions(self, account_id: int, character_id: int, grade: int, mask: int) -> None:
+        if grade not in (2, 3, 4) or mask & ~activity.GUILD_PERMISSION_ALL:
+            raise ValueError("invalid guild grade or permission mask")
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            if leader_id != character_id:
+                raise ValueError("guild rank settings require the guild leader")
+            conn.execute(
+                """INSERT INTO guild_grade_settings(guild_id, grade, mask) VALUES (?,?,?)
+                   ON CONFLICT(guild_id, grade) DO UPDATE SET mask=excluded.mask""", (guild_id, grade, mask),
+            )
+
+    def set_guild_grade_name(self, account_id: int, character_id: int, grade: int, name: str) -> None:
+        name_bytes = name.encode("cp936")
+        if not 1 <= grade <= 4 or not 1 <= len(name_bytes) < activity.GUILD_GRADE_NAME_CAPACITY:
+            raise ValueError("invalid guild grade name")
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            if leader_id != character_id:
+                raise ValueError("guild rank settings require the guild leader")
+            conn.execute(
+                """INSERT INTO guild_grade_settings(guild_id, grade, name_bytes) VALUES (?,?,?)
+                   ON CONFLICT(guild_id, grade) DO UPDATE SET name_bytes=excluded.name_bytes""",
+                (guild_id, grade, name_bytes),
+            )
+
+    def assign_guild_grade(self, account_id: int, character_id: int, target_name: str, grade: int) -> None:
+        new_role = activity.MEMBER_ROLE_BY_GRADE.get(grade)
+        if new_role is None:
+            raise ValueError("invalid target guild grade")
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            if leader_id != character_id:
+                raise ValueError("guild rank settings require the guild leader")
+            assignment = conn.execute(
+                """UPDATE guild_members SET member_role=? WHERE guild_id=? AND character_id IN
+                   (SELECT character_id FROM characters WHERE name=? COLLATE NOCASE AND delete_flag=0)
+                   AND character_id<>?""", (new_role, guild_id, target_name, leader_id),
+            )
+            if assignment.rowcount != 1:
+                raise ValueError("guild rank target is not an eligible member")
+
+    def buy_guild_content(self, account_id: int, character_id: int, catalog_id: int, now: float) -> None:
+        offer = activity.content_catalog().get(catalog_id)
+        if offer is None or offer.kind not in (activity.CONTENT_EXP, activity.CONTENT_MEMBER_CAPACITY):
+            raise ValueError("guild content is currently unavailable")
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id = self._active_membership(conn, account_id, character_id)[0]
+            self._require_guild_permission(conn, guild_id, character_id, activity.GUILD_PERMISSION_PURCHASE_CONTENT)
+            active = activity.active_contents(conn, guild_id, now)
+            if offer.kind == activity.CONTENT_MEMBER_CAPACITY:
+                current = activity.member_capacity(active)
+                if (current, offer.value) not in ((300, 500), (500, 700), (700, 1000)):
+                    raise ValueError("guild member limits must be expanded in order")
+            elif any(row[0] == offer.kind for row in active):
+                raise ValueError("guild content is already active")
+            if activity.mileage(conn, guild_id) < offer.price:
+                raise ValueError("insufficient guild mileage")
+            expires = int(now) + offer.days * 86400 if offer.days > 0 else None
+            conn.execute(
+                """INSERT INTO guild_content_entitlements VALUES (?,?,?,?)
+                   ON CONFLICT(guild_id, kind) DO UPDATE
+                   SET catalog_id=excluded.catalog_id, expires_at=excluded.expires_at""",
+                (guild_id, offer.kind, catalog_id, expires),
+            )
+            activity.add_mileage(conn, guild_id, character_id, f"purchase:{catalog_id}:{uuid4().hex}", -offer.price, now)
+
+    def dungeon_hunting_exp_bonus(self, character_id: int, base: int, now: float) -> int:
+        with self._open() as conn:
+            entitlement = conn.execute(
+                """SELECT e.catalog_id FROM guild_content_entitlements e
+                   JOIN guild_members m USING(guild_id)
+                   WHERE m.character_id=? AND e.kind=? AND e.expires_at>?""",
+                (character_id, activity.CONTENT_EXP, int(now)),
+            ).fetchone()
+        return base * activity.content_catalog()[entitlement[0]].value // 100 if entitlement else 0
+
+    def guild_contribution_history(self, account_id: int, character_id: int):
+        with self._open() as conn:
+            guild_id, *_ = self._active_membership(conn, account_id, character_id)
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_contribution_credits'"
+            ).fetchone() is None:
+                return ()
+            return tuple(conn.execute(
+                """SELECT x.points, x.credited_at, c.name,
+                          CASE WHEN x.run_id LIKE 'donation:%' THEN ? ELSE ? END
+                   FROM guild_contribution_credits x
+                   JOIN characters c USING (character_id)
+                   JOIN guild_members m ON m.character_id=x.character_id AND m.guild_id=x.guild_id
+                   WHERE x.guild_id=? AND x.character_id=?
+                     AND x.credited_at>=CAST(strftime('%s',m.joined_at) AS INTEGER)
+                   ORDER BY x.credited_at DESC, x.run_id DESC LIMIT 50""",
+                (activity.CONTRIBUTION_GOLD_DONATION, activity.CONTRIBUTION_RECOMMENDED_CLEAR,
+                 guild_id, character_id),
+            ))
+
+    def donate_gold(self, wallets, account_id: int, character_id: int, amount: int, now: float) -> int:
+        unit = activity.contribution_rate("[guild donate]")
+        if not unit or not unit <= amount <= activity.GOLD_DONATION_DAILY_LIMIT or amount % unit:
+            raise ValueError("invalid guild gold donation")
+        day = activity.game_day(now)
+        with wallets.inventory_transaction_scope() as conn:
+            guild_id, *_ = self._active_membership(conn, account_id, character_id)
+            recorded = conn.execute(
+                """INSERT INTO guild_last_gold_donation VALUES (?, ?)
+                   ON CONFLICT(character_id) DO UPDATE SET game_day=excluded.game_day
+                   WHERE guild_last_gold_donation.game_day < excluded.game_day""",
+                (character_id, day),
+            ).rowcount
+            if not recorded:
+                raise ValueError("guild gold donation already made today")
+            ok, _, total = wallets.spend_wallet_gold(character_id, amount)
+            if not ok:
+                raise ValueError("insufficient gold for guild donation")
+            key = "donation:" + day
+            if not _record_contribution(conn, guild_id, character_id, key, key, amount // unit, now):
+                raise ValueError("guild gold donation already recorded")
+        return total
+
+    def contribution_totals(self, guild_id: int, character_id: int) -> GuildContribution:
+        month_start = activity.contribution_month_start(time())
+        with self._open() as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_contribution_credits'"
+            ).fetchone() is None:
+                return GuildContribution()
+            totals = conn.execute(
+                """SELECT SUM(CASE WHEN character_id=? AND credited_at>=MAX(?, COALESCE(joined,0))
+                                   THEN points ELSE 0 END),
+                          SUM(CASE WHEN credited_at>=? THEN points ELSE 0 END),
+                          SUM(CASE WHEN character_id=? AND credited_at>=COALESCE(joined,0)
+                                   THEN points ELSE 0 END),
+                          SUM(points)
+                   FROM guild_contribution_credits
+                   CROSS JOIN (SELECT CAST(strftime('%s',joined_at) AS INTEGER) AS joined
+                               FROM guild_members WHERE guild_id=? AND character_id=?)
+                   WHERE guild_id=?""",
+                (character_id, month_start, month_start, character_id, guild_id, character_id, guild_id),
+            ).fetchone()
+        return GuildContribution(*(max(0, min(value or 0, 0xFFFFFFFF)) for value in totals))
+
+    def set_guild_notice(self, account_id: int, character_id: int, message: bytes) -> int:
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            if leader_id != character_id:
+                self._require_guild_permission(conn, guild_id, character_id, activity.GUILD_PERMISSION_CHANGE_NOTICE)
+            conn.execute(
+                """INSERT INTO guild_panel_notices VALUES (?, ?)
+                   ON CONFLICT(guild_id) DO UPDATE SET message = excluded.message""",
+                (guild_id, message),
+            )
+        return guild_id
+
+    def set_guild_introduction(self, account_id: int, character_id: int, message: bytes) -> None:
+        if len(message.decode("utf-8").encode("cp936")) > 80:
+            raise ValueError("guild introduction exceeds native text capacity")
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            if leader_id != character_id:
+                self._require_guild_permission(conn, guild_id, character_id, activity.GUILD_PERMISSION_CHANGE_INTRODUCTION)
+            conn.execute(
+                """INSERT INTO guild_introductions VALUES (?, ?)
+                   ON CONFLICT(guild_id) DO UPDATE SET message=excluded.message""",
+                (guild_id, message),
+            )
+
+    def guild_board(self, account_id: int, character_id: int):
+        with self._open() as conn:
+            guild_id, *_ = self._active_membership(conn, account_id, character_id)
+            return tuple(conn.execute(
+                """SELECT post_id, author_id, author_name, message, posted_at
+                   FROM guild_board_posts WHERE guild_id = ?
+                   ORDER BY post_id DESC LIMIT 50""", (guild_id,)
+            ))
+
+    def post_guild_board(self, account_id: int, character_id: int, message: bytes) -> None:
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, _, name_bytes, name = self._active_membership(conn, account_id, character_id)
+            self._require_guild_permission(conn, guild_id, character_id, activity.GUILD_PERMISSION_WRITE_BOARD)
+            conn.execute(
+                """INSERT INTO guild_board_posts(guild_id, author_id, author_name, message, posted_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (guild_id, character_id, name_bytes or name, message, int(time())),
+            )
+
+    def delete_guild_board_post(self, account_id: int, character_id: int, post_id: int) -> None:
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            conn.execute(
+                """DELETE FROM guild_board_posts WHERE guild_id = ? AND post_id = ?
+                   AND (author_id = ? OR ? = ?)""",
+                (guild_id, post_id, character_id, leader_id, character_id),
+            )
+
+    def delegate_guild_leadership(self, account_id: int, character_id: int, target_name: str) -> int | None:
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, *_ = self._active_membership(conn, account_id, character_id)
+            if leader_id != character_id:
+                raise ValueError("guild delegation requires the guild leader")
+            target = conn.execute(
+                """SELECT c.character_id FROM guild_members m JOIN characters c USING (character_id)
+                   WHERE m.guild_id=? AND m.character_id<>? AND c.delete_flag=0
+                   AND c.name=? COLLATE NOCASE""",
+                (guild_id, character_id, target_name),
+            ).fetchone()
+            if target is None:
+                return None
+            target_id = target[0]
+            conn.execute("UPDATE guilds SET leader_character_id=? WHERE guild_id=?", (target_id, guild_id))
+            conn.execute(
+                """UPDATE guild_members SET member_role=CASE WHEN character_id=? THEN 0 ELSE 1 END
+                   WHERE guild_id=? AND character_id IN (?, ?)""",
+                (target_id, guild_id, character_id, target_id),
+            )
+        return target_id
+
+    def leave_guild(self, account_id: int, character_id: int) -> tuple[bytes, str] | None:
+        with self._open() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            guild_id, leader_id, name_bytes, name = self._active_membership(conn, account_id, character_id)
+            if leader_id == character_id:
+                # The client has a separate delegation action. Do not assign
+                # leadership implicitly while any other live members remain.
+                has_members = conn.execute(
+                    """SELECT 1 FROM guild_members m JOIN characters c USING(character_id)
+                       WHERE m.guild_id=? AND m.character_id<>? AND c.delete_flag=0 LIMIT 1""",
+                    (guild_id, character_id),
+                ).fetchone()
+                if has_members:
+                    return None
+            guild_name = conn.execute("SELECT display_name FROM guilds WHERE guild_id=?", (guild_id,)).fetchone()[0]
+            conn.execute("DELETE FROM guild_members WHERE guild_id=? AND character_id=?", (guild_id, character_id))
+            conn.execute(
+                """DELETE FROM guild_join_applications
+                   WHERE guild_id=? AND character_id=? AND state='approved'""",
+                (guild_id, character_id),
+            )
+            if leader_id == character_id:
+                conn.execute("DELETE FROM guild_members WHERE guild_id=?", (guild_id,))
+                activity.clear_guild(conn, guild_id)
+                conn.execute("DELETE FROM guild_join_applications WHERE guild_id=?", (guild_id,))
+                conn.execute("DELETE FROM guild_panel_notices WHERE guild_id=?", (guild_id,))
+                conn.execute("DELETE FROM guild_board_posts WHERE guild_id=?", (guild_id,))
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_contribution_credits'"
+                ).fetchone():
+                    conn.execute("DELETE FROM guild_contribution_credits WHERE guild_id=?", (guild_id,))
+                conn.execute("DELETE FROM guilds WHERE guild_id=?", (guild_id,))
+            conn.execute(
+                """INSERT INTO guild_rejoin_cooldowns VALUES (?, ?)
+                   ON CONFLICT(character_id) DO UPDATE SET eligible_at=excluded.eligible_at""",
+                (character_id, int(time()) + 5 * 24 * 60 * 60),
+            )
+        return name_bytes or name, guild_name
 
     def save_create_draft_name(self, creator_character_id: int, display_name: str) -> bool:
         """Persist the successful guild-name check for a later local permit flow."""
@@ -1029,6 +1495,10 @@ class GuildRepository:
             if self._character_has_guild_tx(conn, target_id):
                 conn.rollback()
                 return "target_has_guild"
+            if not (self._guild_rejoin_allowed_tx(conn, creator_id)
+                    and self._guild_rejoin_allowed_tx(conn, target_id)):
+                conn.rollback()
+                return "guild_rejoin_cooldown"
             conn.execute(
                 """
                 INSERT INTO guild_create_drafts
@@ -1088,6 +1558,10 @@ class GuildRepository:
             if self._character_has_guild_tx(conn, target_id):
                 conn.rollback()
                 return None, "target_has_guild"
+            if not (self._guild_rejoin_allowed_tx(conn, creator_id)
+                    and self._guild_rejoin_allowed_tx(conn, target_id)):
+                conn.rollback()
+                return None, "guild_rejoin_cooldown"
 
             existing = conn.execute(
                 """
@@ -1188,6 +1662,10 @@ class GuildRepository:
                 if self._character_has_guild_tx(conn, target_id):
                     conn.rollback()
                     return None, None, "target_has_guild"
+                if not (self._guild_rejoin_allowed_tx(conn, creator_id)
+                        and self._guild_rejoin_allowed_tx(conn, target_id)):
+                    conn.rollback()
+                    return None, None, "guild_rejoin_cooldown"
                 if conn.execute(
                     "SELECT 1 FROM guilds WHERE normalized_name = ? LIMIT 1",
                     (normalized_name,),

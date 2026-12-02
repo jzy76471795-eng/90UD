@@ -159,13 +159,15 @@ def grant_gm_item(
     character_id: int,
     item_id: int,
     count: int = 1,
+    mail_delivery: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     cid = int(character_id)
     iid = int(item_id)
     quantity = int(count)
     if cid <= 0 or iid <= 0:
         return False, "invalid_character_or_item", {}
-    if not 1 <= quantity <= GM_GRANT_COUNT_MAX:
+    limit = 0xFFFFFFFF if mail_delivery else GM_GRANT_COUNT_MAX
+    if not 1 <= quantity <= limit:
         return False, "count_out_of_range", {}
     metadata = resolve_item_metadata(iid)
     if str(getattr(metadata, "item_kind", "")) not in {"equipment", "stackable"}:
@@ -180,7 +182,7 @@ def grant_gm_item(
         or (activation is not None and activation.kind == SYSTEM_REWARD_PREMIUM)
     )
     ranges = _slot_ranges(repo, cid, metadata, list_type)
-    if not virtual_account_item and not _has_capacity(
+    if not mail_delivery and not virtual_account_item and not _has_capacity(
         before,
         metadata,
         iid,
@@ -196,13 +198,14 @@ def grant_gm_item(
     grant_kwargs["seal_flag"] = _gm_grant_seal_flag(metadata)
     if list_type in {1, GUILD_MEDAL_INVENTORY_LIST_TYPE}:
         grant_kwargs["slot_start"], grant_kwargs["slot_end"] = ranges[0]
-    ok, note, first_slot = repo.grant_inventory_item(
-        cid,
-        iid,
-        quantity,
-        require_full_capacity=True,
-        **grant_kwargs,
-    )
+    if mail_delivery:
+        ok, note, first_slot, quantity = repo.grant_mail_inventory_item(
+            cid, iid, quantity, **grant_kwargs,
+        )
+    else:
+        ok, note, first_slot = repo.grant_inventory_item(
+            cid, iid, quantity, require_full_capacity=True, **grant_kwargs,
+        )
     if not ok or (int(first_slot) < 0 and not is_virtual_inventory_grant(note)):
         return False, str(note or "grant_failed"), {}
     after = _rows_by_slot(repo, cid, list_type)

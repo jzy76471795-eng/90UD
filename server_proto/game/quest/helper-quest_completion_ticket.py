@@ -63,6 +63,7 @@ class QuestCompletionTicketRule:
     grade_tags: frozenset[str] = frozenset()
     awakening_jcq: int = 0
     include_realization: bool = False
+    main_story_only: bool = False
 
     @classmethod
     def from_action(
@@ -71,10 +72,13 @@ class QuestCompletionTicketRule:
         action_values: tuple[int, ...] | list[int] = (),
         *,
         allow_cn_earring: bool = False,
+        main_story_only: bool = False,
     ) -> "QuestCompletionTicketRule | None":
         action = _normalize_tag(action_type)
         values = tuple(int(value) for value in (action_values or ()))
         if action == QUEST_CLEAR_ACTION and not values:
+            if main_story_only:
+                return cls(action_type=action, main_story_only=True)
             return cls(
                 action_type=action,
                 grade_tags=frozenset(
@@ -150,6 +154,8 @@ class QuestCompletionTicketRule:
         if self.quest_ids:
             return qid in self.quest_ids
         grade = _normalize_tag(getattr(meta, "grade", ""))
+        if self.main_story_only:
+            return grade == EPIC_QUEST_GRADE and not int(getattr(meta, "jcq", 0) or 0)
         if self.awakening_jcq:
             if int(getattr(meta, "jcq", 0) or 0) != self.awakening_jcq:
                 return False
@@ -259,7 +265,7 @@ def auto_complete_quest_completion_ticket(
 
     personality_ids: frozenset[int] = frozenset()
     time_fragment_ids: frozenset[int] = frozenset()
-    if rule.is_external_clear:
+    if rule.is_external_clear and not rule.main_story_only:
         personality_ids = frozenset(
             int(value) & 0xFFFF
             for value in get_personality_reward_index()
@@ -340,7 +346,8 @@ def auto_complete_quest_completion_ticket(
             # A mainline completion ticket must not choose or switch a job.
             # Normal quest acceptance deliberately exposes alternate first-job
             # branches; that menu policy is not suitable for batch clearing.
-            if rule.is_external_clear and int(getattr(meta, 'jcq', 0) or 0) in (1, 10, 20):
+            if (rule.is_external_clear and not rule.main_story_only
+                    and int(getattr(meta, 'jcq', 0) or 0) in (1, 10, 20)):
                 quest_branch = int(getattr(meta, 'grow_type', -1))
                 if quest_branch <= 0 and not injected_index:
                     from game.quest.quest_rewards import resolve_quest_reward

@@ -1,0 +1,760 @@
+{
+  "note": "Extracted from character .chr [initial value]/[skill]. Active slots 0+; passive slots 102+ from offline .skl [type] (contains 'active' => active; else passive / always-on).",
+  "active_slot_start": 0,
+  "passive_slot_start": 102,
+  "jobs": {
+    "0": {
+      "job": 0,
+      "chr_path": "Swordman/Swordman.chr",
+      "skill_lst": "SwordmanSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 5,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 46,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "1": {
+      "job": 1,
+      "chr_path": "Fighter/Fighter.chr",
+      "skill_lst": "FighterSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 46,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 5,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "2": {
+      "job": 2,
+      "chr_path": "Gunner/Gunner.chr",
+      "skill_lst": "GunnerSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 47,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 4,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "3": {
+      "job": 3,
+      "chr_path": "Mage/Mage.chr",
+      "skill_lst": "MageSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 11,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 12,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "4": {
+      "job": 4,
+      "chr_path": "Priest/Priest.chr",
+      "skill_lst": "PriestSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 8,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 1,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "5": {
+      "job": 5,
+      "chr_path": "Gunner/ATGunner.chr",
+      "skill_lst": "ATGunnerSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 47,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 4,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "6": {
+      "job": 6,
+      "chr_path": "Thief/Thief.chr",
+      "skill_lst": "ThiefSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 24,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 1,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "7": {
+      "job": 7,
+      "chr_path": "Fighter/ATFighter.chr",
+      "skill_lst": "ATFighterSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 46,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 5,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "8": {
+      "job": 8,
+      "chr_path": "Mage/ATMage.chr",
+      "skill_lst": "ATMageSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 33,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 104,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 105,
+          "skill_id": 65,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 1,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 26,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 106,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "9": {
+      "job": 9,
+      "chr_path": "Swordman/DSSwordman.chr",
+      "skill_lst": "DSSwordmanSkill.lst",
+      "skills": [
+        {
+          "slot": 0,
+          "skill_id": 118,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 119,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 120,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 3,
+          "skill_id": 121,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 4,
+          "skill_id": 122,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 5,
+          "skill_id": 123,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 6,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 7,
+          "skill_id": 46,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 8,
+          "skill_id": 5,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 9,
+          "skill_id": 8,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 10,
+          "skill_id": 108,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 102,
+          "skill_id": 172,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 173,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 104,
+          "skill_id": 187,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 105,
+          "skill_id": 196,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 106,
+          "skill_id": 170,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 107,
+          "skill_id": 33,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 108,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 109,
+          "skill_id": 197,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 110,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "10": {
+      "job": 10,
+      "chr_path": "Mage/CreatorMage.chr",
+      "skill_lst": "CreatorMageSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 196,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 250,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 103,
+          "skill_id": 131,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 104,
+          "skill_id": 133,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 105,
+          "skill_id": 91,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 106,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 107,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "11": {
+      "job": 11,
+      "chr_path": "Swordman/ATSwordman.chr",
+      "skill_lst": "ATSwordmanSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 96,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 104,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 1,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 8,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 105,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "12": {
+      "job": 12,
+      "chr_path": "Knight/Knight.chr",
+      "skill_lst": "Knight.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 2,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 1,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "13": {
+      "job": 13,
+      "chr_path": "DemonicLancer/DemonicLancer.chr",
+      "skill_lst": "DemonicLancerSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 2,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 3,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    },
+    "14": {
+      "job": 14,
+      "chr_path": "Priest/ATPriest.chr",
+      "skill_lst": "ATPriestSkill.lst",
+      "skills": [
+        {
+          "slot": 102,
+          "skill_id": 179,
+          "level": 7,
+          "is_active": false
+        },
+        {
+          "slot": 103,
+          "skill_id": 174,
+          "level": 1,
+          "is_active": false
+        },
+        {
+          "slot": 0,
+          "skill_id": 169,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 1,
+          "skill_id": 1,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 2,
+          "skill_id": 7,
+          "level": 1,
+          "is_active": true
+        },
+        {
+          "slot": 104,
+          "skill_id": 511,
+          "level": 1,
+          "is_active": false
+        }
+      ]
+    }
+  }
+}

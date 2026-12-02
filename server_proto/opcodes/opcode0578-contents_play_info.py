@@ -344,6 +344,7 @@ class ContentsPlayInfo0578Service:
             )
             for product in feature_index.shop_products
         )
+        raid_row_count = 0
         if read_only and profile_account_id is not None:
             from game.character import cn2018_shop
             from game.character.cn2018_expedition import CN2018Expedition
@@ -364,13 +365,24 @@ class ContentsPlayInfo0578Service:
             int(getattr(session, "account_id", 0) or 0) == account_id
             and getattr(session, "login_session_id", None)
         ):
-            from game.character import cn2018_shop
+            from game.character import adventure_raid_shop, cn2018_shop
             if cn2018_shop.enabled():
                 import time
                 try:
                     shop_rows += cn2018_shop.snapshot_rows(repo, account_id, int(time.time()), cn_shop_receipt)
                 except (KeyError, FileNotFoundError, ValueError):
                     # The legacy account data remains usable with a base-only PVF.
+                    pass
+            character = int(getattr(session, "selected_character_id", 0) or 0)
+            if character > 0:
+                try:
+                    raid_rows = adventure_raid_shop.snapshot_rows(
+                        repo, character, getattr(session, "selected_channel_id", None),
+                    )
+                    shop_rows += raid_rows
+                    raid_row_count = len(raid_rows)
+                except (KeyError, FileNotFoundError, ValueError):
+                    # An unavailable raid catalog must not prevent the base windows from opening.
                     pass
         status_blob = build_adventure_group_status_blob(
             overview,
@@ -393,7 +405,7 @@ class ContentsPlayInfo0578Service:
         )
         return [packet], (
             "CONTENTS_PLAY_INFO/0578 success=1 reason=%s target_key=%d account=%d %s "
-            "shop_points=%d point_exp=%d purchases=%d blob_len=%d S1/0578 wire=%d"
+            "shop_points=%d point_exp=%d purchases=%d raid_rows=%d blob_len=%d S1/0578 wire=%d"
             % (
                 reason,
                 target_key,
@@ -402,6 +414,7 @@ class ContentsPlayInfo0578Service:
                 int(shop_state.get("shop_points", 0) or 0),
                 int(shop_state.get("point_exp_remainder", 0) or 0),
                 sum(1 for _content_id, count in shop_rows if count > 0),
+                raid_row_count,
                 len(status_blob),
                 len(packet),
             )

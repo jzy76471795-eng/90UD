@@ -8,8 +8,12 @@ from __future__ import annotations
 from datetime import datetime
 import struct
 
-PAGE_SIZE=100
-MAX_BATCH=100
+PAGE_SIZE = 100
+INBOX_LIMIT = 60
+MAX_STATE_BATCH = 100
+# The client submits one ID per attachment, not one ID per letter.
+MAX_CLAIM_BATCH = INBOX_LIMIT * PAGE_SIZE
+CLAIM_INVENTORY_FULL = 4  # Native attachment receipt displays DSTR 2057.
 
 
 def store_for(server):
@@ -100,7 +104,7 @@ def item_summary(row,meta):
     return result+struct.pack('<IIB',0,int(row.get('letter_id',row['id'])),0)
 
 
-def mailbox_body(rows,append=False):
+def mailbox_body(rows, append=False, not_loaded=0):
     if len(rows)>PAGE_SIZE:raise ValueError('邮件页过大。')
     summaries=[];details=[]
     for value in rows:
@@ -134,96 +138,244 @@ def mailbox_body(rows,append=False):
         details.append(struct.pack('<II',row['id'],0)+sender_field(row)+dstring(body)+
                        struct.pack('<IHB I',max(0,min(created,0xffffffff)),state,0,0))
     if len(summaries)>PAGE_SIZE:raise ValueError('邮件附件页过大。')
-    return bytes([len(summaries),int(append)])+b''.join(summaries)+struct.pack('<HH',0,len(rows))+b''.join(details)
+    return bytes([len(summaries),int(append)])+b''.join(summaries)+struct.pack('<HH', min(65535, not_loaded), len(rows))+b''.join(details)
 
 
 def mail_rows(conn,cid):
     from game.mail_store import attachments
-    rows=[dict(row) for row in conn.execute("SELECT m.*,COALESCE(s.read_state,1) AS read_state FROM gmkit_mails m LEFT JOIN gmkit_native_mail_state s ON s.mail_id=m.id WHERE m.character_id=? AND m.status IN ('pending','claimed') ORDER BY m.id DESC",(cid,))]
+    rows=[dict(row) for row in conn.execute("SELECT m.*,COALESCE(s.read_state,1) AS read_state FROM gmkit_mails m LEFT JOIN gmkit_native_mail_state s ON s.mail_id=m.id WHERE m.character_id=? AND m.status IN ('pending','claimed') ORDER BY m.created_at, m.id",(cid,))]
     for row in rows:row['attachments']=attachments(conn,row['id'])
     from game.player_mail import enrich_rows
     enrich_rows(conn,rows)
     return rows
 
 
-def snapshot_packets(server,session):
-    store=store_for(server)
+def snapshot_packets(server, session, *, include_open_ack=False):
+    store = store_for(server)
     with store.connect() as conn:
-        cid=identity(server,session,conn);rows=mail_rows(conn,cid)
-    packets=[]
-    if not rows:packets.append(server._codec_response(0,0x61,mailbox_body([])))
-    pages=[];page=[];slots=0
-    for row in rows:
-        pending=sum(a['status']=='pending' for a in row.get('attachments',[]))
-        count=max(1,pending+int(bool(pending and row.get('player_mail') and row['gold'])))
-        if slots+count>PAGE_SIZE:pages.append(page);page=[];slots=0
-        page.append(row);slots+=count
-    if page:pages.append(page)
-    for offset,page in enumerate(pages):
-        body=mailbox_body(page,append=offset>0)
-        packets.append(server._codec_response(0,0x61,body))
-        logger=getattr(server,'log',None)
-        if callable(logger):logger('[Mailbox] snapshot wire_revision=us-bundle-v2 cid=%d body_len=%d' % (cid,len(body)))
-    unread=sum(row['read_state']==1 for row in rows)
-    packets.append(server._codec_response(0,0x63,struct.pack('<H',min(65535,unread))))
-    return packets,len(rows)
+        cid = identity(server, session, conn)
+        rows = mail_rows(conn, cid)
+    inbox = [row for row in rows if row['read_state'] != 3]
+    saved = [row for row in rows if row['read_state'] == 3]
+    not_loaded = max(0, len(inbox) - INBOX_LIMIT)
+    visible = inbox[:INBOX_LIMIT] + saved
+
+    packets, pages, page, slots = [], [], [], 0
+    if include_open_ack:
+        ack = bytes([1]) + struct.pack('<H', min(65535, not_loaded))
+        packets.append(server._codec_response(1, 0x60, ack))
+    for row in visible:
+        pending = sum(part['status'] == 'pending' for part in row['attachments'])
+        count = max(1, pending + int(bool(pending and row.get('player_mail') and row['gold'])))
+        if slots + count > PAGE_SIZE:
+            pages.append(page)
+            page, slots = [], 0
+        page.append(row)
+        slots += count
+    if page or not pages:
+        pages.append(page)
+    for offset, page in enumerate(pages):
+        body = mailbox_body(page, append=offset > 0, not_loaded=not_loaded)
+        packets.append(server._codec_response(0, 0x61, body))
+        logger = getattr(server, 'log', None)
+        if callable(logger):
+            logger('[Mailbox] snapshot wire_revision=us-bundle-v2 cid=%d visible=%d hidden=%d body_len=%d' % (
+                cid, len(visible), not_loaded, len(body),
+            ))
+    unread = sum(row['read_state'] == 1 for row in rows)
+    packets.append(server._codec_response(0, 0x63, struct.pack('<H', min(65535, unread))))
+    return packets, len(rows)
 
 
 def parse_ids(body,with_state=False):
     if len(body)<4:raise ValueError('邮件请求不完整。')
     count=struct.unpack_from('<I',body)[0]
-    if not 1<=count<=MAX_BATCH or len(body)!=4+count*4+(2 if with_state else 0):raise ValueError('邮件请求数量或长度无效。')
+    limit = MAX_STATE_BATCH if with_state else MAX_CLAIM_BATCH
+    if not 1<=count<=limit or len(body)!=4+count*4+(2 if with_state else 0):raise ValueError('邮件请求数量或长度无效。')
     ids=list(struct.unpack_from('<'+'I'*count,body,4))
     if len(set(ids))!=count or any(mid<1 for mid in ids):raise ValueError('邮件编号无效或重复。')
     state=struct.unpack_from('<H',body,4+4*count)[0] if with_state else None
     return ids,state
 
 
-def claim(server,session,ids):
-    store=store_for(server);packets=[]
-    with server._repo().inventory_transaction_scope() as conn:
-        cid=identity(server,session,conn)
-        from game.mail_store import resolve_claim
-        rows=resolve_claim(conn,cid,ids) # validate every owner before awarding anything
-        from game.player_mail import claim_requested
-        handled=claim_requested(server,session,conn,ids,packets)
-        rows=resolve_claim(conn,cid,[mid for mid in ids if mid not in handled])
+def pending_assets(conn, mail, player_mail):
+    if mail['status'] != 'pending':
+        return False
+    if conn.execute("SELECT 1 FROM gmkit_mail_items WHERE mail_id=? AND status='pending'", (mail['id'],)).fetchone():
+        return True
+    if mail['gold'] and (player_mail is None or not player_mail['gold_claimed']):
+        return True
+    return bool(mail['item_id'] and mail['quantity'] > 0)
+
+
+def mark_read(conn, mid):
+    conn.execute(
+        'INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,2) '
+        'ON CONFLICT(mail_id) DO UPDATE SET read_state=2 WHERE read_state<>3',
+        (mid,),
+    )
+
+
+def claim(server, session, ids):
+    from control.contracts import ControlApiError
+    from game.mail_store import ITEM_ID_BASE, resolve_claim, stamp
+    from game.player_mail import has_schema, inventory_packets, restore_attachment
+
+    repo = server._repo()
+    store = store_for(server)
+    packets, touched, changed_slots = [], set(), {}
+    player_items_changed = False
+    with repo.inventory_transaction_scope() as conn:
+        cid = identity(server, session, conn)
+        # Validate all recipients before altering any bag or mailbox row.
+        rows, letters = resolve_claim(conn, cid, ids)
+        mails = {
+            mid: conn.execute('SELECT * FROM gmkit_mails WHERE id=?', (mid,)).fetchone()
+            for mid in dict.fromkeys(letters.values())
+        }
+        player_mails = {}
+        if has_schema(conn):
+            player_mails = {
+                mid: conn.execute('SELECT gold_claimed FROM gmkit_player_mails WHERE mail_id=?', (mid,)).fetchone()
+                for mid in mails
+            }
+
         for row in rows:
-            if row['status']=='claimed':continue
-            def award(current):
-                if current['item_id']:
-                    result,_,_=server.gm_item_commands.grant_item({'item_id':int(current['item_id']),'count':int(current['quantity'])},session)
-                    packets.extend(result)
-                if current.get('gold',0):
-                    result,_,_=server.gm_currency_commands.add_gold({'amount':int(current['gold'])},session)
-                    packets.extend(result)
-            if row.get('legacy'):
-                def legacy_award(current):award(current);return {'mail_id':current['id'],'claimed':True}
-                store.claim_mail(row['id'],cid,legacy_award,conn);mid=row['id']
+            if row['status'] != 'pending' or not row['item_id']:
+                continue
+            legacy = row.get('legacy', False)
+            mid = row['id'] if legacy else row['mail_id']
+            quantity = int(row['quantity'])
+            player = player_mails.get(mid)
+            if player is not None:
+                if not legacy and mails[mid]['gold'] and ITEM_ID_BASE + row['id'] not in letters:
+                    continue  # The parent wire represents the separate gold summary.
+                moved = restore_attachment(conn, repo, cid, row, metadata(row['item_id']))
+                player_items_changed |= moved > 0
             else:
-                from game.mail_store import stamp
-                award(row);mid=row['mail_id']
-                conn.execute("UPDATE gmkit_mail_items SET status='claimed',claimed_at=? WHERE id=? AND status='pending'",(stamp(),row['id']))
-                if not conn.execute("SELECT 1 FROM gmkit_mail_items WHERE mail_id=? AND status='pending'",(mid,)).fetchone():
-                    conn.execute("UPDATE gmkit_mails SET status='claimed',claimed_at=? WHERE id=?",(stamp(),mid))
-                store.audit('mail.claim',f'邮件#{mid}附件#{row["id"]}已领取',str(cid),conn=conn)
-            conn.execute('INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,2) ON CONFLICT(mail_id) DO UPDATE SET read_state=2',(mid,))
-    return packets
+                try:
+                    updates, result, _ = server.gm_item_commands.grant_item(
+                        {'item_id': row['item_id'], 'count': quantity}, session, mail_delivery=True,
+                    )
+                except ControlApiError as error:
+                    if error.code != 'INVENTORY_FULL':
+                        raise
+                    continue
+                packets.extend(updates)
+                if result['changed_slots']:
+                    changed_slots.setdefault(result['list_type'], set()).update(result['changed_slots'])
+                moved = int(result['count'])
+            if moved == 0:
+                continue
+            if not 0 < moved <= quantity:
+                raise ValueError('邮件发放数量与附件不符。')
+            remaining = quantity - moved
+            if legacy:
+                conn.execute(
+                    'UPDATE gmkit_mails SET quantity=?,item_id=? WHERE id=?',
+                    (remaining, row['item_id'] if remaining else 0, mid),
+                )
+            elif remaining:
+                conn.execute('UPDATE gmkit_mail_items SET quantity=? WHERE id=?', (remaining, row['id']))
+            else:
+                conn.execute(
+                    "UPDATE gmkit_mail_items SET status='claimed',claimed_at=? WHERE id=?",
+                    (stamp(), row['id']),
+                )
+            touched.add(mid)
+            store.audit('mail.claim', f'邮件#{mid}道具#{row["item_id"]}领取{moved}，剩余{remaining}', str(cid), conn=conn)
+
+        for mid, mail in mails.items():
+            if mail['status'] != 'pending':
+                continue
+            player = player_mails.get(mid)
+            if mid in letters and mail['gold'] and (player is None or not player['gold_claimed']):
+                try:
+                    updates, _, _ = server.gm_currency_commands.add_gold({'amount': mail['gold']}, session)
+                except ControlApiError as error:
+                    if error.code != 'CURRENCY_LIMIT_REACHED':
+                        raise
+                else:
+                    packets.extend(updates)
+                    if player is None:
+                        conn.execute('UPDATE gmkit_mails SET gold=0 WHERE id=?', (mid,))
+                    else:
+                        conn.execute('UPDATE gmkit_player_mails SET gold_claimed=1 WHERE mail_id=?', (mid,))
+                        player = {'gold_claimed': 1}
+                    touched.add(mid)
+                    store.audit('mail.claim', f'邮件#{mid}领取金币{mail["gold"]}', str(cid), conn=conn)
+            current = conn.execute('SELECT * FROM gmkit_mails WHERE id=?', (mid,)).fetchone()
+            if not pending_assets(conn, current, player):
+                conn.execute(
+                    "UPDATE gmkit_mails SET status=CASE WHEN "
+                    "(SELECT read_state FROM gmkit_native_mail_state WHERE mail_id=?)=3 "
+                    "THEN 'claimed' ELSE 'deleted' END, claimed_at=? WHERE id=?",
+                    (mid, stamp(), mid),
+                )
+                touched.add(mid)
+            if mid in touched:
+                mark_read(conn, mid)
+
+        receipts = {}
+        for wire, mid in letters.items():
+            if wire >= ITEM_ID_BASE:
+                status = conn.execute('SELECT status FROM gmkit_mail_items WHERE id=?', (wire - ITEM_ID_BASE,)).fetchone()[0]
+                completed = status == 'claimed'
+            else:
+                status = conn.execute('SELECT status FROM gmkit_mails WHERE id=?', (mid,)).fetchone()[0]
+                # A player gold summary uses the parent wire ID even when its
+                # sibling attachments are still present.
+                player = player_mails.get(mid)
+                gold_only = player is not None and bool(mails[mid]['gold'])
+                if gold_only:
+                    completed = bool(conn.execute('SELECT gold_claimed FROM gmkit_player_mails WHERE mail_id=?', (mid,)).fetchone()[0])
+                else:
+                    completed = status != 'pending'
+            if completed:
+                receipts[wire] = mid
+
+        for list_type, slots in changed_slots.items():
+            packets.extend(server.gm_item_commands.inventory_grant_packets(session, list_type, slots))
+        if player_items_changed and 0 not in changed_slots:
+            packets.extend(inventory_packets(server, session))
+    return packets, receipts, bool(touched)
 
 
-def change_state(server,session,ids,state):
-    if state not in (0,2,3):raise ValueError('邮件状态无效。')
-    store=store_for(server)
+def change_state(server, session, ids, state):
+    from game.player_mail import has_schema
+
+    if state not in (0, 2, 3):
+        raise ValueError('邮件状态无效。')
+    store = store_for(server)
     with store.transaction() as conn:
-        cid=identity(server,session,conn)
+        cid = identity(server, session, conn)
+        eligible = []
+        player_schema = has_schema(conn)
         for mid in ids:
-            row=conn.execute('SELECT * FROM gmkit_mails WHERE id=? AND character_id=? AND status IN (\'pending\',\'claimed\')',(mid,cid)).fetchone()
-            if row is None:raise ValueError('邮件不存在或不属于当前角色。')
-            if state==0 and row['status']=='pending' and (row['item_id'] or row['gold'] or conn.execute("SELECT 1 FROM gmkit_mail_items WHERE mail_id=? AND status='pending'",(mid,)).fetchone()):raise ValueError('请先领取邮件附件。')
-        for mid in ids:
-            if state==0:conn.execute("UPDATE gmkit_mails SET status='deleted' WHERE id=?",(mid,))
-            else:conn.execute('INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,?) ON CONFLICT(mail_id) DO UPDATE SET read_state=excluded.read_state',(mid,state))
-        store.audit('mail.state','游戏内邮件状态已变更',str(getattr(session,'account_id',0)),conn=conn)
+            mail = conn.execute('SELECT * FROM gmkit_mails WHERE id=? AND character_id=?', (mid, cid)).fetchone()
+            if mail is None or (mail['status'] == 'deleted' and state != 0):
+                raise ValueError('邮件不存在或不属于当前角色。')
+            if state == 0:
+                player = conn.execute('SELECT gold_claimed FROM gmkit_player_mails WHERE mail_id=?', (mid,)).fetchone() if player_schema else None
+                if pending_assets(conn, mail, player):
+                    continue
+            eligible.append(mid)
+        if not eligible:
+            raise ValueError('请先领取邮件附件。')
+
+        for mid in eligible:
+            if state == 0:
+                conn.execute("UPDATE gmkit_mails SET status='deleted' WHERE id=? AND status<>'deleted'", (mid,))
+            elif state == 2:
+                mark_read(conn, mid)
+            else:
+                conn.execute(
+                    'INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,3) '
+                    'ON CONFLICT(mail_id) DO UPDATE SET read_state=3',
+                    (mid,),
+                )
+        store.audit('mail.state', '游戏内邮件状态已变更', str(cid), conn=conn)
+    return eligible
 
 
 def _route(server,opcode,body,session):
@@ -234,32 +386,37 @@ def _route(server,opcode,body,session):
             return send(server,session,opcode,body)
         if opcode==0x60:
             if body:raise ValueError('打开邮箱请求必须为空。')
-            packets,count=snapshot_packets(server,session)
-            return [server._codec_response(1,0x60,b'\x01'+struct.pack('<H',min(count,65535)))]+packets,'native mailbox opened'
-        if opcode==0x5f:
-            ids,_=parse_ids(body)
-            from game.mail_store import ITEM_ID_BASE
-            letters={}
-            with store_for(server).connect() as conn:
-                cid=identity(server,session,conn)
-                from game.mail_store import resolve_claim
-                resolve_claim(conn,cid,ids)
-                for mid in ids:
-                    letters[mid]=int(conn.execute('SELECT mail_id FROM gmkit_mail_items WHERE id=?',(mid-ITEM_ID_BASE,)).fetchone()[0]) if mid>=ITEM_ID_BASE else mid
-            updates=claim(server,session,ids)
-            ack=b'\x01'+struct.pack('<I',len(ids))+b''.join(struct.pack('<III',letters[mid],mid,0) for mid in ids)
-            refresh,_=snapshot_packets(server,session)
-            return updates+[server._codec_response(1,0x5f,ack)]+refresh,'native mailbox attachments claimed'
-        if opcode==0x86:
-            ids,state=parse_ids(body,True);change_state(server,session,ids,state)
-            ack=b'\x01'+struct.pack('<I',len(ids))+b''.join(struct.pack('<IH',mid,state) for mid in ids)
-            refresh,_=snapshot_packets(server,session)
-            return [server._codec_response(1,0x86,ack)]+refresh,'native mailbox state changed'
+            packets, _ = snapshot_packets(server, session, include_open_ack=True)
+            return packets, 'native mailbox opened'
+        if opcode == 0x5f:
+            ids, _ = parse_ids(body)
+            updates, receipts, progressed = claim(server, session, ids)
+            if not receipts and not progressed:
+                return [server._codec_response(1, 0x5f, bytes([0, CLAIM_INVENTORY_FULL]))], 'native mailbox inventory full'
+            ack = bytes([1]) + struct.pack('<I', len(receipts)) + b''.join(
+                struct.pack('<III', parent, wire, 0) for wire, parent in receipts.items()
+            )
+            refresh, _ = snapshot_packets(server, session)
+            return updates + [server._codec_response(1, 0x5f, ack)] + refresh, 'native mailbox attachments claimed'
+        if opcode == 0x86:
+            ids, state = parse_ids(body, True)
+            changed = change_state(server, session, ids, state)
+            ack = bytes([1]) + struct.pack('<I', len(changed)) + b''.join(
+                struct.pack('<IH', mid, state) for mid in changed
+            )
+            packets = [server._codec_response(1, 0x86, ack)]
+            if state == 0:
+                removed = struct.pack(f'<I{len(changed)}I', len(changed), *changed)
+                packets.append(server._codec_response(0, 0x62, removed))
+            refresh, _ = snapshot_packets(server, session)
+            return packets + refresh, 'native mailbox state changed'
         raise ValueError('当前仅支持系统来信。')
     except Exception as error:
         # Awards roll back before this ACK. Never return success after a failed
         # recipient check, insufficient capacity or failed native grant.
         code=getattr(error,'code',19)
+        if opcode == 0x5f and code == 'INVENTORY_FULL':
+            code = CLAIM_INVENTORY_FULL
         if type(code) is not int or not 0<=code<=255:code=19
         if opcode==0x144 and code not in (2,7,21):code=2
         return [server._codec_response(1,opcode,bytes([0,code]))],'native mailbox rejected: '+str(error)[:200]

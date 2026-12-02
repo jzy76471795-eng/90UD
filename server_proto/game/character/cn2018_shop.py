@@ -107,7 +107,7 @@ class CN2018Shop:
         self.repo = repo
         self.catalog = catalog
 
-    def _settle(self, account: int, period: int):
+    def _settle(self, account: int, period: int, now: int | None = None):
         stage3 = get_adventure_group_feature_index()
         rules = (stage3.maximum_shop_points, stage3.shop_exp_per_award, stage3.shop_points_per_award)
         if rules != self.catalog.brave_rules:
@@ -116,6 +116,7 @@ class CN2018Shop:
         self.repo.load_adventure_shop_state(
             account, total_character_exp=overview.progression.total_character_exp,
             maximum_points=rules[0], exp_per_award=rules[1], points_per_award=rules[2], period_yyyymm=period,
+            now_unix=now,
         )
         return overview.progression.adventure_level
 
@@ -163,7 +164,7 @@ class CN2018Shop:
         if metadata is None:
             raise ShopRejected("product_item_unavailable")
         period = self._period(now)
-        level = self._settle(account, period)
+        level = self._settle(account, period, now)
         with self.repo.inventory_transaction_scope() as conn:
             receipt = conn.execute(
                 "SELECT character_id,item_id,quantity FROM account_cn2018_shop_receipts WHERE account_id=? AND request_id=?",

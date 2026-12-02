@@ -43,6 +43,7 @@ class SkillStaticData:
     pre_required: tuple[tuple[int, int], ...] = ()  # (skill_id, level)*
     grow_types: tuple[int, ...] = ()
     combo_set_skill_ids: tuple[int, ...] = ()
+    colorless_cube_cost: int = 0
 
     def maximum_level_for_grow(self, grow_type: int = 0) -> int:
         """Return the [maximum level] stacking cap for the first grow type."""
@@ -238,6 +239,31 @@ def _parse_is_active(text: str) -> bool:
     return False
 
 
+def _fixed_dungeon_cube_cost(text: str) -> int:
+    mode = ""
+    costs = None
+    for part in re.split(r"(?m)^\s*(\[[^]\r\n]+\])\s*", text):
+        tag = part.strip().lower()
+        if tag in ("[dungeon]", "[pvp]", "[death tower]", "[warroom]"):
+            mode = tag
+        elif tag in ("[/dungeon]", "[/pvp]", "[/death tower]", "[/warroom]"):
+            mode = ""
+        elif costs is not None:
+            tokens = part.split()
+            if len(tokens) % 3 or any(not token.isdecimal() for token in tokens):
+                return 0
+            for offset in range(0, len(tokens), 3):
+                item, first, last = map(int, tokens[offset:offset + 3])
+                if item == 3037:
+                    if first != last:
+                        return 0
+                    costs += first
+            return costs
+        elif tag == "[consume item]" and mode in ("", "[dungeon]"):
+            costs = 0
+    return 0
+
+
 def _parse_skl(job: int, skill_id: int, rel: str, text: str) -> SkillStaticData:
     is_active = _parse_is_active(text)
     name = _strip_bt(_section_body(text, "name") or "")
@@ -281,6 +307,7 @@ def _parse_skl(job: int, skill_id: int, rel: str, text: str) -> SkillStaticData:
         pre_required=tuple(pre),
         grow_types=fitness,
         combo_set_skill_ids=combo_set,
+        colorless_cube_cost=_fixed_dungeon_cube_cost(text),
     )
 
 

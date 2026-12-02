@@ -133,6 +133,7 @@ def build_preselect_weapon_avatar_userinfo1(
             finished_quest_ids=quest_snapshot.finished_quest_ids,
             adventure_group_level=adventure_level,
             guild_membership_active=guild_active,
+            collection_repo=repo,
         )
         if not body or body[0] != 1:
             raise ValueError("USERINFO1 subtype1 body validation failed")

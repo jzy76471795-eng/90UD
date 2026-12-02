@@ -1933,6 +1933,7 @@ class QuestIndex:
         grow_type: int = 0,
         finished_ids: Sequence[int] = (),
         finished_flags: Mapping[int, int] | None = None,
+        archived_flags: Mapping[int, int] | None = None,
         active_ids: Sequence[int] = (),
         daily_completed_ids: Sequence[int] = (),
         max_count: int = 0,
@@ -1952,6 +1953,10 @@ class QuestIndex:
             blocked_quest_ids=blocked_quest_ids,
             max_count=max_n,
         )
+        historical = {int(qid) & 0xFFFF: int(flag) & 0xFF for qid, flag in (archived_flags or {}).items()
+                      if int(qid) > 0 and int(flag) != 0}
+        if historical:
+            key += "|r=" + ",".join(f"{qid}:{flag}" for qid, flag in sorted(historical.items()))
         cached = self.acceptable_cache.get(key)
         if cached is not None:
             return list(cached)
@@ -1962,6 +1967,10 @@ class QuestIndex:
             for quest_id, flag in (finished_flags or {}).items()
             if int(quest_id) > 0 and int(flag) != 0
         }
+        from game.quest.achievement_refresh import is_player_achievement
+
+        access_cleared = cleared | historical.keys()
+        access_flags = historical | cleared_flags
         active = {int(x) & 0xFFFF for x in active_ids if int(x) > 0}
         daily_completed = {
             int(x) & 0xFFFF for x in daily_completed_ids if int(x) > 0
@@ -2032,22 +2041,25 @@ class QuestIndex:
                 continue
             if not _is_repeatable_grade(grade) and qid in cleared:
                 continue
-            # 组内 AND、组间 OR；任一组全部完成即可。
+            replay = qid in historical and is_player_achievement(q)
+            prerequisite_ids = cleared if replay else access_cleared
+            prerequisite_flags = cleared_flags if replay else access_flags
+            # A group is satisfied only when all its prerequisites are met.
             if q.pre_groups:
                 pre_ok = False
                 for group in q.pre_groups:
-                    if all((int(pq) & 0xFFFF) in cleared for pq in group):
+                    if all((int(pq) & 0xFFFF) in prerequisite_ids for pq in group):
                         pre_ok = True
                         break
                 if not pre_ok:
                     continue
             if q.pre_required_answers and any(
-                int(cleared_flags.get(int(required_quest_id) & 0xFFFF, 0))
+                int(prerequisite_flags.get(int(required_quest_id) & 0xFFFF, 0))
                 != int(answer_index) + 1
                 for required_quest_id, answer_index in q.pre_required_answers
             ):
                 continue
-            if any((int(cq) & 0xFFFF) in cleared for cq in q.collision):
+            if any((int(cq) & 0xFFFF) in access_cleared for cq in q.collision):
                 continue
             out.append(qid)
         out = self._order_acceptable_by_epic_sequence(out)
@@ -2836,6 +2848,7 @@ def compute_acceptable_quest_ids(
     grow_type: int = 0,
     finished_ids: Sequence[int] = (),
     finished_flags: Mapping[int, int] | None = None,
+    archived_flags: Mapping[int, int] | None = None,
     active_ids: Sequence[int] = (),
     daily_completed_ids: Sequence[int] = (),
 ) -> list[int]:
@@ -2845,6 +2858,7 @@ def compute_acceptable_quest_ids(
         grow_type=grow_type,
         finished_ids=finished_ids,
         finished_flags=finished_flags,
+        archived_flags=archived_flags,
         active_ids=active_ids,
         daily_completed_ids=daily_completed_ids,
     )

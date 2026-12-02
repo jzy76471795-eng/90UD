@@ -308,6 +308,7 @@ class DungeonLeaveSelectService:
                     finished_quest_ids=quest_snapshot.finished_quest_ids,
                     adventure_group_level=adventure_group_level,
                     guild_membership_active=guild_membership_active,
+                    collection_repo=repo,
                 )
                 pkt, used = self._emit(0, 0x0002, body_u1, "codec")
                 packets.append(pkt)
@@ -738,6 +739,22 @@ class DungeonLeaveSelectService:
             )
 
         leave_kind = "settlement" if settlement else ("in_run" if in_run else "select_or_town")
+
+        if (session is not None and cid is not None
+                and getattr(session, "buff_projected_character_id", None) == cid):
+            from game.character.collectbox_buff import FeatureError
+            from game.character.collectbox_buff_panel import dungeon_skill_projection
+            try:
+                skill_body = dungeon_skill_projection(
+                    self.server._repo(), (cid, int(session.account_id)), restore=True
+                )
+                if skill_body is not None:
+                    packet, _ = self._emit(0, 0x0013, skill_body, "codec")
+                    packets.append(packet)
+                    session.buff_projected_character_id = None
+                    notes.append("BUFF restored learned skills")
+            except (FeatureError, OSError, ValueError) as exc:
+                notes.append("BUFF restore skillinfo failed: %s" % type(exc).__name__)
 
         # 副本内/结算回城：补 USERINFO0 + USERINFO1 + 000E list3（防装备槽清空）
         self._append_town_equip_resync(

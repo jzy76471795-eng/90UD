@@ -17,6 +17,7 @@ from pathlib import Path
 
 from config import BASE_DIR, PVF_PATH
 from pvf import pvf_runtime
+from pvf.item_server_rules import ItemServerRule, read_item_server_rules
 from pvf.nkpi_reader import PvfReader
 
 
@@ -667,6 +668,11 @@ def _load_stackable_map(reader: PvfReader) -> dict[int, str]:
         return _STACK_MAP
 
 
+@lru_cache(maxsize=1)
+def _load_item_server_rules(reader: PvfReader) -> dict[int, ItemServerRule]:
+    return read_item_server_rules(reader)
+
+
 def _section_body(text: str, key: str) -> str:
     # Return raw body text after [key] until next [tag].
     pattern = re.compile(
@@ -1201,6 +1207,11 @@ def _resolve_from_pvf(item_id: int) -> ItemMetadata:
             text
         )
         action_type, action_values = _extract_action_rule(text)
+        expires = _extract_expiration_timestamp(text)
+        server_rule = _load_item_server_rules(reader).get(iid)
+        if server_rule is not None:
+            option_grade = option_grade or server_rule.avatar_option_change_grade
+            expires = expires or server_rule.expiration_timestamp
         emblem_target_types = _socket_types_from_section(
             text,
             "avatar emblem target type",
@@ -1214,7 +1225,7 @@ def _resolve_from_pvf(item_id: int) -> ItemMetadata:
             usable_jobs=_extract_usable_jobs(text),
             suitable_jobs=_extract_suitable_jobs(text),
             usable_period_days=_extract_usable_period_days(text),
-            expiration_timestamp=_extract_expiration_timestamp(text),
+            expiration_timestamp=expires,
             daily_delete=bool(_extract_int_field(text, "daily delete item")),
             attach_type=_extract_attach_type(text),
             name=_extract_name(text),
@@ -1339,8 +1350,13 @@ def warmup_item_metadata_index() -> dict[str, int | str]:
     reader = _get_reader()
     equip = _load_equipment_map(reader)
     stack = _load_stackable_map(reader)
+    item_rules = _load_item_server_rules(reader)
+    missing = item_rules.keys() - stack.keys()
+    if missing:
+        raise ValueError(f"PVF item rules reference missing stackable items: {sorted(missing)}")
     return {
         "ok": 1,
+        "server_rule_count": len(item_rules),
         "equipment_count": len(equip),
         "stackable_count": len(stack),
         "pvf": str(_resolve_pvf_path()),

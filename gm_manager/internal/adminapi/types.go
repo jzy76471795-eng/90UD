@@ -141,18 +141,21 @@ type Audit struct {
 	Detail    string    `json:"detail"`
 }
 type Record struct {
-	Code      string     `json:"code,omitempty"`
-	Name      string     `json:"name,omitempty"`
-	Reward    *Reward    `json:"reward,omitempty"`
-	At        time.Time  `json:"at"`
-	Kind      string     `json:"kind"`
-	Account   string     `json:"account"`
-	Character string     `json:"character"`
-	Direction string     `json:"direction"`
-	Content   string     `json:"content"`
-	Place     string     `json:"place"`
-	Result    string     `json:"result"`
-	Start     *time.Time `json:"start,omitempty"`
-	End       *time.Time `json:"end,omitempty"`
-	ClearMS   int64      `json:"clear_ms"`
+	Code        string     `json:"code,omitempty"`
+	Name        string     `json:"name,omitempty"`
+	Reward      *Reward    `json:"reward,omitempty"`
+	At          time.Time  `json:"at"`
+	Kind        string     `json:"kind"`
+	Account     string     `json:"account"`
+	AccountID   int        `json:"account_id,omitempty"`
+	Character   string     `json:"character"`
+	CharacterID int        `json:"character_id,omitempty"`
+	Peer        string     `json:"peer,omitempty"`
+	Direction   string     `json:"direction"`
+	Content     string     `json:"content"`
+	Place       string     `json:"place"`
+	Result      string     `json:"result"`
+	Start       *time.Time `json:"start,omitempty"`
+	End         *time.Time `json:"end,omitempty"`
+	ClearMS     int64      `json:"clear_ms"`
 }

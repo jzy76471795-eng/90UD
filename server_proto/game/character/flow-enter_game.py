@@ -121,6 +121,9 @@ class GameSessionState:
     in_dungeon_select: bool = False
     dungeon_select_active: bool = False
     in_dungeon_run: bool = False
+    buff_projected_character_id: int | None = None
+    collectbox_expiry_watch: tuple[tuple[int, int, int], int] | None = None
+    collectbox_expiry_retry_at: int = 0
     # A death report arms exactly one revive-coin request for the current
     # dungeon actor.  It is cleared on revive and whenever a run is rebound.
     dungeon_death_pending: bool = False
@@ -346,6 +349,9 @@ class GameSessionState:
         self.in_dungeon_select = False
         self.dungeon_select_active = False
         self.in_dungeon_run = False
+        self.buff_projected_character_id = None
+        self.collectbox_expiry_watch = None
+        self.collectbox_expiry_retry_at = 0
         self.dungeon_death_pending = False
         self.dungeon_death_actor_id = 0
         self.selected_dungeon_id = None

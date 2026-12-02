@@ -135,26 +135,12 @@ func TestWalletLedgerCapturesIncomeAndExpenseWithoutDoubleCountingGM(t *testing.
 	if number(t, s.store.db, "SELECT count(*) FROM manager_gold_ledger") != before+2 {
 		t.Fatal("missing wallet deltas")
 	}
-	status, b := call(t, h, "GET", "/manage/v1/records?kind=gold", "", nil)
-	if status != 200 {
-		t.Fatal(b)
+	if number(t, s.store.db, "SELECT count(*) FROM manager_gold_ledger WHERE character_id=? AND delta=9", character) != 1 ||
+		number(t, s.store.db, "SELECT count(*) FROM manager_gold_ledger WHERE character_id=? AND delta=-2", character) != 1 {
+		t.Fatal("gold ledger no longer captures one income and one expense")
 	}
-	items := b["data"].(map[string]any)["items"].([]any)
-	foundIncome, foundExpense := false, false
-	for _, v := range items {
-		row := v.(map[string]any)
-		if row["direction"] == "收入" {
-			foundIncome = true
-		}
-		if row["direction"] == "支出" {
-			foundExpense = true
-		}
-	}
-	if !foundIncome || !foundExpense {
-		t.Fatal("incomplete money directions")
-	}
-	if len(items) != int(before+2) {
-		t.Fatal("GM receipt was counted twice", len(items), before+2)
+	if status, _ := call(t, h, "GET", "/manage/v1/records?kind=gold", "", nil); status != 400 {
+		t.Fatal("retired gold record type remains visible in the record query", status)
 	}
 }
 func TestPVFRegistryVersionImmutabilityAndSourceBinding(t *testing.T) {

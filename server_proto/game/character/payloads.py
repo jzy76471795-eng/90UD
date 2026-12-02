@@ -1228,6 +1228,7 @@ def build_userinfo_subtype1_min(
     finished_quest_ids: Sequence[int] | None = None,
     adventure_group_level: int = 0,
     guild_membership_active: bool = False,
+    collection_repo=None,
 ) -> bytes:
     """S 0/0002 USERINFO subtype1 for current EXE sub_18D3A70.
 
@@ -1294,6 +1295,12 @@ def build_userinfo_subtype1_min(
         )
     else:
         special_reward_quest_ids = ()
+    collection_statuses = None
+    if collection_repo is not None:
+        from game.character.collectbox_buff_panel import collection_bonuses_for_character
+        from game.character.collectbox_reward_status import collection_attack_reward_ids
+        collection_statuses = collection_bonuses_for_character(collection_repo, character)
+        special_reward_quest_ids += collection_attack_reward_ids(collection_statuses)
     _stats, combat_blob = build_additional_info_for_character(
         job,
         level,
@@ -1301,6 +1308,7 @@ def build_userinfo_subtype1_min(
         sub_grow_type=sub_grow,
         stat_level=int(stat_level) & 0xFF,
         guild_membership_active=guild_membership_active,
+        collection_statuses=collection_statuses,
     )
     if len(combat_blob) != 83:
         raise ValueError(f"USERINFO1 combat blob must be 83B, got {len(combat_blob)}")

@@ -29,3 +29,6 @@ go-manager-profile.json
 last_remote_error.txt
 gm_manager/ops/scratch/
 
+
+/instance/
+/runtime/

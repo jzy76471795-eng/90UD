@@ -55,6 +55,8 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x000F,
         0x0010,
         0x0011, 0x0298,  # authenticated native chat and raid notice
+        0x007E, 0x0099, 0x009A, 0x009B, 0x0153, 0x0154, 0x0155, 0x0156, 0x015A,
+        0x02E3, 0x02E9, 0x02EB, 0x02EC, 0x02F8, 0x0312, 0x0329,  # guild panel
         0x02B7,  # authenticated native raid skill request
         0x0308,  # C->S 红色引导进本（无主线时；复用 0010 grant）
         0x0012,
@@ -63,7 +65,11 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x0014,  # C->S SORT_ITEM（背包/个人金库/账号金库持久化整理）
         0x0015,  # C->S BUY_ITEM（与 S->C ACCEPTABLE_QUEST 同号不同向）
         0x0016,  # C->S SELL_ITEM（与 S->C USER_POSITION 同号不同向）
+        0x0017,  # C->S REPAIR_EQUIPMENT
+        0x0030,  # C->S DECREASE_DURABILITY
         0x0019,  # C->S COMPOUND_ITEM（PVF [recipe] 制作）
+        0x019E, 0x025C,  # Native monster-card binder and upgrade
+        0x00DE,  # Native NPC gift
         0x001A,  # C->S DISJOINT_ITEM（与 S->C 副本 UDP host 同号不同向）
         0x001B,  # C->S open PVF [legacy]/[upgradable legacy] lottery item
         0x001C,
@@ -88,6 +94,7 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x0024,
         0x002D,
         0x002E,
+        0x032D, 0x032E,  # Dark Elf Ruins result and reward claim
         0x0040,  # C->S Cera-shop purchase (PVF commodity -> item)
         0x0043,  # C->S guild member-list request; S1 initializes guild panel
         0x008C,  # C->S complete guild member-list request; S1 shares 0043 reader
@@ -115,8 +122,10 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x00C6,  # C->S 热键整表 SAVE_HOTKEY_OPTION（Stage3 文本 Ixx\\tval）
         0x00C9,  # C->S insert avatar emblems into opened sockets
         0x00CA,  # C->S recast one list1 avatar into emblem rewards
+        0x00CC,  # C->S PURIFY_ITEM
         0x00CD,  # C->S PVF red-letter invest/reinvest/Pure Gold option
         0x00D0,  # C->S open PVF [multi upgradable legacy] random box
+        0x0468,  # C->S CN native ten-open for the configured Seria lucky box
         0x00ED,  # C->S town teleport item; S0/0018 enters destination Seria room
         0x00EE,  # C->S PVF equipment design recipe with preserved instance state
         0x0110,  # C->S bead enchantment (PVF restrictions + replacement)
@@ -135,6 +144,7 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x0127,
         0x0191,  # C->S UNSEAL_RANDOM_OPTION（魔法封印开启）
         0x0197,  # C->S REGENERATION_RANDOM_OPTION（装备合成）
+        0x0198,  # C->S use the personal-safe upgrade ticket in the given Main slot
         0x01B6,  # C->S CHANGE_RANDOM_OPTION（魔法封印单条属性转换）
         0x01A2,  # C->S PVF [level up ticket] character level-up
         0x01CA,  # C->S Shonan tournament reward select-state (empty body)
@@ -193,6 +203,18 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
 
 
 def route_dynamic_game_packet(server: Any, **kwargs) -> GameRouteResult:
+    opcode, session = kwargs['opcode'], kwargs['session']
+    if kwargs['flag'] != 1 or opcode not in (0x0007, 0x0010, 0x002A, 0x0084):
+        return _route_with_raid_scope(server, **kwargs)
+    from game.dungeon_supervision import record_exit, snapshot
+    run = snapshot(session)
+    result = _route_with_raid_scope(server, **kwargs)
+    if run is not None and result.response_packets:
+        record_exit(server, run, session)
+    return result
+
+
+def _route_with_raid_scope(server: Any, **kwargs) -> GameRouteResult:
     """Keep the native dungeon handler inside the raid's owned request scope."""
     opcode = kwargs['opcode']
     if kwargs['flag'] != 1 or opcode not in (0x0007, 0x000F, 0x0010, 0x0025, 0x0027,
@@ -267,6 +289,8 @@ def _route_dynamic_game_packet(
     session: GameSessionState,
     create_character_userinfo_refresh_pending: bool,
     charselect_0004_sent: bool,
+    packet_sequence: int | None = None,
+    skill_packet_xor: bool = False,
 ) -> GameRouteResult:
     """把 C->S Game 包路由到对应处理。
 
@@ -306,6 +330,12 @@ def _route_dynamic_game_packet(
 
     if opcode in (0x0011, 0x0298):
         from game.native_chat import route
+        packets, note = route(server, opcode, plain, session)
+        return GameRouteResult(True, packets, note, pending)
+
+    if opcode in (0x007E, 0x0099, 0x009A, 0x009B, 0x0153, 0x0154, 0x0155, 0x0156, 0x015A,
+                  0x02E3, 0x02E9, 0x02EB, 0x02EC, 0x02F8, 0x0312, 0x0329):
+        from game.guild.panel import route
         packets, note = route(server, opcode, plain, session)
         return GameRouteResult(True, packets, note, pending)
 
@@ -549,6 +579,10 @@ def _route_dynamic_game_packet(
         packets, note = handle_purchase_count_request(server, plain, session)
     elif opcode == 0x0016:
         packets, note = server._handle_sell_item_0016(plain, session=session)
+    elif opcode == 0x0017:
+        from game.character.native_equipment_repair import handle_repair_equipment
+
+        packets, note = handle_repair_equipment(server, plain, session)
     elif opcode == 0x0019:
         _compound_item = load_chain("opcode0019-compound_item.py")
         packets, note = _compound_item.handle_compound_item_0019(
@@ -734,6 +768,10 @@ def _route_dynamic_game_packet(
             plain,
             session=session,
         )
+    elif opcode == 0x00CC:
+        from game.character.native_equipment_purification import handle_purify_equipment
+
+        packets, note = handle_purify_equipment(server, plain, session)
     elif opcode == 0x00CD:
         packets, note = server._handle_invest_amplify_option_00cd(
             plain, session=session
@@ -742,6 +780,9 @@ def _route_dynamic_game_packet(
         packets, note = server._handle_use_random_box_item_00d0(
             plain, session=session
         )
+    elif opcode == 0x0468:
+        expand = load_chain("opcode0468-use_randombox_item_expand.py")
+        packets, note = expand.handle_use_randombox_item_expand(server, plain, session=session)
     elif opcode == 0x00ED:
         packets, note = server._handle_teleport_00ed(plain, session=session)
     elif opcode == 0x0110:
@@ -756,6 +797,10 @@ def _route_dynamic_game_packet(
         packets, note = server._handle_skill_command_all_default_014c(
             plain, session=session
         )
+    elif opcode == 0x0198:
+        from game.character.personal_safe_ticket import handle_personal_safe_ticket
+
+        packets, note = handle_personal_safe_ticket(server, plain, session)
     elif opcode == 0x01B7:
         packets, note = server._handle_item_dictionary_01b7(plain, session=session)
     elif opcode == 0x01C0:
@@ -814,7 +859,12 @@ def _route_dynamic_game_packet(
     elif opcode == 0x0025:
         packets, note = server._handle_finish_loading_0025(plain, session=session)
     elif opcode == 0x0026:
-        packets, note = server._handle_monster_hit_0026(plain, session=session)
+        if packet_sequence is None:
+            packets, note = server._handle_monster_hit_0026(plain, session=session)
+        else:
+            packets, note = server._handle_monster_hit_0026(
+                plain, session=session, sequence=packet_sequence, legacy_xor=skill_packet_xor,
+            )
     elif opcode == 0x0027:
         packets, note = server._handle_die_monster_0027(plain, session=session)
     elif opcode == 0x0028:
@@ -823,12 +873,28 @@ def _route_dynamic_game_packet(
         packets, note = server._handle_use_revive_coin_0029(plain, session=session)
     elif opcode == 0x002D:
         packets, note = server._handle_move_map_002d(plain, session=session)
+    elif opcode in (0x032D, 0x032E):
+        license_result = load_chain("opcode032d-license_result.py")
+        packets, note = license_result.handle(server, opcode, plain, session)
     elif opcode == 0x002E:
         packets, note = server._handle_set_play_result_002e(plain, session=session)
+    elif opcode == 0x0030:
+        from game.character.native_equipment_repair import handle_equipment_wear
+
+        packets, note = handle_equipment_wear(server, plain, session)
     elif opcode == 0x0040:
         packets, note = server._handle_buy_cerashop_item_0040(
             plain, session=session
         )
+    elif opcode == 0x00DE:
+        module = load_chain("opcode00de-npc_gift.py")
+        packets, note = module.handle_npc_gift(server, session, plain, packet_sequence)
+    elif opcode == 0x019E:
+        module = load_chain("opcode019e-monster_card_compound.py")
+        packets, note = module.handle_monster_card_compound(server, session, plain, packet_sequence)
+    elif opcode == 0x025C:
+        module = load_chain("opcode025c-monster_card_upgrade.py")
+        packets, note = module.handle_monster_card_upgrade(server, session, plain, packet_sequence)
     elif opcode == 0x0204:
         _damage_font_use = load_chain("opcode0204-use_damage_font.py")
         packets, note = _damage_font_use.handle_use_damage_font_0204(

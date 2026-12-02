@@ -4,10 +4,10 @@ import time
 
 from control.contracts import ControlApiError
 from game.chain_loader import load_chain
-from game.character import cn2018_capsule, cn2018_shop
+from game.character import adventure_raid_shop, cn2018_capsule, cn2018_shop
 from game.character.adventure_group_features import build_main_inventory_refresh_packet, selected_target_key
 from game.player_assist import _town_target
-from game.quest.weekly_attendance import Action, AttendanceError
+from game.quest.weekly_attendance import Action, AttendanceError, activity_end, activity_start
 
 
 WEEKLY_ACTIONS = {
@@ -39,6 +39,7 @@ def install(game, handlers, live_contexts):
                 "character_id": session.selected_character_id,
                 "connection_generation": params["connection_generation"],
                 "attendance": list(status[1:]),
+                "attendance_period": (start, activity_end(start)) if (start := activity_start()) is not None else None,
             }, note
         if not cn2018_shop.enabled():
             raise ControlApiError("ADVENTURE_UNAVAILABLE", "冒险团商店暂不可用", status=503)
@@ -61,6 +62,7 @@ def install(game, handlers, live_contexts):
         now = int(time.time())
         capsule = params["action"] == "use_capsule"
         character = session.selected_character_id
+        raid_purchase = not capsule and adventure_raid_shop.is_request(params["item_id"])
         exchange = service_for(game)
         with exchange.lock:
             if exchange.busy(exchange.owned(session)):
@@ -69,6 +71,10 @@ def install(game, handlers, live_contexts):
                 if capsule:
                     progression = cn2018_capsule.use(repo, session.account_id, character, params["quantity"],
                                                      params["request_id"], now)
+                elif raid_purchase:
+                    adventure_raid_shop.buy(repo, session.account_id, character, params["item_id"],
+                                           params["quantity"], params["request_id"], now,
+                                           channel=session.selected_channel_id)
                 else:
                     shop = cn2018_shop.open_shop(repo)
                     shop.buy(session.account_id, character, params["item_id"], params["quantity"],
@@ -82,7 +88,7 @@ def install(game, handlers, live_contexts):
 
         packets, note, _ = game.contents_play_info_0578.build_full_state_refresh_0578(
             target_key=selected_target_key(game, session), session=session,
-            reason="cn-capsule-use" if capsule else "cn-shop-purchase",
+            reason="cn-capsule-use" if capsule else "adventure-raid-shop" if raid_purchase else "cn-shop-purchase",
         )
         if capsule:
             if progression is None:

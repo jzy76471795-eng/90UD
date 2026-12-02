@@ -755,5 +755,6 @@ def pack_job_change_userinfo1(
         finished_quest_ids=quest_snapshot.finished_quest_ids,
         adventure_group_level=int(adventure_progression.adventure_level),
         guild_membership_active=guild_membership_active,
+        collection_repo=repo,
     )
     return server._codec_response(0, 0x0002, body)

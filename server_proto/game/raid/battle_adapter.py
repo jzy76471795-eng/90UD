@@ -56,6 +56,7 @@ class RunData:
     break_until: float = 0
     skills: dict = field(default_factory=dict)
     phase_result_delivery: object = None
+    anton_quest_credited: bool = False
     drawer_opened: dict = field(default_factory=dict)
 
 
@@ -138,8 +139,7 @@ class RaidBattleAdapter:
         self.pc_room_eligible = pc_room_eligible or (lambda member: False)
         self.clock, self.seed_factory, self.roll = clock, seed_factory, roll or randbelow
         self.owner_resolver = owner_resolver
-        self.bridge = RaidRunBridge(owner_resolver, clock=clock, barrier_classifier=barrier_classifier,
-                                    member_clear=self._record_personal_quest_clear)
+        self.bridge = RaidRunBridge(owner_resolver, clock=clock, barrier_classifier=barrier_classifier)
         self._runs, self._pending, self._projections = {}, {}, {}
         self._refund_retry = {}
         # Lobby dispatch already owns service._lock before entering this
@@ -830,11 +830,19 @@ class RaidBattleAdapter:
         # continue request invalidates the phase-one send receipts.
         if now < raid.battle.reward_finished_at + REWARD_OFFLINE_FALLBACK_SECONDS:
             for selected, actual, cid, _aid, epoch in self.service._raid_sessions.values():
-                if actual is entry and (0, cid, 1) in raid._committed_rewards:
-                    viewer = self._projections.get((raid.raid_key, id(selected), epoch))
-                    if viewer is None or viewer.native_state != (5, 0):
-                        data.break_until = now
-                        return None
+                if actual is not entry:
+                    continue
+                viewer = self._projections.get((raid.raid_key, id(selected), epoch))
+                awaiting_result = ((0, cid, 1) in raid._committed_rewards
+                                   and (viewer is None or viewer.native_state != (5, 0)))
+                binding = (self.bridge.current(selected)
+                           if entry.family == 'luke' and getattr(selected, 'in_dungeon_run', False)
+                           else None)
+                leaving_first_result = (binding is not None
+                    and binding.ticket.instance_id == raid.battle.instance_id and binding.ticket.phase == 0)
+                if awaiting_result or leaving_first_result:
+                    data.break_until = now
+                    return None
         enter = now + data.configuration.start_delay_seconds
         progress = raid.progression.next_phase(enter)
         old = raid.battle
@@ -952,6 +960,14 @@ class RaidBattleAdapter:
         if battle is None or battle.status != 'completed':
             return
         data=self._runs[entry.domain.raid_key]
+        if entry.family == 'anton' and battle.phase == 1 and not data.anton_quest_credited:
+            from game.quest.anton_volcano import record_raid_clear
+            admitted = {(member.character_id, member.account_id) for member in data.admitted}
+            completed = ((member.character_id, int(member.account_id)) for member in entry.domain.members
+                         if (member.character_id, member.account_id) in admitted)
+            for cid, aid in record_raid_clear(self.ledger.repo, completed):
+                self.service.queue_inventory_refresh(cid, aid, (0,))
+            data.anton_quest_credited = True
         checkpointed=getattr(data,'checkpointed_phases',set())
         durable=self.grant_callback is None
         def persist(intent=None):
@@ -1161,11 +1177,6 @@ class RaidBattleAdapter:
             if pending is not None:
                 self._pending[key] = (packets, *pending[1:])
             return packets, 'owned frozen party reward and automatic squad; atomic durable callback'
-
-    def _record_personal_quest_clear(self, family, phase, proof):
-        from game.quest import anton_volcano
-        if family == "anton" and phase == 1 and proof.dungeon_id == anton_volcano.RAID_DUNGEON_ID:
-            anton_volcano.record_quest_clear(self.ledger.repo, proof.character_id, proof.account_id)
 
     def on_bridge_update(self, session, update):
         with self._lock:

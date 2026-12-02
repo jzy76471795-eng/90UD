@@ -72,11 +72,14 @@ def activity_start() -> int | None:
     return _parse_start(os.environ.get(START_ENV, "").strip())
 
 
+def activity_end(start: int) -> int:
+    return start + len(WEEKLY_ITEMS) * WEEK_SECONDS
+
+
 def current_week(start: int | None, now: float) -> int:
-    if start is None or now < start:
+    if start is None or not start <= now < activity_end(start):
         return 0
-    week = int((now - start) // WEEK_SECONDS) + 1
-    return week if week <= len(WEEKLY_ITEMS) else 0
+    return int((now - start) // WEEK_SECONDS) + 1
 
 
 def begin_run(session, path: str, *, recommended: bool, raid: bool) -> None:
@@ -222,7 +225,7 @@ def settle(server, session, action: Action, expected_week: int = 0, *, now: floa
         for target in targets:
             item = WEEKLY_ITEMS[target - 1] if kind == "week" else MILESTONE_ITEMS[target]
             ok, _, item_slot = repo.grant_inventory_item(
-                cid, item, 1, list_type=0, expire_time=start + len(WEEKLY_ITEMS) * WEEK_SECONDS,
+                cid, item, 1, list_type=0, expire_time=activity_end(start),
                 require_full_capacity=True,
             )
             if not ok or item_slot < 0:

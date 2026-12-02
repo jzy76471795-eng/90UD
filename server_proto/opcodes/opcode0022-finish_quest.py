@@ -414,7 +414,12 @@ class FinishQuest0022Service:
             body,
             quest_id_layout=str(parsed.get("layout") or ""),
         )
+        from game.quest.achievement_refresh import archived_achievement_flags, is_player_achievement
+
         meta = get_quest_index().get_meta(qid)
+        replay = is_player_achievement(meta) and qid in archived_achievement_flags(repo, int(cid))
+        if replay:
+            base += "; achievement_replay=1"
         answer_count = question_answer_count(meta)
         question_flag = 1
         if answer_count is not None and not force_complete:
@@ -573,9 +578,11 @@ class FinishQuest0022Service:
             gold = env_int("USDOF_GAME_QUEST_FINISH_DEFAULT_GOLD", gold)
         if policy in {"gold_only", "state_only"}:
             exp = 0
-        if policy == "state_only":
+        if policy == "state_only" or replay:
             gold = 0
-        grant_rewards = env_bool("USDOF_GAME_QUEST_GRANT_REWARDS", True)
+        if replay:
+            exp = 0
+        grant_rewards = not replay and env_bool("USDOF_GAME_QUEST_GRANT_REWARDS", True)
         grant_items = (
             policy == "default"
             and env_bool("USDOF_GAME_QUEST_GRANT_ITEMS", True)
@@ -872,7 +879,7 @@ class FinishQuest0022Service:
                 daily_completed_on=(
                     daily_quest_day_key() if is_daily_quest_meta(meta) else None
                 ),
-                count_for_adventure=policy == "default" and not force_complete,
+                count_for_adventure=policy == "default" and not force_complete and not replay,
             )
 
         if ok:
@@ -1364,6 +1371,7 @@ class FinishQuest0022Service:
                         finished_quest_ids=finished_quest_ids,
                         adventure_group_level=adventure_group_level,
                         guild_membership_active=guild_membership_active,
+                        collection_repo=repo,
                     )
                     delayed.append(
                         (

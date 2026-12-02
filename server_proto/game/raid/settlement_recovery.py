@@ -2,6 +2,7 @@
 from time import monotonic
 from dataclasses import replace
 from . import settlement_pending
+from .ledger import reward_inventory_lists
 
 class SettlementRecovery:
     def __init__(self,adapter):
@@ -137,7 +138,7 @@ class SettlementRecovery:
                         self.adapter.ledger.grant_entitlement(entitlement,plan,self.adapter.runtime.reward_resolver)
                     self._sync_delivered(entitlement,plan)
                     self.adapter.service.queue_inventory_refresh(entitlement.character_id,entitlement.account_id,
-                        (item.list_type for item in plan.items))
+                        reward_inventory_lists(entitlement, plan))
                     self.adapter.ledger.complete_pending_reward(row)
                     self.failed_until.pop(row[0],None)
                 except Exception as exc:
@@ -164,5 +165,5 @@ class SettlementRecovery:
                         self.adapter.ledger.grant_entitlement(entitlement,plan,self.adapter.runtime.reward_resolver)
                     self._sync_delivered(entitlement,plan)
                     self.adapter.service.queue_inventory_refresh(entitlement.character_id,entitlement.account_id,
-                        (item.list_type for item in plan.items))
+                        reward_inventory_lists(entitlement, plan))
                 except Exception as exc:self._log(exc)

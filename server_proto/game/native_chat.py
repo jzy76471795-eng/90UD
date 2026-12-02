@@ -9,12 +9,34 @@ DSTR is u32 byte length followed by current-client codepage bytes.
 """
 from collections import deque
 from dataclasses import dataclass
+import logging
+import sqlite3
 import struct
+import time
 from threading import RLock
 
 from game.raid.runtime import RaidError
 
 _LOCK = RLock()
+LOG = logging.getLogger(__name__)
+
+
+def migrate_chat_records(repo):
+    with repo.inventory_transaction_scope() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS manager_chat_records(
+            id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, account_id INTEGER NOT NULL,
+            character_id INTEGER NOT NULL, character_name TEXT NOT NULL, channel_id INTEGER NOT NULL,
+            scope TEXT NOT NULL, message TEXT NOT NULL, peer_account_id INTEGER NOT NULL DEFAULT 0,
+            peer_character_id INTEGER NOT NULL DEFAULT 0, peer_name TEXT NOT NULL DEFAULT '')""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS manager_chat_records_recent
+            ON manager_chat_records(created_at DESC,id DESC)""")
+
+
+def _chat_text(raw):
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('cp936')
 
 
 def _string(raw, offset, maximum, *, empty=False):
@@ -91,6 +113,28 @@ class NativeChat:
         self.server = server
         self._queues = {}
         self._lock = RLock()
+        self._chat_schema_ready = False
+        self._chat_log_failed = False
+
+    def _record_accepted_chat(self, sender, name, scope, message, peer):
+        repo = self.server._repo()
+        try:
+            if not self._chat_schema_ready:
+                migrate_chat_records(repo)
+                self._chat_schema_ready = True
+            peer_account, peer_character, peer_name = peer
+            with repo.open() as conn:
+                conn.execute("""INSERT INTO manager_chat_records(
+                    created_at,account_id,character_id,character_name,channel_id,scope,message,
+                    peer_account_id,peer_character_id,peer_name) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (int(time.time()), sender[2], sender[4], name, sender[3], scope,
+                     _chat_text(message), peer_account, peer_character, peer_name))
+        except sqlite3.Error as error:
+            if not self._chat_log_failed:
+                LOG.warning("GM chat record write unavailable (%s)", type(error).__name__)
+            self._chat_log_failed = True
+        else:
+            self._chat_log_failed = False
 
     def _directory(self):
         value = getattr(self.server, 'native_game_connections', None)
@@ -191,6 +235,7 @@ class NativeChat:
             if kind == 0x1f:
                 out_body += dstring(name)
         recipients = []
+        whisper_peer = (0, 0, "")
         for recipient in directory.chat_selections():
             if recipient[3] != sender[3]:
                 continue
@@ -201,6 +246,7 @@ class NativeChat:
                         and (not scope[1] or recipient[4] == scope[1])
                         and whisper_name_matches(bytes(other.name_bytes), scope[2])):
                     recipients.append(recipient)
+                    whisper_peer = (recipient[2], recipient[4], str(other.name))
             else:
                 try:
                     if self._scope(peer, kind) == scope:
@@ -223,6 +269,9 @@ class NativeChat:
             for recipient in recipients:
                 queue = self._queues.setdefault(recipient[0], deque(maxlen=128))
                 queue.append(_Message(sender, recipient, scope, out_opcode, out_body))
+        if recipients:
+            log_scope = 'raid_notice' if opcode == 0x298 else scope[0]
+            self._record_accepted_chat(sender, str(record.name), log_scope, message, whisper_peer)
         packets = [self.server._codec_response(1, 0x11, b'\x01')] if opcode == 0x11 else []
         return packets, 'native chat queued recipients=%d' % len(recipients)
 

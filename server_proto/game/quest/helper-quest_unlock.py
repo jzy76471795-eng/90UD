@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from game.quest.achievement_refresh import map_access_achievement_ids
 from game.quest.quest_common import active_pairs_from_rows, build_clear_quest_list_0164
 from game.quest.quest_session import (
     bind_session_quest_state,
@@ -49,6 +50,9 @@ def ensure_unlock_and_finished_ids(
         int(character_id),
     )
     finished_ids = list(finished_projection["finished_ids"])
+    map_access_ids = map_access_achievement_ids(repo, character_id)
+    if map_access_ids:
+        finished_ids = sorted(set(finished_ids) | map_access_ids)
     expired_daily_finished_ids = list(
         finished_projection["expired_daily_finished_ids"]
     )

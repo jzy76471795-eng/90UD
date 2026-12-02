@@ -12,11 +12,12 @@ from typing import Any, Iterable
 from game.character.fatigue_flow import RESET_UTC_OFFSET_SECONDS
 from game.character.item_metadata import job_label_for_id
 from pvf import pvf_runtime
+from pvf.item_server_rules import read_item_server_rules
 
 
 STACKABLE_LIST_PATH = "stackable/stackable.lst"
 EXP_BONUS_CACHE_DOMAIN = "exp_bonus_consumables"
-EXP_BONUS_CACHE_VERSION = 3
+EXP_BONUS_CACHE_VERSION = 5
 EXP_BONUS_RATE_SCALE = 1_000_000
 MAX_EXP_BONUS_RATE_PPM = 100 * EXP_BONUS_RATE_SCALE
 MAX_EXP_BONUS_DURATION_MS = 365 * 24 * 60 * 60 * 1000
@@ -247,9 +248,12 @@ def parse_exp_bonus_consumable_rule(
     text: str,
     *,
     source_path: str,
+    quest_exp_only: bool = False,
 ) -> ExpBonusConsumableRule | None:
-    quest_bonus = int(item_id) == 10304122 and "[quest_growth_drug]" in _section(text, "action type").casefold()
-    rate_body = _section(text, "quest exp bonus rate" if quest_bonus else "exp bonus rate")
+    quest_action = "[quest_growth_drug]" in _section(text, "action type").casefold()
+    quest_rate = _section(text, "quest exp bonus rate") if quest_exp_only or quest_action else ""
+    quest_bonus = bool(quest_exp_only or quest_rate)
+    rate_body = quest_rate or _section(text, "exp bonus rate")
     if not rate_body:
         return None
 
@@ -358,15 +362,21 @@ def build_exp_bonus_consumable_index(
 
 def build_exp_bonus_consumable_index_from_reader(reader: Any) -> ExpBonusConsumableIndex:
     paths = _parse_stackable_paths(reader.read_text(STACKABLE_LIST_PATH))
+    item_rules = read_item_server_rules(reader)
     rules: list[ExpBonusConsumableRule] = []
     for item_id, source_path in paths:
+        server_rule = item_rules.get(item_id)
+        quest_exp_only = server_rule is not None and server_rule.quest_exp_only
         rule = parse_exp_bonus_consumable_rule(
             item_id,
             reader.read_text(source_path),
             source_path=source_path,
+            quest_exp_only=quest_exp_only,
         )
         if rule is not None:
             rules.append(rule)
+        elif quest_exp_only:
+            raise ValueError(f"quest experience item {item_id} has no PVF bonus rate")
     return build_exp_bonus_consumable_index(
         rules,
         scanned_stackable_count=len(paths),
