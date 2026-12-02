@@ -62,17 +62,20 @@ def initialize() -> None:
             pass
 
 
-def wait_for_control(game: subprocess.Popen) -> None:
+def wait_for_control(game: subprocess.Popen, port: int) -> None:
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         if game.poll() is not None:
             raise RuntimeError(f"Game service exited with code {game.returncode}.")
         try:
-            with socket.create_connection((LOOPBACK, 17600), timeout=1):
-                return
-        except OSError:
-            time.sleep(0.5)
-    raise RuntimeError("Game control service did not start within five minutes.")
+            with socket.create_connection((LOOPBACK, port), timeout=1):
+                with closing(sqlite3.connect(DATABASE.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                    if db.execute("SELECT 1 FROM character_wallet_migrations LIMIT 1").fetchone():
+                        return
+        except (OSError, sqlite3.Error):
+            pass
+        time.sleep(0.5)
+    raise RuntimeError("Game control or wallet migration did not become ready within five minutes.")
 
 
 def stop(process: subprocess.Popen) -> None:
@@ -93,6 +96,7 @@ def main() -> None:
     parser.add_argument("--advertise-host", type=ipaddress.IPv4Address, default=ipaddress.IPv4Address(LOOPBACK))
     parser.add_argument("--channel-port", type=int, choices=range(1, 65536), default=7001, metavar="PORT")
     parser.add_argument("--game-port", type=int, choices=range(1, 65536), default=10052, metavar="PORT")
+    parser.add_argument("--control-port", type=int, choices=range(1, 65536), default=17600, metavar="PORT")
     args = parser.parse_args()
 
     if os.name != "nt":
@@ -121,6 +125,13 @@ def main() -> None:
         "USDOF_SQLITE_DB": str(DATABASE),
         "USDOF_LAUNCHER_TOKEN": secrets.token_hex(32),
     })
+    # Match the wire settings used by the bundled Windows session launcher.
+    env.setdefault("USDOF_GAME_PLAIN_WIRE", "0")
+    env.setdefault("USDOF_GAME_C2S_PLAIN_WIRE", "1")
+    env.setdefault("USDOF_GAME_S2C_PLAIN_WIRE", "0")
+    env.setdefault("USDOF_GAME_PLAIN_WIRE_HEADER", "16")
+    env.setdefault("USDOF_GAME_CHANNEL_INDEX", "10")
+    env.setdefault("USDOF_CN2018_SHOP", "1")
     if args.game_port != 10052:
         env.setdefault("USDOF_CHANNELINFO_PORT_BASE", str(args.game_port))
     command = [
@@ -128,11 +139,13 @@ def main() -> None:
         "--host", str(args.host), "--advertise-host", str(args.advertise_host),
         "--channel-port", str(args.channel_port), "--game-port", str(args.game_port),
         "--control-host", LOOPBACK, "--login-host", LOOPBACK,
+        "--control-port", str(args.control_port),
+        "--game-probes", "0x0000",
         "--db-path", str(DATABASE), "--game-db-userinfo",
     ]
     game = subprocess.Popen(command, cwd=ROOT, env=env)
     try:
-        wait_for_control(game)
+        wait_for_control(game, args.control_port)
         manager = subprocess.Popen([str(gm_exe), "-config", str(MANAGER_CONFIG)], cwd=ROOT)
         try:
             print("Management service is starting. Press Ctrl+C to stop both services.", flush=True)

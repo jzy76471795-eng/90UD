@@ -2,15 +2,15 @@
 
 ## 下载和准备
 
-在同一发布页下载以下三个文件。解压自建 ZIP 到有写入权限的目录。[GitHub 发布页](https://github.com/jzy76471795-eng/90UD/releases/tag/v2026.12.02)
+从 GitHub 下载最新 Windows 自建包并解压到有写入权限的目录。继续使用 `v2026.12.02` 提供的配套资源。[最新发布](https://github.com/jzy76471795-eng/90UD/releases/latest)
 
 | 文件 | 放在哪里或怎么用 |
 | --- | --- |
-| [90UD-Windows-x64-20261202.zip](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/90UD-Windows-x64-20261202.zip) | 解压后的文件夹是服务端根目录，内含 Python、游戏服务端、GM 工具、组队中继和空库初始化脚本。 |
+| [90UD-Windows-x64-20261202-hotfix.1.zip](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02-hotfix.1/90UD-Windows-x64-20261202-hotfix.1.zip) | 解压后的文件夹是服务端根目录，内含 Python、游戏服务端、GM 工具、组队中继和空库初始化脚本。 |
 | [Script.pvf](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/Script.pvf) | 本版的服务端游戏资源。放到解压目录的 `Start-90UD.cmd` 旁边，或启动时用 `--pvf` 指定路径。 |
 | [DFO.exe](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/DFO.exe) | 配套的游戏客户端主程序。放到完整客户端的根目录。要使用包内的客户端会话启动组件，把整个客户端按原目录结构放进自建目录下的 `USDOF` 文件夹。 |
 
-服务端需要 Windows x64。实际进游戏还需要同版本的完整客户端资源（如 `ImagePacks2`）和配套的玩家登录器。其他机器的玩家还需要能够访问搭建者配置的 IPv4 地址和 HTTPS 登录入口。
+服务端需要 Windows x64。组装客户端时，从完整的基准客户端复制一份，按发布顺序叠加对应更新包中的客户端资源，最后放入上表的配套 `DFO.exe`，并使用指向自建实例的玩家登录器。保留 `ImagePacks2` 等资源目录和客户端根目录的 `7z.exe`。配套 PVF 的客户端版本由实例自行登记，客户端与服务端的 PVF 文件可能有不同的校验值。其他机器的玩家还需要能够访问该实例的 IPv4 地址和 HTTPS 登录入口。
 
 ## 本机启动
 
@@ -28,6 +28,8 @@
    ```
 
 在启动窗口按 Ctrl+C 停止游戏服务和 GM 后台。迁移安装目录后，在 GM 配置中更新指向原目录的绝对路径。
+
+已有 `v2026.12.02` 实例时，先停止实例并备份 `instance`，再用新版的 `selfhost/start.py` 覆盖旧文件。这样可以沿用原安装路径中的实例库和配置。需要另起一套隔离实例时，可通过 `--channel-port`、`--game-port` 和 `--control-port` 使用独立端口，GM 和 HTTPS 端口在各实例的 `go-manager.json` 中设置。
 
 ## 开放给其他玩家
 
@@ -75,4 +77,4 @@
 
 ## 已验证的项目
 
-本版已验证从空库启动、频道和游戏服务监听、GM 管理接口认证，以及玩家 HTTPS 注册和登录会话。选角和进图仍需使用搭建者的配套客户端实测。
+原版已验证空库启动、GM 管理认证和 HTTPS 注册登录。修正版使用与自建客户端匹配的进服设置，等本地库就绪后再启动 GM 和 HTTPS，并为支持该资源的客户端提供冒险团扩展商店数据。公开版的客户端界面仍需与所用登录器和客户端资源一起验证。
