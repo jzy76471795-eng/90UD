@@ -89,9 +89,10 @@ class ReturnSelectCharacterService:
                 "native_loadout_abort_ack_write_fail:%s" % type(exc).__name__
             )
 
+        from game.character.buff_cast_sync import sync as sync_registered_cast_status
+        packets = sync_registered_cast_status(self.server, session, in_dungeon=False)
         self._clear_session_to_charselect(session)
 
-        packets: list[bytes] = []
         notes: list[str] = []
         if native_loadout_note:
             notes.append(native_loadout_note)
@@ -180,6 +181,7 @@ class ReturnSelectCharacterService:
         if callable(clear_waiting_position):
             clear_waiting_position()
         reset_run_room_state(session)
+        session.buff_cast_projection = None
         session.selected_character_id = None
         session.selected_slot = None
         session.selected_character_name = None

@@ -33,8 +33,16 @@ def apply_currency_set(repo, character_id, params):
     if type(character_id) is not int or character_id <= 0:
         _error('INVALID_PARAMS', 'character_id must be positive', 400)
     with repo.inventory_transaction_scope() as conn:
+        mysql = getattr(conn, 'dialect', None) == 'mysql'
         if currency in {'gold', 'revive_coin'}:
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if mysql:
+                table_names = conn.execute(
+                    "SELECT TABLE_NAME FROM information_schema.TABLES "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'"
+                )
+            else:
+                table_names = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            tables = {row[0] for row in table_names}
             required = {'account_wallets', 'character_wallets', 'character_wallet_migrations', 'character_items'}
             if currency == 'revive_coin':
                 required.add('account_revive_coin_ledger')
@@ -73,7 +81,13 @@ def apply_currency_set(repo, character_id, params):
             # These are the reviewed authority columns, never SQL supplied by
             # the browser. Keep the current server's next-start semantics for
             # Cera; token storage is exposed without claiming client support.
-            columns = {row[1] for row in conn.execute('PRAGMA table_info(accounts)')}
+            if mysql:
+                columns = {row[0] for row in conn.execute(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='accounts'"
+                )}
+            else:
+                columns = {row[1] for row in conn.execute('PRAGMA table_info(accounts)')}
             if currency not in columns:
                 _error('CURRENCY_FIELD_MISSING', 'server account currency column missing', 501)
             row = conn.execute('SELECT %s FROM accounts WHERE account_id=?' % currency,

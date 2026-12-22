@@ -485,6 +485,8 @@ class ActiveExpBonusEffect:
 
 def _ensure_effect_schema(conn: Any, *, quest_bonus: bool = False) -> str:
     table = "character_quest_exp_bonus_effects" if quest_bonus else "character_exp_bonus_effects"
+    if getattr(conn, "dialect", None) == "mysql":
+        return table
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {table} (
@@ -554,8 +556,10 @@ def activate_exp_bonus_consumable_at(
         return False, "wallet_slot_forbidden", detail
 
     with repo.open() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         table = _ensure_effect_schema(conn, quest_bonus=rule.quest_bonus)
+        mysql = getattr(conn, "dialect", None) == "mysql"
         character = conn.execute(
             "SELECT level, job FROM characters "
             "WHERE character_id = ? AND delete_flag = 0",
@@ -628,11 +632,12 @@ def activate_exp_bonus_consumable_at(
         if rule.quest_bonus:
             # The CN elixir tooltip specifies one use per character every day at 06:00.
             # The active effect can expire or be removed independently of this count.
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS character_quest_exp_elixir_usage ("
-                "character_id INTEGER PRIMARY KEY REFERENCES characters(character_id) ON DELETE CASCADE, "
-                "day_number INTEGER NOT NULL)"
-            )
+            if not mysql:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS character_quest_exp_elixir_usage ("
+                    "character_id INTEGER PRIMARY KEY REFERENCES characters(character_id) ON DELETE CASCADE, "
+                    "day_number INTEGER NOT NULL)"
+                )
             day_number = (now + RESET_UTC_OFFSET_SECONDS) // 86400
             previous = conn.execute(
                 "SELECT day_number FROM character_quest_exp_elixir_usage WHERE character_id=?",
@@ -641,11 +646,14 @@ def activate_exp_bonus_consumable_at(
             if ((previous is not None and previous[0] >= day_number)
                     or (active_row is not None and (int(active_row[2]) + RESET_UTC_OFFSET_SECONDS) // 86400 == day_number)):
                 return False, "quest_exp_elixir_daily_limit", detail
-            conn.execute(
-                "INSERT INTO character_quest_exp_elixir_usage(character_id,day_number) VALUES (?,?) "
-                "ON CONFLICT(character_id) DO UPDATE SET day_number=excluded.day_number",
-                (cid, day_number),
-            )
+            usage_insert = "INSERT INTO character_quest_exp_elixir_usage(character_id,day_number) VALUES (?,?) "
+            if mysql:
+                conn.execute(usage_insert + "ON DUPLICATE KEY UPDATE day_number=?", (cid, day_number, day_number))
+            else:
+                conn.execute(
+                    usage_insert + "ON CONFLICT(character_id) DO UPDATE SET day_number=excluded.day_number",
+                    (cid, day_number),
+                )
 
         remaining = original_count - 1
         if remaining <= 0:
@@ -658,26 +666,26 @@ def activate_exp_bonus_consumable_at(
             )
 
         expires_at = min(0x7FFFFFFFFFFFFFFF, now + int(rule.duration_seconds))
-        conn.execute(
+        insert = (
             f"INSERT INTO {table} "
             "(character_id, source_item_id, bonus_rate_ppm, activated_at, "
             "expires_at, source_path) VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(character_id) DO UPDATE SET "
-            "source_item_id = excluded.source_item_id, "
-            "bonus_rate_ppm = excluded.bonus_rate_ppm, "
-            "activated_at = excluded.activated_at, "
-            "expires_at = excluded.expires_at, "
-            "source_path = excluded.source_path, "
-            "updated_at = CURRENT_TIMESTAMP",
-            (
-                cid,
-                item_id,
-                int(rule.bonus_rate_ppm),
-                now,
-                expires_at,
-                str(rule.source_path),
-            ),
         )
+        fields = (item_id, int(rule.bonus_rate_ppm), now, expires_at, str(rule.source_path))
+        if mysql:
+            conn.execute(
+                insert + "ON DUPLICATE KEY UPDATE source_item_id=?, bonus_rate_ppm=?, "
+                "activated_at=?, expires_at=?, source_path=?, updated_at=CURRENT_TIMESTAMP",
+                (cid, *fields, *fields),
+            )
+        else:
+            conn.execute(
+                insert + "ON CONFLICT(character_id) DO UPDATE SET "
+                "source_item_id=excluded.source_item_id, bonus_rate_ppm=excluded.bonus_rate_ppm, "
+                "activated_at=excluded.activated_at, expires_at=excluded.expires_at, "
+                "source_path=excluded.source_path, updated_at=CURRENT_TIMESTAMP",
+                (cid, *fields),
+            )
         detail.update(
             {
                 "removed": 1,

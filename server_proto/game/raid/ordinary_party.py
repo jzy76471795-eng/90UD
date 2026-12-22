@@ -384,6 +384,11 @@ class OrdinaryParties:
             raise RaidError('solo owner publication unavailable: %s: %s' % (type(exc).__name__, exc)) from exc
 
     def display_group(self, entry, character_id, fallback):
+        # A disconnected raid seat keeps admission, never an ordinary squad number.
+        # free_group also consumes this projection before reserving a new label.
+        lease = getattr(self.service, '_disconnected', {}).get(character_id)
+        if lease is not None and lease.entry.domain is entry.domain:
+            return 0
         if not self.uses(entry):
             return fallback
         for party in self._parties.values():
@@ -487,7 +492,7 @@ class OrdinaryParties:
             raid._install_ordinary_issuer(self)
             return raid._issue_ordinary_run(self, session.selected_character_id, members, self.key(party), publication)
 
-    def preparation_error(self, session):
+    def preparation_error(self, session, *, propagate_pending=False):
         """Validate exact recipient receipts once per party; encode nothing."""
         with self.service._lock:
             try:
@@ -506,17 +511,21 @@ class OrdinaryParties:
                     if snapshot is None:
                         return 'member %s has no current native party snapshot' % actor.character_id
                     if snapshot.clearing:
-                        return 'member %s still has a native party clear pending' % actor.character_id
+                        raise NativePublicationPending('member %s still has a native party clear pending' % actor.character_id)
                     if self.service.native_party._sent.get(own) != snapshot:
-                        return 'member %s current native address/party snapshot has not been sent' % actor.character_id
+                        raise NativePublicationPending('member %s current native address/party snapshot has not been sent' % actor.character_id)
                 return None
+            except NativePublicationPending as exc:
+                if propagate_pending:
+                    raise
+                return str(exc)
             except (RaidError, ValueError, TypeError) as exc:
                 return str(exc) or type(exc).__name__
 
     def ready(self, session):
         return self.preparation_error(session) is None
 
-    def all_ready(self, entry):
+    def all_ready(self, entry, *, propagate_pending=False):
         with self.service._lock:
             self._preparation_failure = None
             checked = set()
@@ -533,8 +542,11 @@ class OrdinaryParties:
                     key = self.key(party) if party is not None else ('solo', member.character_id)
                     if key in checked:
                         continue
-                    error = (None if self.ready(session) else
-                             self.preparation_error(session) or 'ordinary party is not prepared')
+                    error = self.preparation_error(session, propagate_pending=propagate_pending)
+                except NativePublicationPending as exc:
+                    if propagate_pending:
+                        raise
+                    error = str(exc)
                 except (RaidError, ValueError, TypeError) as exc:
                     error = str(exc) or type(exc).__name__
                 if error is not None:
@@ -766,7 +778,9 @@ class OrdinaryParties:
             self.service.native_party.prepare_clear(session)
             packets = self._packets(session) if getattr(session, 'enter_seria_settled', False) else []
             packets.append(ack)
-            return packets, 'ordinary party left; raid/group/admission retained and automatic preparation paused'
+            outcome = 'removed' if party is not None else 'already_absent'
+            return packets, ('ordinary party left; raid/group/admission retained and automatic preparation paused'
+                             ' seat=' + outcome)
 
     def create(self, session, body):
         request = NativeSoloParty._request(body)

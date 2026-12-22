@@ -43,10 +43,18 @@ def _legacy_game_ports(game_ports, reserved):
 
 class GameSessionService:
     def __init__(self, game_server, channel_server, *, host="127.0.0.1", port=17602,
-                 db_path=None, pvf_profile="cain-pvf-paired", pvf_sha256="", registry=None):
+                 db_path=None, pvf_profile="cain-pvf-paired", pvf_sha256="", registry=None,
+                 mysql_backend=None):
         self.game_server, self.channel_server = game_server, channel_server
-        self.account_repository = AccountLoginRepository(db_path)
-        self.store = MailStore(self.account_repository.db_path)
+        self.account_repository = AccountLoginRepository(db_path, mysql_backend=mysql_backend)
+        self.store = MailStore(self.account_repository.db_path, mysql_backend=mysql_backend)
+        self._mysql_backend = mysql_backend
+        self._mysql_errors = ()
+        if mysql_backend is not None:
+            from mysql_backend import MySQLWriteGateUnavailable
+            from pymysql import MySQLError
+
+            self._mysql_errors = (MySQLError, MySQLWriteGateUnavailable)
         self.pvf_profile, self.pvf_sha256 = pvf_profile, pvf_sha256
         self.registry = registry or get_login_registry()
         relay_config=os.environ.get('USDOF_PARTY_RELAY_CONFIG','').strip()
@@ -150,6 +158,46 @@ class GameSessionService:
             raise LoginApiError(401, "AUTH_FAILED", "invalid session")
         return identity
 
+    def _record_login(self, aid, ip, device_id, encoded, session_id):
+        with self.store.transaction() as conn:
+            if self._mysql_backend is None:
+                credential_matches = conn.execute(
+                    "UPDATE accounts SET last_login_ip=?,last_login_at=? WHERE account_id=? AND password_hash=?",
+                    (ip, stamp(), aid, encoded),
+                ).rowcount == 1
+            else:
+                row = conn.execute(
+                    "SELECT password_hash FROM accounts WHERE account_id=? FOR UPDATE", (aid,),
+                ).fetchone()
+                credential_matches = row is not None and hmac.compare_digest(
+                    str(row[0]).encode("utf-8"), encoded.encode("utf-8"),
+                )
+                if credential_matches:
+                    # A repeat login can write the same IP and second. The locked
+                    # credential check gives the result independently of rowcount.
+                    conn.execute(
+                        "UPDATE accounts SET last_login_ip=?,last_login_at=? WHERE account_id=?",
+                        (ip, stamp(), aid),
+                    )
+            if not credential_matches or not self.store.allows(conn, aid, ip, device_id):
+                raise LoginApiError(401, "AUTH_FAILED", "credential or policy changed")
+
+            updated_at = stamp()
+            if self._mysql_backend is None:
+                conn.execute("""INSERT INTO gmkit_identity(account_id,remote_ip,machine_id,trusted_machine,updated_at)
+                    VALUES(?,?,?,0,?) ON CONFLICT(account_id) DO UPDATE SET remote_ip=excluded.remote_ip,
+                    machine_id=excluded.machine_id,trusted_machine=0,updated_at=excluded.updated_at""",
+                             (aid, ip, device_id, updated_at))
+            else:
+                conn.execute("""INSERT INTO gmkit_identity(account_id,remote_ip,machine_id,trusted_machine,updated_at)
+                    VALUES(?,?,?,0,?) ON DUPLICATE KEY UPDATE remote_ip=?,machine_id=?,trusted_machine=0,updated_at=?""",
+                             (aid, ip, device_id, updated_at, ip, device_id, updated_at))
+            conn.execute("""INSERT INTO gmkit_account_logins
+                (account_id,remote_ip,machine_id,machine_source,session_id,created_at)
+                VALUES(?,?,?,?,?,?)""",
+                         (aid, ip, device_id, "launcher-reported" if device_id else "legacy-unreported",
+                          session_id, stamp()))
+
     def _create(self, body):
         self._fields(body, {"account_id", "account", "password_hash", "remote_ip", "device_id", "advertise_host"})
         if not self._services_ready():
@@ -175,16 +223,7 @@ class GameSessionService:
             code = "MULTI_OPEN_LIMIT" if "device game limit" in str(exc) else "SESSION_CONFLICT"
             raise LoginApiError(409, code, str(exc)) from None
         try:
-            with self.store.transaction() as conn:
-                changed = conn.execute("UPDATE accounts SET last_login_ip=?,last_login_at=? WHERE account_id=? AND password_hash=?",
-                                       (ip, stamp(), aid, encoded)).rowcount
-                if changed != 1 or not self.store.allows(conn, aid, ip, body["device_id"]):
-                    raise LoginApiError(401, "AUTH_FAILED", "credential or policy changed")
-                conn.execute("""INSERT INTO gmkit_identity(account_id,remote_ip,machine_id,trusted_machine,updated_at)
-                    VALUES(?,?,?,0,?) ON CONFLICT(account_id) DO UPDATE SET remote_ip=excluded.remote_ip,
-                    machine_id=excluded.machine_id,trusted_machine=0,updated_at=excluded.updated_at""", (aid, ip, body["device_id"], stamp()))
-                conn.execute("INSERT INTO gmkit_account_logins(account_id,remote_ip,machine_id,machine_source,session_id,created_at) VALUES(?,?,?,?,?,?)",
-                    (aid, ip, body["device_id"], "launcher-reported" if body["device_id"] else "legacy-unreported", identity.login_session_id, stamp()))
+            self._record_login(aid, ip, body["device_id"], encoded, identity.login_session_id)
         except BaseException:
             self.registry.revoke(token)
             raise
@@ -265,10 +304,11 @@ class GameSessionService:
         if action == "adventure_operation":
             if not isinstance(body, dict) or body.get("action") not in (
                 "state", "buy", "use_capsule", "weekly_status", "weekly_sign", "weekly_make_up", "weekly_claim",
+                "name_decoration",
             ):
                 raise LoginApiError(400, "INVALID_REQUEST", "invalid adventure action")
             fields = {"action", "request_id"}
-            if body["action"] not in ("state", "weekly_status"):
+            if body["action"] not in ("state", "weekly_status", "name_decoration"):
                 fields.update(("character_id", "connection_generation"))
             if body["action"] in ("buy", "use_capsule"):
                 fields.add("quantity")
@@ -286,6 +326,13 @@ class GameSessionService:
             if not self._services_ready() or not callable(operation):
                 raise LoginApiError(503, "SERVER_NOT_READY", "game services are not ready")
             return operation(identity, {name: body[name] for name in fields})
+        if action == "storage_identity":
+            self._fields(body, set())
+            if self._mysql_backend is None:
+                return {"backend": "sqlite"}
+            with self.store.connect() as conn:
+                schema, server_uuid = conn.execute("SELECT DATABASE(), @@server_uuid").fetchone()
+            return {"backend": "mysql", "schema": schema, "server_uuid": server_uuid}
         if action == "meta":
             self._fields(body, {"advertise_host"})
             host = str(ipaddress.IPv4Address(body["advertise_host"]))
@@ -300,7 +347,10 @@ class GameSessionService:
                     "opaque_token": str(getattr(self.game_server, "launcher_token", "")),
                     "tail": [0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,0]}}
         if action == "create":
-            return self._create(body)
+            try:
+                return self._create(body)
+            except self._mysql_errors:
+                raise LoginApiError(503, "LOGIN_STORAGE_UNAVAILABLE", "game session storage is unavailable") from None
         if action == 'relay_grant':
             self._fields(body, {'token','remote_ip','request_id'})
             identity=self._resolve({'token':body['token'],'remote_ip':body['remote_ip']})

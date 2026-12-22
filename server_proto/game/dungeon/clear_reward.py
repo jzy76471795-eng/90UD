@@ -63,6 +63,10 @@ class ClearRewardPlan:
     paid_cost: int = 0
     seed_before: int = 0
     seed_after: int = 0
+    black_diamond_item_id: int = 0
+    black_diamond_item_count: int = 0
+    black_diamond_active: bool = False
+    black_diamond_gold: int = 0
 
     def as_session_dict(
         self, *, free_delivered: bool = False
@@ -90,6 +94,10 @@ class ClearRewardPlan:
             "paid_delivered": False,
             "seed_before": int(self.seed_before) & 0xFFFFFFFF,
             "seed_after": int(self.seed_after) & 0xFFFFFFFF,
+            "black_diamond_gold": int(self.black_diamond_gold),
+            "black_diamond_item_id": int(self.black_diamond_item_id),
+            "black_diamond_item_count": int(self.black_diamond_item_count),
+            "black_diamond_active": bool(self.black_diamond_active),
         }
 
 
@@ -469,6 +477,7 @@ def build_clear_reward_plan(
     visited_room_count: int,
     total_room_count: int,
     seed: int,
+    black_diamond_active: bool = False,
 ) -> ClearRewardPlan:
     """Generate the ordinary solo free/paid reward set exactly once per run."""
     config = get_clear_reward_config()
@@ -476,6 +485,13 @@ def build_clear_reward_plan(
     lcg = DnfLcg(seed_before or 1)
     level = max(1, min(200, int(dungeon_level)))
     diff = max(0, int(difficulty))
+    exploration_rate = config.exploration_item_rate(
+        total_room_count, visited_room_count
+    )
+    if black_diamond_active and not {
+        "pcroom default", "pcroom event", "pcroom bonus"
+    }.issubset(config.drop_profiles):
+        raise RuntimeError("clearreward [drop prob] lacks Black Diamond profiles")
 
     free_gold = _roll_free_gold(
         config,
@@ -485,18 +501,15 @@ def build_clear_reward_plan(
     )
     free_item_id, free_item_count = _roll_item_card(
         config,
-        profile="default",
+        profile="pcroom default" if black_diamond_active else "default",
         dungeon_level=level,
         difficulty=diff,
-        create_rate=config.exploration_item_rate(
-            total_room_count,
-            visited_room_count,
-        ),
+        create_rate=exploration_rate,
         lcg=lcg,
     )
     paid_item_id, paid_item_count = _roll_item_card(
         config,
-        profile="event",
+        profile="pcroom event" if black_diamond_active else "event",
         dungeon_level=level,
         difficulty=diff,
         create_rate=config.paid_card_create_rate,
@@ -505,6 +518,25 @@ def build_clear_reward_plan(
     paid_cost = (
         config.paid_card_cost(level) if paid_item_id > 0 and paid_item_count > 0 else 0
     )
+    bonus_gold = bonus_id = bonus_count = 0
+    if black_diamond_active:
+        # An independent deterministic roll leaves the ordinary sequence
+        # untouched. The personal run seed already includes the character.
+        bonus_lcg = DnfLcg((seed_before ^ 0xC2B2AE35) or 1)
+        bonus_id, bonus_count = _roll_item_card(
+            config,
+            profile="pcroom bonus",
+            dungeon_level=level,
+            difficulty=diff,
+            create_rate=exploration_rate,
+            lcg=bonus_lcg,
+        )
+        # A Black Diamond clear always has a separate card. Use the same
+        # local PVF gold range for its guaranteed gold, and keep the existing
+        # pcroom item roll and the ordinary card random stream.
+        bonus_gold = max(1, _roll_free_gold(
+            config, dungeon_level=level, difficulty=diff, lcg=bonus_lcg,
+        ))
     return ClearRewardPlan(
         free_gold=free_gold,
         free_item_id=free_item_id,
@@ -515,6 +547,10 @@ def build_clear_reward_plan(
         paid_cost=paid_cost,
         seed_before=seed_before,
         seed_after=int(lcg.seed),
+        black_diamond_item_id=bonus_id,
+        black_diamond_item_count=bonus_count,
+        black_diamond_active=black_diamond_active,
+        black_diamond_gold=bonus_gold,
     )
 
 

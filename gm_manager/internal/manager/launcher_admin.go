@@ -50,8 +50,14 @@ func (s *Service) launcherAdminUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fail(400, "invalid_patch", "需要摘要一致、768KiB以内的32位DLL"), "")
 		return
 	}
-	s.mutate(w, r, body, "登录器补丁", "patches.upload", body.SHA, func(tx *sql.Tx) (any, error) {
-		_, err := tx.ExecContext(r.Context(), "INSERT INTO gmkit_patch_blobs(sha256,data,bytes) VALUES(?,?,?) ON CONFLICT(sha256) DO UPDATE SET data=excluded.data,bytes=excluded.bytes", body.SHA, data, len(data))
+	s.mutateGameData(w, r, body, "登录器补丁", "patches.upload", body.SHA, func(tx *sql.Tx) (any, error) {
+		query := "INSERT INTO gmkit_patch_blobs(sha256,data,bytes) VALUES(?,?,?) ON CONFLICT(sha256) DO UPDATE SET data=excluded.data,bytes=excluded.bytes"
+		args := []any{body.SHA, data, len(data)}
+		if s.config.usesMySQL() {
+			query = "INSERT INTO gmkit_patch_blobs(sha256,data,bytes) VALUES(?,?,?) ON DUPLICATE KEY UPDATE data=?,bytes=?"
+			args = append(args, data, len(data))
+		}
+		_, err := tx.ExecContext(r.Context(), query, args...)
 		return map[string]any{"sha256": body.SHA, "bytes": len(data)}, err
 	})
 }
@@ -92,7 +98,7 @@ func (s *Service) launcherAdminPublish(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[item.File] = true
 	}
-	s.mutate(w, r, body, "登录器补丁", "patches.publish", "current", func(tx *sql.Tx) (any, error) {
+	s.mutateGameData(w, r, body, "登录器补丁", "patches.publish", "current", func(tx *sql.Tx) (any, error) {
 		revision := 0
 		raw := "[]"
 		err := tx.QueryRowContext(r.Context(), "SELECT revision,manifest FROM gmkit_patch_current WHERE id=1").Scan(&revision, &raw)
@@ -119,7 +125,14 @@ func (s *Service) launcherAdminPublish(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(body.Items, func(i, j int) bool { return body.Items[i].File < body.Items[j].File })
 		revision++
-		_, err = tx.ExecContext(r.Context(), "INSERT INTO gmkit_patch_current(id,revision,manifest) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,manifest=excluded.manifest", revision, jsonText(body.Items))
+		query := "INSERT INTO gmkit_patch_current(id,revision,manifest) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,manifest=excluded.manifest"
+		manifest := jsonText(body.Items)
+		args := []any{revision, manifest}
+		if s.config.usesMySQL() {
+			query = "INSERT INTO gmkit_patch_current(id,revision,manifest) VALUES(1,?,?) ON DUPLICATE KEY UPDATE revision=?,manifest=?"
+			args = append(args, revision, manifest)
+		}
+		_, err = tx.ExecContext(r.Context(), query, args...)
 		return map[string]any{"revision": revision, "items": body.Items}, err
 	})
 }
@@ -145,7 +158,7 @@ func (s *Service) launcherAdminSign(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fail(503, "signing_unavailable", "签名密钥类型无效"), "")
 		return
 	}
-	s.mutate(w, r, body, "登录器资源", "resources.sign", body.SHA, func(tx *sql.Tx) (any, error) {
+	s.mutateGameData(w, r, body, "登录器资源", "resources.sign", body.SHA, func(tx *sql.Tx) (any, error) {
 		raw, _ := hex.DecodeString(body.SHA)
 		digest := sha256.Sum256(append([]byte("90US-UPDATE-V1\x00resources\x00"), raw...))
 		signature, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, digest[:], &rsa.PSSOptions{SaltLength: 32, Hash: crypto.SHA256})

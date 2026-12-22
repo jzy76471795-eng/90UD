@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
- "bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,7 +30,7 @@ func LoadCurrentLauncherTemplate(gmDir string) (*LauncherTemplate, error) {
 		return nil, err
 	}
 	payload, _, err := launcherbundle.Read(f, info.Size(), 512<<20, launcherbundle.HostMagic)
-	if err != nil || !(len(payload)>=2&&string(payload[:2])=="MZ" || bytes.HasPrefix(payload,[]byte("PY90_HOST_AESGCM_V1\n"))&&len(payload)>len("PY90_HOST_AESGCM_V1\n")+28) {
+	if err != nil || !(len(payload) >= 2 && string(payload[:2]) == "MZ" || bytes.HasPrefix(payload, []byte("PY90_HOST_AESGCM_V1\n")) && len(payload) > len("PY90_HOST_AESGCM_V1\n")+28) {
 		return nil, errors.New("当前GM使用原版玩家登录器，请使用原版模板及配套运行库")
 	}
 	if err = verifyLauncherProtection(template, payload); err != nil {
@@ -79,12 +79,19 @@ func verifyLauncherProtection(template *LauncherTemplate, host []byte) error {
 	}
 	h := sha256.Sum256(host)
 	validHex := func(s string, n int) bool { v, e := hex.DecodeString(s); return e == nil && len(v) == n }
-	encrypted := bytes.HasPrefix(host,[]byte("PY90_HOST_AESGCM_V1\n"))
- expectedMethod := "obfuscar+client-code-aesgcm-v2"
- if encrypted { expectedMethod="obfuscar+host-aesgcm-v1+client-code-aesgcm-v2" }
- if r.Schema != 1 || r.Method != expectedMethod || r.Renamed < 1 || r.GameVersion != 2 ||
+	encrypted := bytes.HasPrefix(host, []byte("PY90_HOST_AESGCM_V1\n"))
+	legacyMethod := "obfuscar+client-code-aesgcm-v2"
+	if encrypted {
+		legacyMethod = "obfuscar+host-aesgcm-v1+client-code-aesgcm-v2"
+	}
+	launcherOnly := encrypted && r.Method == "obfuscar+host-aesgcm-v1" &&
+		r.GameVersion == 0 && r.ProtectedGameSHA == "" && r.KeyID == ""
+	legacyProtection := r.Method == legacyMethod && r.GameVersion == 2 &&
+		validHex(r.ProtectedGameSHA, 32) && validHex(r.KeyID, 16)
+
+	if r.Schema != 1 || r.Renamed < 1 || (!launcherOnly && !legacyProtection) ||
 		r.TemplateSHA != template.SHA256 || r.HostSHA != hex.EncodeToString(h[:]) ||
-		!validHex(r.AssemblySHA, 32) || !validHex(r.OriginalGameSHA, 32) || !validHex(r.ProtectedGameSHA, 32) || !validHex(r.KeyID, 16) {
+		!validHex(r.AssemblySHA, 32) || !validHex(r.OriginalGameSHA, 32) {
 		return errors.New("登录器模板与保护构建证明不一致，请重新构建受保护模板")
 	}
 	return nil

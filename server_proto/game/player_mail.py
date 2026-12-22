@@ -14,6 +14,7 @@ import time
 ITEM_ID_BASE = 0x40000000
 MAX_ITEMS = 10
 MAX_GOLD = 999999999
+LOCAL_RECIPIENT_MODES = (0, 1)
 
 
 class MailError(ValueError):
@@ -67,7 +68,9 @@ def parse_query(body):
     reader = Reader(body)
     name, mode = reader.name(), reader.number('B')
     reader.finish()
-    if not name or mode != 0:
+    # The stock client can select either ordinary recipient option. Both
+    # resolve against the same local character store.
+    if not name or mode not in LOCAL_RECIPIENT_MODES:
         raise MailError('仅支持本服普通邮件。', 2)
     return name
 
@@ -95,7 +98,7 @@ def parse_send(opcode, body):
     reader.finish()
     if not name or gold > MAX_GOLD or len(text.encode('utf-16-le')) > 1024:
         raise MailError('邮件内容或金币数量无效。')
-    if special_id or mode:
+    if special_id or mode not in LOCAL_RECIPIENT_MODES:
         raise MailError('特殊邮件暂不支持，请使用普通邮件。')
     if len({p[1] for p in parts}) != len(parts):
         raise MailError('同一背包格不能重复作为附件。')
@@ -111,6 +114,10 @@ def postage(gold, item_count):
 
 def ensure_schema(conn):
     """Additive/idempotent old-save compatibility; never implicitly commits."""
+    if getattr(conn, "dialect", None) == "mysql":
+        if not has_schema(conn):
+            raise MailError('玩家邮件表尚未完成数据库迁移。')
+        return
     conn.execute('''CREATE TABLE IF NOT EXISTS gmkit_player_mails(
         mail_id INTEGER PRIMARY KEY REFERENCES gmkit_mails(id) ON DELETE CASCADE,
         sender_character_id INTEGER NOT NULL, sender_name TEXT NOT NULL,
@@ -121,6 +128,11 @@ def ensure_schema(conn):
 
 
 def has_schema(conn):
+    if getattr(conn, "dialect", None) == "mysql":
+        return conn.execute(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+            "AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ('gmkit_player_mails','gmkit_player_mail_items')"
+        ).fetchone()[0] == 2
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gmkit_player_mails'").fetchone() is not None
 
 
@@ -131,7 +143,11 @@ def owner(session):
 
 
 def recipient(conn, name, sender_cid):
-    rows = conn.execute('SELECT character_id,account_id,name,level,job,grow_type FROM characters WHERE name=? COLLATE BINARY AND delete_flag=0', (name,)).fetchall()
+    collation = 'utf8mb4_0900_bin' if getattr(conn, "dialect", None) == "mysql" else 'BINARY'
+    rows = conn.execute(
+        'SELECT character_id,account_id,name,level,job,grow_type FROM characters '
+        f'WHERE name COLLATE {collation}=? AND delete_flag=0', (name,),
+    ).fetchall()
     if len(rows) != 1:
         raise MailError('收件角色不存在或不唯一。', 21)
     row = dict(rows[0])
@@ -217,7 +233,8 @@ def send(server, session, opcode, body):
     if not confirmed or confirmed[0] != owner(session) or name not in (confirmed[2], confirmed[-1]) or not 0 <= time.monotonic() - confirmed[3] <= 300:
         raise MailError('请先确认收件人。')
     name = confirmed[2]
-    store, repo = store_for(server), server._repo()
+    repo = server._repo()
+    store = store_for(server, repository=repo)
     with repo.inventory_transaction_scope() as conn:
         cid = identity(server, session, conn)
         target = recipient(conn, name, cid)
@@ -305,15 +322,23 @@ def restore_item(conn, repo, cid, saved, meta):
             if remaining == 0:
                 return requested
 
-    columns = {column[1] for column in conn.execute('PRAGMA table_info(character_items)')}
+    mysql = getattr(conn, "dialect", None) == "mysql"
+    if mysql:
+        columns = {column[0] for column in conn.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+            "AND TABLE_NAME='character_items'"
+        )}
+    else:
+        columns = {column[1] for column in conn.execute('PRAGMA table_info(character_items)')}
     if set(row) != columns:
         raise MailError('物品存档结构已变化，请先完成附件兼容。')
     row.pop('item_uid')
     row.update(owner_scope='character', owner_id=cid, character_id=cid, list_type=0)
     names = list(row)
-    # Only names confirmed by PRAGMA above become SQL identifiers.
+    # Only names confirmed by the database schema become SQL identifiers.
+    quote = '`' if mysql else '"'
     statement = (
-        'INSERT INTO character_items (' + ','.join('"' + n + '"' for n in names)
+        'INSERT INTO character_items (' + ','.join(quote + n.replace(quote, quote * 2) + quote for n in names)
         + ') VALUES (' + ','.join('?' for _ in names) + ')'
     )
     while remaining:

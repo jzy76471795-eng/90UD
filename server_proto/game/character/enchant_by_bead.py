@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from game.character.item_metadata import resolve_item_metadata
+from game.character.random_title_enchant import random_title_keys
 from pvf import pvf_runtime
 
 
@@ -632,6 +633,8 @@ def _clamped_int(value: Any, maximum: int) -> int:
 def parse_enchant_state(raw_extra_json: Any) -> tuple[int, int]:
     """Return ``(card_item_id, upgrade_count)`` from canonical or legacy JSON."""
     value = _json_object(raw_extra_json)
+    if random_title_keys(value)[0]:
+        return 0, 0
     nested = value.get(ENCHANT_STATE_KEY)
     if isinstance(nested, Mapping):
         card = nested.get(
@@ -662,6 +665,8 @@ def merge_enchant_state(
     raw_extra_json: Any,
     card_item_id: int,
     upgrade_count: int,
+    *,
+    random_title: Mapping[str, Any] | None = None,
 ) -> str:
     """Replace only the enchant object while preserving other instance state."""
     value = _json_object(raw_extra_json)
@@ -677,6 +682,8 @@ def merge_enchant_state(
         "card_item_id": _clamped_int(card_item_id, 0xFFFFFFFF),
         "upgrade_count": _clamped_int(upgrade_count, 0xFF),
     }
+    if random_title is not None:
+        value[ENCHANT_STATE_KEY]["random_title"] = dict(random_title)
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 

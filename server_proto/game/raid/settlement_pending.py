@@ -88,12 +88,17 @@ def stage(ledger,entitlement,plan):
         if previous:
             if tuple(previous)!=(aid,digest):raise LedgerError('deferred reward plan or owner changed')
             return True
-        conn.execute('INSERT INTO raid_pending_rewards VALUES(?,?,?,?,?,?,?)',key+(aid,raw,digest))
+        conn.execute(
+            'INSERT INTO raid_pending_rewards '
+            '(instance_id,phase,kind,character_id,account_id,payload_json,payload_sha256) VALUES(?,?,?,?,?,?,?)',
+            key+(aid,raw,digest),
+        )
         return False
 
 def batch(ledger,cursor,limit=16):
     ledger.ensure_schema()
-    with ledger.repo.open() as conn:
+    # Recovery polls under the raid lock. This read must not wait for the MySQL write gate.
+    with ledger.repo.open(read_snapshot=True) as conn:
         return tuple(tuple(row) for row in conn.execute('SELECT rowid,instance_id,phase,kind,character_id,account_id,payload_json,payload_sha256 '
             'FROM raid_pending_rewards WHERE rowid>? ORDER BY rowid LIMIT ?',(cursor,limit)))
 

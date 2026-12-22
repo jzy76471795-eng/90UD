@@ -149,7 +149,7 @@ def parse_license_dungeon_boss_config(
         raise ValueError("dark elf dungeon event boss index is missing")
 
     daily_counts = _int_values(_tag_body(license_info_text, "daily enter count"))
-    if daily_counts and (len(daily_counts) != 1 or daily_counts[0] <= 0):
+    if daily_counts and (len(daily_counts) != 1 or not 1 <= daily_counts[0] <= 255):
         raise ValueError("invalid license dungeon daily enter count")
     return LicenseDungeonBossConfig(
         license_by_dungeon=tuple(sorted(license_by_dungeon.items())),
@@ -168,11 +168,24 @@ def license_dungeon_entry_limit(dungeon_id: int) -> int | None:
     return None
 
 
-def record_license_dungeon_entries(repo, character_ids: tuple[int, ...], limit: int) -> bool:
+def _license_dungeon_entry_day() -> int:
     from game.character.fatigue_flow import RESET_UTC_OFFSET_SECONDS
 
-    day = int(time.time() + RESET_UTC_OFFSET_SECONDS) // 86400
-    return repo.record_license_dungeon_entries(character_ids, day, limit=limit)
+    return int(time.time() + RESET_UTC_OFFSET_SECONDS) // 86400
+
+
+def license_dungeon_remaining_entries(repo, character_id: int) -> int | None:
+    with _LOCK:
+        config = _CONFIG
+    if config is None or config.daily_enter_count is None:
+        return None
+    return repo.get_license_dungeon_remaining_entries(
+        character_id, _license_dungeon_entry_day(), limit=config.daily_enter_count
+    )
+
+
+def record_license_dungeon_entries(repo, character_ids: tuple[int, ...], limit: int) -> bool:
+    return repo.record_license_dungeon_entries(character_ids, _license_dungeon_entry_day(), limit=limit)
 
 
 def license_dungeon_permission_records() -> tuple[tuple[int, int, int], ...]:

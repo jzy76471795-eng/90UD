@@ -5,6 +5,7 @@ GameServer 的 DB/codec/日志等基础设施，避免循环依赖。
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 import threading
@@ -201,24 +202,44 @@ class CharCreateCharacterService:
 
         initial_grow_type = get_initial_grow_type_for_job(job)
         initial_equipment = get_initial_equipment_for_job(job)
-        record = repo.create_character(
-            account_id=self.server.account_id,
-            name=name,
-            job=job,
-            grow_type=initial_grow_type,
-            level=1,
-            appearance_blob=appearance_blob,
-            equipped_entries=initial_equipment,
-        )
+        mysql = getattr(repo, "mysql_backend", None) is not None
+        record = None
         try:
-            contract = apply_new_character_contract(
-                repo,
-                int(record.character_id),
-                strict_new=True,
-                expected_equipment=initial_equipment,
-            )
-            contract_note = format_new_character_contract_report(contract)
+            with (repo.inventory_transaction_scope() if mysql else nullcontext()) as conn:
+                if mysql:
+                    # The account capacity, roster creation and initial state share the same InnoDB gate.
+                    locked_count = repo.count_by_account(self.server.account_id)
+                    if not has_available_slot(locked_count, template.gate_or_count1, template.gate_or_count2):
+                        packet = self.server._codec_response(1, 0x0005, b"\x00\x04")
+                        return [packet], "CREATE_CHARACTER rejected by current account capacity"
+                    if conn.execute(
+                        "SELECT 1 FROM characters WHERE delete_flag=0 AND (name=? OR name_bytes=?) LIMIT 1",
+                        (name, name.encode("utf-8")),
+                    ).fetchone() is not None:
+                        packet = self.server._codec_response(1, 0x0005, b"\x00\x02")
+                        return [packet], "CREATE_CHARACTER rejected by current character-name ownership"
+                record = repo.create_character(
+                    account_id=self.server.account_id,
+                    name=name,
+                    job=job,
+                    grow_type=initial_grow_type,
+                    level=1,
+                    appearance_blob=appearance_blob,
+                    equipped_entries=initial_equipment,
+                )
+                contract = apply_new_character_contract(
+                    repo,
+                    int(record.character_id),
+                    strict_new=True,
+                    expected_equipment=initial_equipment,
+                )
+                contract_note = format_new_character_contract_report(contract)
         except Exception as exc:
+            if mysql:
+                packet = self.server._codec_response(1, 0x0005, b"\x00\x04")
+                return [packet], f"CREATE_CHARACTER failed transaction: {type(exc).__name__}"
+            if record is None:
+                raise
             cleanup_note = "cleanup=ok"
             try:
                 repo.physical_delete(int(record.character_id))

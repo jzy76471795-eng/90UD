@@ -32,7 +32,20 @@ def use_story_book(server, parsed, *, session=None):
 
     def reject(reason):
         packet, note = build_main_inventory_refresh_packet(server, repo, cid)
-        return [packet], base + " reject=" + reason + "; action_did_not_consume_book; " + note
+        from game.native_chat import system_notice
+        notices = {
+            "quest_slots_full": "任务栏已满，请空出一个任务位置后再使用故事簿。",
+            "town_required": "请回到城镇再使用故事簿。",
+            "already_finished": "该任务已完成，请查看故事簿收录。",
+            "already_active": "已接取该任务，请查看任务栏和未执行列表。",
+            "account_active": "同账号的其他角色已接取该任务，请先完成。",
+            "below_minimum_level": "角色等级不足，暂时无法使用故事簿。",
+            "item_expired": "故事簿已过期。",
+        }
+        packets = [packet]
+        if reason in notices:
+            packets.append(system_notice(server, notices[reason]))
+        return packets, base + " reject=" + reason + "; action_did_not_consume_book; " + note
 
     if (parsed["list_type"] != 0 or parsed["instance"] != 0
             or parsed["action_type"] != 0x67 or parsed["argument2"] != 0):
@@ -51,6 +64,9 @@ def use_story_book(server, parsed, *, session=None):
     shadow = copy(session)
     try:
         with repo.inventory_transaction_scope() as conn:
+            if qid == 3139 and getattr(conn, "dialect", None) == "mysql":
+                conn.execute("SELECT account_id FROM accounts WHERE account_id=? FOR UPDATE",
+                             (int(server.account_id),)).fetchone()
             actor = conn.execute(
                 'SELECT account_id,job,level,grow_type FROM characters WHERE character_id=? AND delete_flag=0',
                 (cid,),
@@ -80,8 +96,16 @@ def use_story_book(server, parsed, *, session=None):
                 raise _NotAccepted("not_authored_story_quest")
             if repo.is_quest_finished(cid, qid):
                 raise _NotAccepted("already_finished")
-            if any(int(q) == qid for _, q, _ in repo.list_active_quests(cid)):
+            active = repo.list_active_quests(cid)
+            if any(int(q) == qid for _, q, _ in active):
                 raise _NotAccepted("already_active")
+            if qid == 3139 and conn.execute(
+                    "SELECT 1 FROM character_active_quests q JOIN characters c "
+                    "ON c.character_id=q.character_id WHERE c.account_id=? AND c.delete_flag=0 "
+                    "AND q.quest_id=? LIMIT 1", (int(server.account_id), qid)).fetchone():
+                raise _NotAccepted("account_active")
+            if set(range(30)).issubset({int(slot_no) for slot_no, _, _ in active}):
+                raise _NotAccepted("quest_slots_full")
             # A failed transaction must not leave the real session showing
             # an uncommitted task. The normal accept service binds this copy.
             accept = load_chain("opcode001f-accept_quest.py").AcceptQuest001FService(server)

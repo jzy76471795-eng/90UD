@@ -1810,25 +1810,20 @@ class QuestIndex:
         ordered = [int(quest_id) & 0xFFFF for quest_id in quest_ids]
         if len(ordered) < 2 or not self.epic_sequence_positions:
             return ordered
-        present = set(ordered)
-        for unit_index, unit in enumerate(self.episode_quest_units):
-            unit_members = {
-                quest_id
-                for quest_id, position in self.epic_sequence_positions.items()
-                if position[0] == unit_index
-            }
-            slots = [
-                index
-                for index, quest_id in enumerate(ordered)
-                if quest_id in unit_members
-            ]
+        slots_by_unit: dict[int, list[int]] = {}
+        for slot, quest_id in enumerate(ordered):
+            position = self.epic_sequence_positions.get(quest_id)
+            if position is not None:
+                slots_by_unit.setdefault(position[0], []).append(slot)
+        for unit_index, slots in slots_by_unit.items():
             if len(slots) < 2:
                 continue
-            sequence_order = [
+            present = {ordered[slot] for slot in slots}
+            sequence_order = (
                 quest_id
-                for quest_id in unit.sequence
-                if quest_id in present and quest_id in unit_members
-            ]
+                for quest_id in self.episode_quest_units[unit_index].sequence
+                if quest_id in present
+            )
             for slot, quest_id in zip(slots, sequence_order):
                 ordered[slot] = quest_id
         return ordered
@@ -1937,29 +1932,29 @@ class QuestIndex:
         active_ids: Sequence[int] = (),
         daily_completed_ids: Sequence[int] = (),
         max_count: int = 0,
+        candidate_ids: Iterable[int] | None = None,
     ) -> list[int]:
         self.ensure_loaded()
         self.ensure_all_metas_loaded()
         max_n = int(max_count) if int(max_count) > 0 else _env_int("USDOF_GAME_ACCEPTABLE_QUEST_MAX", 0)
         blocked_quest_ids = active_blocked_quest_ids()
-        key = self._acceptable_cache_key(
-            level=level,
-            job=job,
-            grow_type=grow_type,
-            finished_ids=finished_ids,
-            finished_flags=finished_flags,
-            active_ids=active_ids,
-            daily_completed_ids=daily_completed_ids,
-            blocked_quest_ids=blocked_quest_ids,
-            max_count=max_n,
-        )
+        requested = None if candidate_ids is None else frozenset(map(int, candidate_ids))
         historical = {int(qid) & 0xFFFF: int(flag) & 0xFF for qid, flag in (archived_flags or {}).items()
                       if int(qid) > 0 and int(flag) != 0}
-        if historical:
-            key += "|r=" + ",".join(f"{qid}:{flag}" for qid, flag in sorted(historical.items()))
-        cached = self.acceptable_cache.get(key)
-        if cached is not None:
-            return list(cached)
+        key = None
+        if requested is None or max_n > 0:
+            # A configured list limit still applies after the usual ordering.
+            key = self._acceptable_cache_key(
+                level=level, job=job, grow_type=grow_type,
+                finished_ids=finished_ids, finished_flags=finished_flags,
+                active_ids=active_ids, daily_completed_ids=daily_completed_ids,
+                blocked_quest_ids=blocked_quest_ids, max_count=max_n,
+            )
+            if historical:
+                key += "|r=" + ",".join(f"{qid}:{flag}" for qid, flag in sorted(historical.items()))
+            cached = self.acceptable_cache.get(key)
+            if cached is not None:
+                return list(cached) if requested is None else [qid for qid in cached if qid in requested]
 
         cleared = {int(x) & 0xFFFF for x in finished_ids if int(x) > 0}
         cleared_flags = {
@@ -1976,7 +1971,8 @@ class QuestIndex:
             int(x) & 0xFFFF for x in daily_completed_ids if int(x) > 0
         }
         out: list[int] = []
-        for qid in self.sorted_quest_ids:
+        ordered_candidates = self.sorted_quest_ids if key is not None else sorted(requested)
+        for qid in ordered_candidates:
             if qid <= 0 or qid > 29999:
                 continue
             # These are task-list hard gates. Apply the selected character's
@@ -1988,6 +1984,26 @@ class QuestIndex:
                 continue
             q = self.metas.get(qid)
             if q is None:
+                continue
+            replay = qid in historical and is_player_achievement(q)
+            prerequisite_ids = cleared if replay else access_cleared
+            prerequisite_flags = cleared_flags if replay else access_flags
+            # A group is satisfied only when all its prerequisites are met.
+            if q.pre_groups:
+                pre_ok = False
+                for group in q.pre_groups:
+                    if all((int(pq) & 0xFFFF) in prerequisite_ids for pq in group):
+                        pre_ok = True
+                        break
+                if not pre_ok:
+                    continue
+            if q.pre_required_answers and any(
+                int(prerequisite_flags.get(int(required_quest_id) & 0xFFFF, 0))
+                != int(answer_index) + 1
+                for required_quest_id, answer_index in q.pre_required_answers
+            ):
+                continue
+            if any((int(cq) & 0xFFFF) in access_cleared for cq in q.collision):
                 continue
             is_map_unlock = qid in getattr(self, "map_unlock_quest_ids", set())
             # ``[exposed by npc]`` controls the NPC dialog entry point, not
@@ -2041,35 +2057,16 @@ class QuestIndex:
                 continue
             if not _is_repeatable_grade(grade) and qid in cleared:
                 continue
-            replay = qid in historical and is_player_achievement(q)
-            prerequisite_ids = cleared if replay else access_cleared
-            prerequisite_flags = cleared_flags if replay else access_flags
-            # A group is satisfied only when all its prerequisites are met.
-            if q.pre_groups:
-                pre_ok = False
-                for group in q.pre_groups:
-                    if all((int(pq) & 0xFFFF) in prerequisite_ids for pq in group):
-                        pre_ok = True
-                        break
-                if not pre_ok:
-                    continue
-            if q.pre_required_answers and any(
-                int(prerequisite_flags.get(int(required_quest_id) & 0xFFFF, 0))
-                != int(answer_index) + 1
-                for required_quest_id, answer_index in q.pre_required_answers
-            ):
-                continue
-            if any((int(cq) & 0xFFFF) in access_cleared for cq in q.collision):
-                continue
             out.append(qid)
         out = self._order_acceptable_by_epic_sequence(out)
         if max_n > 0:
             out = out[:max_n]
-        self.acceptable_cache[key] = list(out)
-        if len(self.acceptable_cache) > 256:
-            for old in list(self.acceptable_cache.keys())[:64]:
-                self.acceptable_cache.pop(old, None)
-        return list(out)
+        if key is not None:
+            self.acceptable_cache[key] = list(out)
+            if len(self.acceptable_cache) > 256:
+                for old in list(self.acceptable_cache.keys())[:64]:
+                    self.acceptable_cache.pop(old, None)
+        return out if requested is None else [qid for qid in out if qid in requested]
 
     def local_unlock_quest_ids(self) -> list[int]:
         self.ensure_loaded()
@@ -2851,6 +2848,7 @@ def compute_acceptable_quest_ids(
     archived_flags: Mapping[int, int] | None = None,
     active_ids: Sequence[int] = (),
     daily_completed_ids: Sequence[int] = (),
+    candidate_ids: Iterable[int] | None = None,
 ) -> list[int]:
     return get_quest_index().compute_acceptable(
         level=level,
@@ -2861,6 +2859,7 @@ def compute_acceptable_quest_ids(
         archived_flags=archived_flags,
         active_ids=active_ids,
         daily_completed_ids=daily_completed_ids,
+        candidate_ids=candidate_ids,
     )
 
 

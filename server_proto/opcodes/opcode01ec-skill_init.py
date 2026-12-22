@@ -220,15 +220,19 @@ class SkillInit01ECService:
                 % (base, cid, detail_err)
             )
 
-        result = execute_skill_init(
-            repo,
-            character_id=int(cid),
-            job=int(job),
-            level=int(level),
-            grow_type=int(grow),
-            skill_tree=int(parsed["skill_tree"]),
-            mode=int(parsed.get("mode") or 0),
-        )
+        try:
+            result = execute_skill_init(
+                repo,
+                character_id=int(cid),
+                job=int(job),
+                level=int(level),
+                grow_type=int(grow),
+                skill_tree=int(parsed["skill_tree"]),
+                mode=int(parsed.get("mode") or 0),
+            )
+        except Exception as exc:
+            packet = self.server._codec_response(1, 0x01EC, build_skill_init_ack_fail(1))
+            return [packet], "%s; persist_fail=%s" % (base, type(exc).__name__)
 
         packets: list[bytes] = []
         skillinfo_note = "no_skillinfo"
@@ -294,8 +298,10 @@ class SkillInit01ECService:
                 skillinfo_note = "001D_refresh_off"
 
             try:
-                sk_body = build_skillinfo_from_pvf(
-                    list(result.skills),
+                from game.character.pvp_skill_profile import build_profile_skillinfo
+                sk_body = build_profile_skillinfo(
+                    repo, cid, job, level,
+                    list(result.skills), reload_first=True,
                     page0_sp=int(result.remain_sp),
                     page1_sp=int(result.remain_sp),
                     page0_tp=int(result.remain_tp),
@@ -320,7 +326,8 @@ class SkillInit01ECService:
 
             until = 0.0
             if _env_bool("USDOF_GAME_SKILL_INIT_BUY_GUARD", True):
-                until = arm_skill_init_buy_guard(session, character_id=int(cid))
+                until = arm_skill_init_buy_guard(session, character_id=int(cid),
+                                                 page=int(result.skill_tree))
             skillinfo_note += "; buy_guard_until=%.3f" % (until,)
         else:
             packets.append(
@@ -332,6 +339,7 @@ class SkillInit01ECService:
 
         if session is not None and result.success:
             try:
+                session.ordinary_skill_point_snapshot = None
                 session.skill_remain_sp = int(result.remain_sp)
                 session.skill_remain_tp = int(result.remain_tp)
             except Exception:
@@ -407,19 +415,23 @@ class SkillInit01ECService:
         level_gate_bonus = max(0, int(premium_effects.skill_level_reduction))
 
         include_tp = _env_bool("USDOF_GAME_AUTO_SKILL_INCLUDE_TP", False)
-        result = execute_auto_skill(
-            repo,
-            character_id=int(cid),
-            job=int(job),
-            level=int(level),
-            grow_type=int(grow),
-            skill_tree=int(parsed["skill_tree"]),
-            mode=int(parsed.get("mode") or 1),
-            bonus_sp=int(bonus_sp),
-            bonus_tp=int(bonus_tp),
-            level_gate_bonus=level_gate_bonus,
-            include_tp=include_tp,
-        )
+        try:
+            result = execute_auto_skill(
+                repo,
+                character_id=int(cid),
+                job=int(job),
+                level=int(level),
+                grow_type=int(grow),
+                skill_tree=int(parsed["skill_tree"]),
+                mode=int(parsed.get("mode") or 1),
+                bonus_sp=int(bonus_sp),
+                bonus_tp=int(bonus_tp),
+                level_gate_bonus=level_gate_bonus,
+                include_tp=include_tp,
+            )
+        except Exception as exc:
+            packet = self.server._codec_response(1, 0x01EC, build_auto_skill_ack_fail(1))
+            return [packet], "%s; persist_fail=%s" % (base, type(exc).__name__)
 
         packets: list[bytes] = []
         skillinfo_note = "no_skillinfo"
@@ -456,7 +468,9 @@ class SkillInit01ECService:
                 skills, snote = resolve_skills_for_character(
                     repo, int(cid), int(job), seed_if_empty=False
                 )
-                sk_body = build_skillinfo_from_pvf(
+                from game.character.pvp_skill_profile import build_profile_skillinfo
+                sk_body = build_profile_skillinfo(
+                    repo, cid, job, level,
                     list(skills),
                     page0_sp=int(result.remain_sp) & 0xFFFF,
                     page1_sp=int(result.remain_sp) & 0xFFFF,
@@ -489,6 +503,7 @@ class SkillInit01ECService:
 
         if session is not None and result.success:
             try:
+                session.ordinary_skill_point_snapshot = None
                 session.skill_remain_sp = int(result.remain_sp)
                 session.skill_remain_tp = int(result.remain_tp)
             except Exception:

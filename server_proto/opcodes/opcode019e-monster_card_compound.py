@@ -1,11 +1,10 @@
 """C1/019E native monster-card binder submit."""
 from struct import unpack_from
-import sqlite3
 from uuid import uuid4
 
 from game.chain_loader import load_chain
 from game.character.inventory_item_view import InventoryItemView
-from game.character.monster_card import settle_compound
+from game.character.monster_card import settle_compound, settlement_rejection_errors
 from game.character.payloads import build_item_list_update_000e
 from game.player_assist import _town_target
 
@@ -36,8 +35,9 @@ def handle_monster_card_compound(server, session, body: bytes, sequence: int | N
     # Store an independent key because a connection sequence wraps.
     try:
         item, changed = settle_compound(server, session, binder, slots, uuid4().hex)
-    except (ValueError, sqlite3.Error) as exc:
+    except settlement_rejection_errors(server._repo()) as exc:
         session.monster_card_compound_sequence = sequence
-        return [], f"C1/019E rejected {exc}"
+        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        return [], f"C1/019E rejected {reason}"
     session.monster_card_compound_sequence = sequence
     return inventory_updates(server, changed), f"C1/019E compound committed item={item}"

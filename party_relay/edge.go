@@ -35,15 +35,22 @@ type edgeStartup struct {
 	ParentIPC     bool         `json:"parent_native_ipc"`
 }
 type remoteView struct {
-	Boot      string       `json:"boot"`
-	Member    uint32       `json:"member_id"`
-	Binding   binding      `json:"binding"`
-	Version   uint64       `json:"route_view"`
-	Active    bool         `json:"active"`
-	Peers     []localRoute `json:"peers"`
-	Lease     int64        `json:"lease_ms"`
-	UDP       string       `json:"udp_endpoint"`
-	Transport pathView     `json:"transport"`
+	Boot           string       `json:"boot"`
+	Member         uint32       `json:"member_id"`
+	Binding        binding      `json:"binding"`
+	Version        uint64       `json:"route_view"`
+	Active         bool         `json:"active"`
+	Peers          []localRoute `json:"peers"`
+	Lease          int64        `json:"lease_ms"`
+	UDP            string       `json:"udp_endpoint"`
+	Transport      pathView     `json:"transport"`
+	idleProbe      bool
+	steadyUDPProbe bool
+	pauseUDP       bool
+	udpBudget      string
+	extendedUDP    bool
+	wssBudget      bool
+	cacheRoutes    bool
 }
 type probeSent struct {
 	Size int
@@ -65,6 +72,8 @@ type edgeClient struct {
 	cfg                                        edgeStartup
 	conn                                       *websocket.Conn
 	http                                       *http.Client
+	cachedView                                 remoteView
+	stateTag                                   string
 	offset                                     time.Duration
 	secret                                     []byte
 	up, down                                   *Codec
@@ -83,6 +92,8 @@ type edgeClient struct {
 	activeVersion                              uint64
 	retired                                    []retiredRoute
 	udp                                        *edgeUDP
+	compactUDP                                 bool
+	udpStandby                                 bool
 	sent, received, rejected, failed           atomic.Uint64
 	nativeDropped, nativePartial, probeDropped atomic.Uint64
 }
@@ -99,6 +110,10 @@ func edgeTLS(path string) (*tls.Config, error) {
 	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
 }
 func dialEdge(ctx context.Context, cfg edgeStartup) (*edgeClient, error) {
+	return dialEdgeWithExtensions(ctx, cfg, true)
+}
+
+func dialEdgeWithExtensions(ctx context.Context, cfg edgeStartup, extensions bool) (*edgeClient, error) {
 	base, e := url.Parse(cfg.Relay)
 	if e != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.Path != "" && base.Path != "/" || base.RawQuery != "" || base.Fragment != "" {
 		return nil, errors.New("invalid relay TLS endpoint")
@@ -135,6 +150,9 @@ func dialEdge(ctx context.Context, cfg edgeStartup) (*edgeClient, error) {
 	endpoint.Path = "/v1/edge"
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+cfg.Grant.Token)
+	if extensions {
+		headers.Set(compactUDPHeader, compactUDPPolicy)
+	}
 	dial := websocket.Dialer{TLSClientConfig: tlsConfig, Subprotocols: []string{"90us-rlv2-v1"}, HandshakeTimeout: 5 * time.Second, ReadBufferSize: cfg.Grant.MTU, WriteBufferSize: cfg.Grant.MTU}
 	connection, resp, e := dial.DialContext(ctx, endpoint.String(), headers)
 	if resp != nil && resp.Body != nil {
@@ -148,6 +166,8 @@ func dialEdge(ctx context.Context, cfg edgeStartup) (*edgeClient, error) {
 	budget := &Budget{limit: 512 * 1024}
 	edge := &edgeClient{cfg: cfg, conn: connection, http: client, offset: offset, secret: secret, up: newCodec(secret, label+"/to-relay", cfg.Grant.Session, 1, cfg.Grant.MTU, budget), down: newCodec(secret, label+"/from-relay", cfg.Grant.Session, 1, cfg.Grant.MTU, budget), data: newBudgetQueue(&Budget{limit: 256 * 1024}), control: newControlQueue(&Budget{limit: controlQueueBytes}), nodes: map[uint32]*edgeRoute{}, pending: map[[32]byte]probeSent{}, verified: map[int]time.Time{}}
 	edge.udp = &edgeUDP{verified: map[int]time.Time{}}
+	edge.compactUDP = resp.Header.Get(compactUDPHeader) == compactUDPPolicy
+	edge.udpStandby = extensions
 	edge.wssVerified = map[int]time.Time{}
 	return edge, nil
 }
@@ -160,17 +180,70 @@ func (e *edgeClient) rpc(ctx context.Context, method, path string, payload any, 
 	signRequestAt(request, body, derive(e.secret, "product/edge-http"), "edge-v1", time.Now().Add(e.offset))
 	request.Header.Set("X-Relay-Member", fmt.Sprint(e.cfg.Grant.Member))
 	request.Header.Set("X-Relay-Session", fmt.Sprint(e.cfg.Grant.Session))
+	if path == "/v1/edge/state" {
+		request.Header.Set(wssProbeHeader, wssProbePolicy)
+		request.Header.Set(edgeStateCacheHeader, edgeStateCachePolicy)
+		tag := e.stateTag
+		if tag == "" {
+			tag = `""`
+		}
+		request.Header.Set("If-None-Match", tag)
+		request.Header.Set(idleProbeHeader, "idle-v1")
+		request.Header.Set(steadyUDPProbeHeader, steadyUDPProbePolicy)
+		request.Header.Set(udpBudgetHeader, udpBudgetPolicy)
+		if e.udpStandby {
+			request.Header.Set(udpStandbyHeader, udpStandbyPolicy)
+			request.Header.Set(udpExtendedHeader, udpExtendedPolicy)
+		}
+	} else if path == "/v1/edge/udp/select" && e.udp != nil {
+		e.udp.mu.Lock()
+		steady, budget := e.udp.steadyLarge, e.udp.budgetLarge
+		e.udp.mu.Unlock()
+		if steady {
+			request.Header.Set(steadyUDPProbeHeader, steadyUDPProbePolicy)
+		}
+		if budget {
+			request.Header.Set(udpBudgetHeader, udpBudgetPolicy)
+		}
+	}
 	response, err := e.http.Do(request)
 	if err != nil {
 		return errors.New("edge control unavailable")
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotModified {
+		view, ok := result.(*remoteView)
+		routeCache := e.cachedView.cacheRoutes && response.Header.Get(edgeStateCacheHeader) == edgeStateCachePolicy
+		idleCache := e.cachedView.idleProbe && response.Header.Get(idleProbeHeader) == "idle-v1"
+		if !ok || path != "/v1/edge/state" || e.stateTag == "" ||
+			response.Header.Get("ETag") != e.stateTag || (!routeCache && !idleCache) {
+			e.stateTag = ""
+			return errors.New("unexpected unchanged edge state")
+		}
+		*view = e.cachedView
+		return nil
+	}
+	if path == "/v1/edge/state" {
+		e.stateTag = ""
+	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 64*1024+1))
 	if err != nil || len(raw) > 64*1024 || response.StatusCode != 200 {
 		return errors.New("edge control refused")
 	}
 	if result != nil && strictJSON(raw, result) != nil {
 		return errors.New("invalid edge control response")
+	}
+	if view, ok := result.(*remoteView); ok && path == "/v1/edge/state" {
+		view.idleProbe = !view.Active && view.Transport.Scope == 0 && response.Header.Get(idleProbeHeader) == "idle-v1"
+		view.steadyUDPProbe = response.Header.Get(steadyUDPProbeHeader) == steadyUDPProbePolicy
+		view.pauseUDP = e.udpStandby && response.Header.Get(udpStandbyHeader) == udpStandbyPolicy
+		view.udpBudget = response.Header.Get(udpBudgetHeader)
+		view.extendedUDP = response.Header.Get(udpExtendedHeader) == udpExtendedPolicy
+		view.wssBudget = response.Header.Get(wssProbeHeader) == wssProbePolicy
+		view.cacheRoutes = response.Header.Get(edgeStateCacheHeader) == edgeStateCachePolicy
+		if view.idleProbe || view.cacheRoutes {
+			e.cachedView, e.stateTag = *view, response.Header.Get("ETag")
+		}
 	}
 	return nil
 }
@@ -302,6 +375,11 @@ func (e *edgeClient) installRemote(ctx context.Context, v remoteView, failures c
 	if v.Transport.Scope != e.remote.Transport.Scope || v.Transport.Epoch != e.remote.Transport.Epoch {
 		e.pathFailed = false
 	}
+	if e.udp != nil && (v.Transport != e.remote.Transport || !v.Active || !v.steadyUDPProbe) {
+		e.udp.mu.Lock()
+		e.udp.stopSteadyProbes()
+		e.udp.mu.Unlock()
+	}
 	e.remote = v
 	e.deadline = time.Now().Add(time.Duration(v.Lease) * time.Millisecond)
 	if changed {
@@ -390,7 +468,7 @@ func (e *edgeClient) reader(ctx context.Context) error {
 	return ctx.Err()
 }
 func (e *edgeClient) acceptFrame(b []byte, udp bool) error {
-	h, p, err := e.down.decode(b, time.Now(), func(h Header) bool {
+	h, p, err := e.down.decodeTransport(b, time.Now(), udp && e.compactUDP, func(h Header) bool {
 		if isSessionProbe(h, e.cfg.Grant.Member) {
 			return true
 		}
@@ -492,7 +570,7 @@ func (e *edgeClient) writer(ctx context.Context) error {
 		var err error
 		if !pathError {
 			var frames [][]byte
-			frames, err = e.up.encodeKind(p.H.Source, p.H.Target, p.H.Scope, p.H.Epoch, p.Data, p.H.Kind)
+			frames, err = e.up.encodeTransport(p.H.Source, p.H.Target, p.H.Scope, p.H.Epoch, p.Data, p.H.Kind, native && udp != nil && e.compactUDP)
 			if err == nil {
 				deadline := time.Now().Add(100 * time.Millisecond)
 				if udp != nil {
@@ -567,6 +645,9 @@ func (e *edgeClient) dropProbe(p Packet) {
 }
 
 func (e *edgeClient) probeTransport(udp bool) error {
+	return e.probeSizes(udp, []int{64, 512, 8192})
+}
+func (e *edgeClient) probeSizes(udp bool, sizes []int) error {
 	if e.control.failed() {
 		return errors.New("probe queue closed")
 	}
@@ -578,7 +659,7 @@ func (e *edgeClient) probeTransport(udp bool) error {
 		}
 	}
 	e.mu.Unlock()
-	for _, size := range []int{64, 512, 8192} {
+	for _, size := range sizes {
 		p := make([]byte, size)
 		if _, err := rand.Read(p); err != nil {
 			return err
@@ -602,17 +683,109 @@ func (e *edgeClient) probeTransport(udp bool) error {
 	}
 	return nil
 }
+
+const (
+	edgePollTick          = 250 * time.Millisecond
+	edgeSchedulingMargin  = 50 * time.Millisecond
+	steadyControlInterval = 2 * edgePollTick
+)
+
+func (e *edgeClient) installedPath(view remoteView) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return view.Active && view.Transport.Scope != 0 && !view.Transport.Failed &&
+		!e.pathFailed && e.remote.Transport == view.Transport && e.published == view.Version &&
+		e.published != 0 && e.native.Installed == view.Version && time.Now().Before(e.deadline)
+}
+
+func (e *edgeClient) confirmedNativePeers(view remoteView) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(view.Peers) == 0 || time.Since(e.nativeAt) >= time.Second {
+		return false
+	}
+	for _, peer := range view.Peers {
+		confirmed := false
+		for _, current := range e.native.Peers {
+			if current.Key == peer.Key && current.State == 0 && current.Confirmed {
+				confirmed = true
+				break
+			}
+		}
+		if !confirmed {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *edgeClient) poll(ctx context.Context, failures chan<- error) error {
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(edgePollTick)
 	defer ticker.Stop()
-	lastProbe := time.Time{}
+	lastProbe, lastKeepalive, lastLargeWSS := time.Time{}, time.Time{}, time.Time{}
+	var view remoteView
+	var stateOK bool
+	var nextState, lastReport time.Time
+	var udpFirstSince time.Time
+	var lastReportedNative nativeReport
+	var lastReportedVersion uint64
+	var lastReportedProofs [3]bool
+	wasIdle := false
+	wasLightWSS, wasBudgetWSS := false, false
 	for ctx.Err() == nil {
 		e.reap()
 		if e.failed.Load() != 0 {
 			return errors.New("native retirement bound")
 		}
-		if time.Since(lastProbe) >= time.Second {
-			if err := e.probe(); err != nil {
+		now := time.Now()
+		if !stateOK || !now.Before(nextState) || (view.Active && !e.installedPath(view)) {
+			nextState = now.Add(steadyControlInterval - edgeSchedulingMargin)
+			var latest remoteView
+			stateOK = e.rpc(ctx, "GET", "/v1/edge/state", nil, &latest) == nil
+			if stateOK {
+				view = latest
+				if err := e.installRemote(ctx, view, failures); err != nil {
+					return err
+				}
+				if view.idleProbe {
+					nextState = now.Add(time.Duration(idleStatePollTicks)*edgePollTick - edgeSchedulingMargin)
+				} else if !e.installedPath(view) {
+					nextState = now
+				}
+			}
+		}
+		idle := stateOK && view.idleProbe
+		steady := stateOK && e.installedPath(view)
+		pauseUDP := steady && view.Transport.Mode == "wss" && view.pauseUDP
+		if e.udp != nil {
+			e.udp.pauseProbes(pauseUDP)
+		}
+		udpReady := stateOK && e.udpDestination(false) != nil
+		steadyUDP := steady && view.Transport.Mode == "udp" && udpReady
+		warmUDP := !idle && !view.Active && view.Transport.Scope == 0 && udpReady
+		udpFirst := stateOK && view.extendedUDP && !idle && !view.Active && view.Transport.Scope == 0 && view.UDP != ""
+		if !udpFirst {
+			udpFirstSince = time.Time{}
+		} else if udpFirstSince.IsZero() {
+			udpFirstSince = now
+		}
+		fixedUDP := stateOK && view.extendedUDP && view.Active && view.Transport.Mode == "udp" && !view.Transport.Failed
+		lightWSS := idle || steadyUDP || warmUDP || fixedUDP || (udpFirst && now.Sub(udpFirstSince) < udpFirstProofWindow)
+		budgetWSS := steady && view.Transport.Mode == "wss" && view.wssBudget && e.confirmedNativePeers(view)
+		if lightWSS {
+			if time.Since(lastKeepalive) >= idleProbeInterval {
+				if err := e.probeSizes(false, []int{64}); err != nil {
+					return err
+				}
+				lastKeepalive = time.Now()
+			}
+		} else if wasLightWSS || (wasBudgetWSS && !budgetWSS) || time.Since(lastProbe) >= time.Second {
+			sizes := []int{64, 512}
+			if !budgetWSS || time.Since(lastLargeWSS) >= wssLargePeriod {
+				sizes = append(sizes, udpLargeProbeSize)
+				lastLargeWSS = time.Now()
+			}
+			if err := e.probeSizes(false, sizes); err != nil {
 				return err
 			}
 			lastProbe = time.Now()
@@ -624,22 +797,46 @@ func (e *edgeClient) poll(ctx context.Context, failures chan<- error) error {
 		if failedPath && path.Scope != 0 && path.Revision != 0 && !path.Failed {
 			_ = e.rpc(ctx, "POST", "/v1/edge/transport-failed", path, nil)
 		}
-		var view remoteView
-		if err := e.rpc(ctx, "GET", "/v1/edge/state", nil, &view); err == nil {
-			if err = e.installRemote(ctx, view, failures); err != nil {
-				return err
+		if idle {
+			e.suspendUDP(ctx)
+		} else if stateOK && !pauseUDP {
+			// An already proven unscoped UDP path can use the same renewal
+			// cadence as an installed UDP route. A WSS route still proves WSS.
+			budget := view.Active && view.Transport.Mode == "udp" && view.steadyUDPProbe &&
+				(view.udpBudget == udpBudgetPolicy || view.udpBudget == udpBudgetPreparing)
+			preparing := budget && (!steadyUDP || view.udpBudget == udpBudgetPreparing || !e.confirmedNativePeers(view))
+			probeDelay := time.Duration(0)
+			if view.cacheRoutes && view.extendedUDP && budget && !preparing {
+				rank := 0
+				for _, peer := range view.Peers {
+					if peer.Member < view.Member {
+						rank++
+					}
+				}
+				// Slot order keeps two-player probes apart without delaying the first path proof.
+				probeDelay = 5*time.Second + time.Duration(rank)*4*time.Second/time.Duration(len(view.Peers))
 			}
-			e.udpStep(ctx, view.UDP)
+			e.udpStep(ctx, view.UDP, steadyUDP || warmUDP, steadyUDP && view.steadyUDPProbe, budget, preparing, view.extendedUDP, probeDelay)
 		}
 		e.mu.RLock()
 		report := e.native
 		report.Verified = map[int]int64{}
 		verified := e.verified
+		largeAge := activeProbeAge
 		if e.remote.Active && e.remote.Transport.Mode == "wss" {
 			verified = e.wssVerified
+			if budgetWSS {
+				largeAge = udpBudgetLargeAge
+			}
 		}
 		if e.remote.Active && e.remote.Transport.Mode == "udp" && e.udp != nil {
 			e.udp.mu.Lock()
+			if e.udp.budgetLarge {
+				largeAge = udpBudgetLargeAge
+			}
+			if e.udp.extendedBudget {
+				largeAge = udpExtendedLargeAge
+			}
 			verified = map[int]time.Time{}
 			for size, at := range e.udp.verified {
 				verified[size] = at
@@ -650,14 +847,39 @@ func (e *edgeClient) poll(ctx context.Context, failures chan<- error) error {
 			}
 		}
 		for size, at := range verified {
-			if age := time.Since(at).Milliseconds(); age >= 0 && age <= 2000 {
+			limit := activeProbeAge
+			if size == udpLargeProbeSize {
+				limit = largeAge
+			}
+			if age := time.Since(at).Milliseconds(); age >= 0 && age <= limit.Milliseconds() {
 				report.Verified[size] = age
 			}
 		}
 		e.mu.RUnlock()
-		if report.Installed <= view.Version {
-			_ = e.rpc(ctx, "POST", "/v1/edge/report", report, nil)
+		native := report
+		native.Verified = nil
+		var proofs [3]bool
+		for i, size := range [...]int{64, 512, udpLargeProbeSize} {
+			_, proofs[i] = report.Verified[size]
 		}
+		reportChanged := view.Version != lastReportedVersion || proofs != lastReportedProofs || !reflect.DeepEqual(native, lastReportedNative)
+		reportInterval := steadyControlInterval
+		if steadyUDP && view.cacheRoutes && view.udpBudget == udpBudgetPolicy && e.confirmedNativePeers(view) {
+			reportInterval = time.Second
+		}
+		reportDue := !steady || reportChanged || now.Sub(lastReport) >= reportInterval-edgeSchedulingMargin
+		if idle {
+			reportDue = !wasIdle || time.Since(lastReport) >= idleReportInterval
+		}
+		if report.Installed <= view.Version && reportDue {
+			if e.rpc(ctx, "POST", "/v1/edge/report", report, nil) == nil {
+				lastReportedVersion, lastReportedNative = view.Version, native
+				lastReportedProofs = proofs
+				lastReport = now
+			}
+		}
+		wasIdle = idle
+		wasLightWSS, wasBudgetWSS = lightWSS, budgetWSS
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

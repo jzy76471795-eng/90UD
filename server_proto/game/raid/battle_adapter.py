@@ -97,7 +97,7 @@ class ProjectionState:
 
 class RaidBattleAdapter:
     def __init__(self, service, runtime, ledger, *, entry_period_key,
-                 owner_resolver, codec=None, broadcast=None, grant_callback=None,
+                 owner_resolver=None, codec=None, broadcast=None, grant_callback=None,
                  native_deadline=None, reward_projection=None, result_projection=None,
                  pc_room_eligible=None, barrier_classifier=None, clock=time,
                  seed_factory=lambda: randbits(64) or 1, roll=None, entry_period_resolver=None,
@@ -106,7 +106,8 @@ class RaidBattleAdapter:
                  native_session_prepared=None, native_session_auto_prepare=None, clear_quota=False):
         if (not isinstance(entry_period_key, str) or not entry_period_key.strip()
                 or entry_period_key != entry_period_key.strip()
-                or not callable(owner_resolver) or not callable(clock) or not callable(seed_factory)):
+                or (owner_resolver is not None and not callable(owner_resolver))
+                or not callable(clock) or not callable(seed_factory)):
             raise RaidError('explicit local entry period and trusted owner/clock required')
         self.service, self.runtime, self.ledger = service, runtime, ledger
         self.clear_quota = bool(clear_quota)
@@ -139,7 +140,8 @@ class RaidBattleAdapter:
         self.pc_room_eligible = pc_room_eligible or (lambda member: False)
         self.clock, self.seed_factory, self.roll = clock, seed_factory, roll or randbelow
         self.owner_resolver = owner_resolver
-        self.bridge = RaidRunBridge(owner_resolver, clock=clock, barrier_classifier=barrier_classifier)
+        peer_resolver = self._selected_peer_owner if owner_resolver is None else owner_resolver
+        self.bridge = RaidRunBridge(peer_resolver, clock=clock, barrier_classifier=barrier_classifier)
         self._runs, self._pending, self._projections = {}, {}, {}
         self._refund_retry = {}
         # Lobby dispatch already owns service._lock before entering this
@@ -153,42 +155,88 @@ class RaidBattleAdapter:
         self._dungeon_ids = frozenset(d.dungeon_id for c in runtime.catalog.raids
                                       for phase in c.phases for d in phase.dungeons)
 
+    def _selected_peer_owner(self, session):
+        # The bridge authenticates each frozen peer independently of the current caller.
+        cid, account, _record = self.service._selected_actor(session)
+        entry = self.service.current(cid)
+        if entry is None:
+            raise RaidError('selected owner has no frozen raid membership')
+        epoch = self.service.require_session(entry, session, cid, account)
+        return OwnerIdentity(cid, str(account), int(session.selected_channel_id), epoch)
+
     def _entry(self, session):
         cid, account, _record = self.service._actor(session)
-        owner = self.owner_resolver(session)
-        if (not isinstance(owner, OwnerIdentity) or owner.character_id != cid
-                or owner.account_id != str(account) or owner.generation is None
-                or owner.channel_id != getattr(session, 'selected_channel_id', None)):
-            raise RaidError('trusted selected raid owner/generation changed')
+        channel = getattr(session, 'selected_channel_id', None)
+        owner = None
+        if self.owner_resolver is not None:
+            owner = self.owner_resolver(session)
+            if (not isinstance(owner, OwnerIdentity) or owner.character_id != cid
+                    or owner.account_id != str(account) or owner.generation is None
+                    or owner.channel_id != channel):
+                raise RaidError('trusted selected raid owner/generation changed')
         entry = self.service.current(cid)
         if entry is None:
             raise RaidError('selected actor has no current raid')
-        if entry.raid_type != {23: 0, 32: 1}.get(owner.channel_id):
+        if entry.raid_type != {23: 0, 32: 1}.get(channel):
             raise RaidError('selected channel differs from the current raid family')
-        member = entry.domain.member(cid)
-        if member.account_id != owner.account_id:
+        if entry.domain.member(cid).account_id != str(account):
             raise RaidError('raid account differs from repository owner')
-        self.service.require_session(entry, session, cid, account)
+        epoch = self.service.require_session(entry, session, cid, account)
+        if owner is None:
+            if epoch is None:
+                raise RaidError('trusted selected raid owner/generation changed')
+            owner = OwnerIdentity(cid, str(account), channel, epoch)
         return entry, owner
 
-    def _audience(self, entry, session):
-        current, owner = self._entry(session)
+    def _audience_key(self, entry, session, owner):
+        epoch = self.service.require_session(entry, session, owner.character_id, int(owner.account_id))
+        return entry.domain.raid_key, id(session), epoch
+
+    def _selected_audience(self, session):
+        entry, owner = self._entry(session)
+        return entry, self._audience_key(entry, session, owner), owner
+
+    def _audience(self, entry, session, *, selected_owner=None):
+        if selected_owner is not None and self.owner_resolver is None:
+            # Reuse the database ownership check within this tick and recheck the live binding.
+            key = self._audience_key(entry, session, selected_owner)
+            if (key[2] is not selected_owner.generation
+                    or int(self.service.server.account_id) != int(selected_owner.account_id)):
+                raise RaidError('trusted selected raid owner/generation changed')
+            return key, selected_owner
+        current, key, owner = self._selected_audience(session)
         if current is not entry:
             raise RaidError('projection belongs to another raid')
-        epoch = self.service.require_session(entry, session, owner.character_id, int(owner.account_id))
-        return (entry.domain.raid_key, id(session), epoch), owner
+        return key, owner
 
     def projection_state(self, session):
         with self._lock:
-            entry, _owner = self._entry(session)
-            key, _owner = self._audience(entry, session)
+            _entry, key, _owner = self._selected_audience(session)
             return self._projections.setdefault(key, ProjectionState())
 
     def pending_for(self, session):
         with self._lock:
-            entry, _owner = self._entry(session)
-            key, _owner = self._audience(entry, session)
+            entry, key, _owner = self._selected_audience(session)
             return self._pending_in_phase(entry, key)
+
+    def pending_sent_packet(self, session, packet):
+        """Authenticate the owner only for a matching raid projection packet."""
+        with self._lock:
+            entry = self.service.current(getattr(session, 'selected_character_id', None))
+            if entry is None:
+                return None
+            key = (entry.domain.raid_key, id(session), getattr(session, '_raid_selected_epoch', None))
+            pending = self._pending.get(key)
+            if pending is None or not any(value is packet for value in pending[0]):
+                return None
+            try:
+                current, _owner = self._entry(session)
+            except RaidError:
+                return None
+            if current is not entry:
+                return None
+            pending = self._pending_in_phase(entry, key)
+            return (entry, pending) if pending is not None else None
 
     def _pending_in_phase(self, entry, key):
         pending = self._pending.get(key)
@@ -209,8 +257,13 @@ class RaidBattleAdapter:
                     if key[1] == id(session):
                         mapping.pop(key, None)
 
+    def _has_selected_raid(self, session):
+        cid = getattr(session, 'selected_character_id', None)
+        return (type(cid) is int and getattr(session, 'selected_channel_id', None) in (23, 32)
+                and self.service.current(cid) is not None)
+
     def raid_for_session(self, session):
-        if getattr(session, 'selected_channel_id', None) not in (23, 32):
+        if not self._has_selected_raid(session):
             return None
         try:
             return self._entry(session)[0].domain
@@ -597,8 +650,8 @@ class RaidBattleAdapter:
                     frozenset(reward_keys), native_party_only_completion, movie_cursor, visible_writes)
         return bodies, snapshot
 
-    def _project(self, entry, session):
-        key, owner = self._audience(entry, session)
+    def _project(self, entry, session, *, selected_owner=None):
+        key, owner = self._audience(entry, session, selected_owner=selected_owner)
         self._commit_clear(entry)
         generation = int(getattr(session, 'town_scene_generation', 0) or 0)
         projection = self._projections.setdefault(key, ProjectionState())
@@ -822,7 +875,7 @@ class RaidBattleAdapter:
             self.service.exit_refunds.pending.pop((raid.battle.instance_id,member.character_id),None)
             self.service.queue_inventory_refresh(member.character_id,member.account_id,(0,))
 
-    def _next_phase(self, entry, actor, session):
+    def _next_phase(self, entry, actor, session, *, selected_owner=None):
         raid, now, data = entry.domain, self.clock(), self._runs[entry.domain.raid_key]
         if actor != raid.leader_id:
             raise RaidError('current leader required to continue the normal raid')
@@ -841,7 +894,10 @@ class RaidBattleAdapter:
                 leaving_first_result = (binding is not None
                     and binding.ticket.instance_id == raid.battle.instance_id and binding.ticket.phase == 0)
                 if awaiting_result or leaving_first_result:
-                    data.break_until = now
+                    # A premature continue click must not consume Luke's rest
+                    # timer while a connected member is still in the result room.
+                    if entry.family != "luke":
+                        data.break_until = now
                     return None
         enter = now + data.configuration.start_delay_seconds
         progress = raid.progression.next_phase(enter)
@@ -852,7 +908,7 @@ class RaidBattleAdapter:
         old_break = data.break_until
         data.break_until = 0
         try:
-            key, owner = self._audience(entry, session)
+            key, owner = self._audience(entry, session, selected_owner=selected_owner)
             projection = self._projections.setdefault(key, ProjectionState())
             bodies, snapshot = self._bodies(entry, preview, progress, data, projection, owner, session=session,
                 native_clock_ready=self.native_clock_ready is None or self.native_clock_ready(session))
@@ -985,7 +1041,10 @@ class RaidBattleAdapter:
                                 plan.fingerprint,dict(battle.member_clears).get(member.character_id,0),
                                 data.configuration.minimum_clears[battle.phase],battle.completed_at)
                             stage(self.ledger,conn,entitlement,plan)
-                return not first
+            if intent is not None and first:
+                from .clear_quota import mark_display_dirty
+                mark_display_dirty()
+            return not first
         if self.clear_quota and battle.phase==1:
             entry.domain.commit_weekly(persist)
         elif durable and battle.phase not in checkpointed:
@@ -1269,10 +1328,18 @@ class RaidBattleAdapter:
             if character_id is None or m.character_id == character_id)
 
     def refund_packets(self, session):
+        now = self.clock()
+        selected_id = getattr(session, 'selected_character_id', None)
+        selected_account = getattr(session, 'account_id', None)
+        # The owner loop calls every 50 ms. A throttled poll cannot deliver
+        # anything, so defer the DB ownership read until a retry is due.
+        if (type(selected_id) is int and type(selected_account) is int
+                and self.service.server.account_id == selected_account
+                and now < self._refund_retry.get((selected_id, selected_account), 0)):
+            return []
         cid, account, _record = self.service._selected_actor(session)
         if self.service.server.account_id != account:
             raise RaidError('ticket returns require their owning recipient account')
-        now = self.clock()
         key = (cid, account)
         if now < self._refund_retry.get(key, 0):return []
         self._refund_retry[key] = now + 2
@@ -1288,10 +1355,17 @@ class RaidBattleAdapter:
         packets, _detail = commands._full_container_packets(self.ledger.repo, cid, 0)
         return list(packets)
 
-    def tick(self, session):
+    def tick(self, session, *, allow_unselected=False):
         with self._lock:
+            if allow_unselected and not self._has_selected_raid(session):
+                return []
             self.settlement_recovery.retry()
-            entry, _owner = self._entry(session)
+            try:
+                entry, owner = self._entry(session)
+            except RaidError:
+                if allow_unselected:
+                    return []
+                raise
             if entry.domain.battle is None:
                 return []
             entry.domain.advance_clock(self.clock())
@@ -1302,16 +1376,16 @@ class RaidBattleAdapter:
             rewards=self._auto_squad(entry) if battle.status=='completed' else []
             battle=entry.domain.battle
             if battle.phase == 0 and battle.status == 'completed' and battle.reward_finished_at and data.break_until <= self.clock():
-                packets = self._next_phase(entry, entry.domain.leader_id, session)
+                packets = self._next_phase(entry, entry.domain.leader_id, session, selected_owner=owner)
                 if packets is None:
-                    return self._project(entry, session)
+                    return self._project(entry, session, selected_owner=owner)
                 session.raid_phase = entry.domain.battle.phase
             else:
                 session.raid_phase = entry.domain.battle.phase
-                packets=self._project(entry,session)
+                packets = self._project(entry, session, selected_owner=owner)
             if rewards:
-                packets=rewards+list(packets)
-                key,_owner=self._audience(entry,session)
+                packets = rewards + list(packets)
+                key, _owner = self._audience(entry, session, selected_owner=owner)
                 pending=self._pending.get(key)
                 if pending is not None:self._pending[key]=(packets,*pending[1:])
             return packets

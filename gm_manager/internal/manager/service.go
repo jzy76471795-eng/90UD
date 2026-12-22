@@ -25,42 +25,53 @@ import (
 )
 
 type Config struct {
-	LauncherListen      string          `json:"launcher_listen,omitempty"`
-	LauncherCertificate string          `json:"launcher_certificate,omitempty"`
-	LauncherKey         string          `json:"launcher_key,omitempty"`
-	LauncherPublicHost  string          `json:"launcher_public_host,omitempty"`
-	ManagerTaskName     string          `json:"manager_task_name,omitempty"`
-	ManagerDirectory    string          `json:"manager_directory,omitempty"`
-	AllowSystemReboot   bool            `json:"allow_system_reboot,omitempty"`
-	GameTaskName        string          `json:"game_task_name,omitempty"`
-	DirectDatabase      bool            `json:"direct_database,omitempty"`
-	EnableJobs          bool            `json:"enable_jobs,omitempty"`
-	Listen              string          `json:"listen"`
-	Token               string          `json:"token"`
-	DataDirectory       string          `json:"data_directory"`
-	TLSCertificate      string          `json:"tls_certificate,omitempty"`
-	TLSKey              string          `json:"tls_key,omitempty"`
-	ServerRoot          string          `json:"server_root,omitempty"`
-	GameDatabase        string          `json:"game_database,omitempty"`
-	ControlEndpointFile string          `json:"control_endpoint_file,omitempty"`
-	ServicePorts        []adminapi.Port `json:"service_ports,omitempty"`
+	LauncherListen        string                 `json:"launcher_listen,omitempty"`
+	LauncherCertificate   string                 `json:"launcher_certificate,omitempty"`
+	LauncherKey           string                 `json:"launcher_key,omitempty"`
+	ClientReleaseChannel  string                 `json:"client_release_channel,omitempty"`
+	LauncherPublicHost    string                 `json:"launcher_public_host,omitempty"`
+	ManagerTaskName       string                 `json:"manager_task_name,omitempty"`
+	ManagerDirectory      string                 `json:"manager_directory,omitempty"`
+	AllowSystemReboot     bool                   `json:"allow_system_reboot,omitempty"`
+	SystemRebootDBService string                 `json:"system_reboot_db_service,omitempty"`
+	GameTaskName          string                 `json:"game_task_name,omitempty"`
+	DirectDatabase        bool                   `json:"direct_database,omitempty"`
+	MySQL                 *mySQLConnectionConfig `json:"mysql,omitempty"`
+	MySQLRehearsal        *mySQLConnectionConfig `json:"mysql_rehearsal,omitempty"`
+	EnableJobs            bool                   `json:"enable_jobs,omitempty"`
+	Listen                string                 `json:"listen"`
+	Token                 string                 `json:"token"`
+	DataDirectory         string                 `json:"data_directory"`
+	TLSCertificate        string                 `json:"tls_certificate,omitempty"`
+	TLSKey                string                 `json:"tls_key,omitempty"`
+	ServerRoot            string                 `json:"server_root,omitempty"`
+	GameDatabase          string                 `json:"game_database,omitempty"`
+	ControlEndpointFile   string                 `json:"control_endpoint_file,omitempty"`
+	AdventureSeasonStart  string                 `json:"adventure_season_start,omitempty"`
+	AdventureSeasonEnd    string                 `json:"adventure_season_end,omitempty"`
+	ServicePorts          []adminapi.Port        `json:"service_ports,omitempty"`
 }
 type Service struct {
-	config       Config
-	store        *stateStore
-	reader       gameReader
-	game         *gameControl
-	started      time.Time
-	requestMu    sync.Mutex
-	active       map[string]bool
-	cancel       context.CancelFunc
-	done         chan struct{}
-	lifecycleMu  sync.Mutex
-	updateMu     sync.Mutex
-	shutdown     chan struct{}
-	shutdownOnce sync.Once
-	taskRunner   func(context.Context, string) (taskState, error)
-	systemRunner func(context.Context, string) error
+	launcherTraffic  launcherTraffic
+	announcementWake announcementWake
+	config           Config
+	store            *stateStore
+	mysqlPVF         *mySQLPVFRegistry
+	mysqlGMAccounts  *sql.DB
+	reader           gameReader
+	game             *gameControl
+	started          time.Time
+	requestMu        sync.Mutex
+	active           map[string]bool
+	cancel           context.CancelFunc
+	done             chan struct{}
+	lifecycleMu      sync.Mutex
+	updateMu         sync.Mutex
+	shutdown         chan struct{}
+	shutdownOnce     sync.Once
+	taskRunner       func(context.Context, string) (taskState, error)
+	systemRunner     func(context.Context, string) error
+	checkRebootReady func(context.Context) error
 }
 type apiFailure struct {
 	Status        int
@@ -82,9 +93,14 @@ func New(config Config) (*Service, error) {
 	if config.Listen == "" {
 		config.Listen = "127.0.0.1:17890"
 	}
-	if gameInfo, err := os.Stat(config.GameDatabase); err == nil {
-		if metaInfo, err := os.Stat(filepath.Join(config.DataDirectory, "management.db")); err == nil && os.SameFile(gameInfo, metaInfo) {
-			return nil, fmt.Errorf("游戏数据库与管理数据库不能使用同一个文件")
+	if _, _, err := config.adventureSeasonWindow(); err != nil {
+		return nil, err
+	}
+	if !config.usesMySQL() {
+		if gameInfo, err := os.Stat(config.GameDatabase); err == nil {
+			if metaInfo, err := os.Stat(filepath.Join(config.DataDirectory, "management.db")); err == nil && os.SameFile(gameInfo, metaInfo) {
+				return nil, fmt.Errorf("游戏数据库与管理数据库不能使用同一个文件")
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(config.Listen)
@@ -96,7 +112,16 @@ func New(config Config) (*Service, error) {
 		return nil, fmt.Errorf("非本机监听必须配置TLS证书和私钥")
 	}
 	var store *stateStore
-	if config.DirectDatabase {
+	if config.usesMySQL() {
+		if err = config.validateMySQL(); err != nil {
+			return nil, err
+		}
+		db, e := openMySQLDatabase(context.Background(), *config.mysqlConnection())
+		if e != nil {
+			return nil, e
+		}
+		store = &stateStore{db: db}
+	} else if config.DirectDatabase {
 		store, err = openDirectStore(config.GameDatabase)
 	} else {
 		store, err = openStore(config.DataDirectory)
@@ -104,17 +129,31 @@ func New(config Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	if config.DirectDatabase {
+	if config.DirectDatabase && !config.usesMySQL() {
 		if err = initializeDirect(context.Background(), store); err != nil {
 			store.db.Close()
 			return nil, err
 		}
 	}
-	game := &gameControl{endpointFile: config.ControlEndpointFile, client: &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+		local := transport.Clone()
+		local.Proxy = nil
+		client.Transport = local
+	}
+	game := &gameControl{endpointFile: config.ControlEndpointFile, client: client}
 	s := &Service{config: config, store: store, reader: gameReader{database: config.GameDatabase, game: game}, game: game, started: time.Now(), active: map[string]bool{}}
 	s.taskRunner = s.runTask
 	s.systemRunner = s.runSystem
+	s.checkRebootReady = s.verifySystemRebootReadiness
 	s.shutdown = make(chan struct{})
+	if config.usesMySQL() {
+		if err = s.initializeMySQL(); err != nil {
+			client.CloseIdleConnections()
+			_ = store.db.Close()
+			return nil, err
+		}
+	}
 	if config.DirectDatabase && config.EnableJobs {
 		s.startJobs()
 	}
@@ -124,6 +163,9 @@ func (s *Service) Close() {
 	if s.cancel != nil {
 		s.cancel()
 		<-s.done
+	}
+	if s.game.client.Transport != nil {
+		s.game.client.CloseIdleConnections()
 	}
 	_ = s.store.db.Close()
 }
@@ -157,6 +199,7 @@ func (s *Service) Handler() http.Handler {
 		write(w, 200, adminapi.Envelope{OK: true, Data: map[string]any{"service": "go-gm-manager", "version": adminapi.Version, "pid": os.Getpid()}})
 	})
 	mux.HandleFunc("GET /manage/v1/status", s.status)
+	mux.HandleFunc("GET /manage/v1/launcher-traffic", s.launcherTrafficStatus)
 	mux.HandleFunc("GET /manage/v1/server", s.serverStatus)
 	mux.HandleFunc("GET /manage/v1/pvf/releases", s.pvfReleases)
 	mux.HandleFunc("POST /manage/v1/pvf/releases", s.publishPVF)
@@ -191,6 +234,13 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /manage/v1/launcher/patches", s.launcherAdminPatches)
 	mux.HandleFunc("POST /manage/v1/launcher/patches/upload", s.launcherAdminUpload)
 	mux.HandleFunc("POST /manage/v1/launcher/patches/publish", s.launcherAdminPublish)
+	mux.HandleFunc("GET "+clientReleaseAdmin, s.listClientReleases)
+	mux.HandleFunc("GET "+clientReleaseAdmin+"/{id}", s.getClientRelease)
+	mux.HandleFunc("POST "+clientReleaseAdmin+"/import", s.importClientRelease)
+	mux.HandleFunc("POST "+clientReleaseAdmin+"/prepare", s.prepareVerifiedClientRelease)
+	mux.HandleFunc("POST "+clientReleaseAdmin+"/verify", s.verifyClientReleasePackage)
+	mux.HandleFunc("POST "+clientReleaseAdmin+"/save", s.saveClientReleaseLink)
+	mux.HandleFunc("POST "+clientReleaseAdmin+"/action", s.changeClientRelease)
 	mux.HandleFunc("POST /manage/v1/launcher/resource-signatures", s.launcherAdminSign)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -201,6 +251,14 @@ func (s *Service) Handler() http.Handler {
 				writeError(w, fail(401, "unauthorized", "管理认证失败"), "")
 				return
 			}
+		}
+		if s.config.MySQLRehearsal != nil && !mysqlRehearsalGMRoute(r) {
+			writeError(w, fail(503, "mysql_rehearsal_endpoint_unavailable", "该接口尚未接入隔离 MySQL"), r.Header.Get("Idempotency-Key"))
+			return
+		}
+		if s.config.MySQL != nil && !s.mysqlGMRoute(r) {
+			writeError(w, fail(503, "mysql_endpoint_unavailable", "该接口未接入当前 MySQL 配置"), r.Header.Get("Idempotency-Key"))
+			return
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -263,7 +321,22 @@ func keywordMatch(q string, values ...string) bool {
 func (s *Service) mutate(w http.ResponseWriter, r *http.Request, body any, module, action, target string, fn func(*sql.Tx) (any, error)) {
 	s.mutateAfter(w, r, body, module, action, target, fn, nil)
 }
+
+func (s *Service) mutateGameData(w http.ResponseWriter, r *http.Request, body any, module, action, target string, run func(*sql.Tx) (any, error)) {
+	s.mutateAfterTransaction(w, r, body, module, action, target, s.gameDataTransaction, run, nil)
+}
+
+func (s *Service) gameDataTransaction(ctx context.Context, work func(*sql.Tx) error) error {
+	if s.config.usesMySQL() {
+		return mySQLWriteTransaction(ctx, s.store.db, work)
+	}
+	return s.store.transaction(ctx, work)
+}
 func (s *Service) mutateAfter(w http.ResponseWriter, r *http.Request, body any, module, action, target string, fn func(*sql.Tx) (any, error), after func(any)) {
+	s.mutateAfterTransaction(w, r, body, module, action, target, s.gameDataTransaction, fn, after)
+}
+
+func (s *Service) mutateAfterTransaction(w http.ResponseWriter, r *http.Request, body any, module, action, target string, transaction func(context.Context, func(*sql.Tx) error) error, fn func(*sql.Tx) (any, error), after func(any)) {
 	id := r.Header.Get("Idempotency-Key")
 	if len(id) < 1 || len(id) > 128 || strings.ContainsAny(id, "\r\n\x00") {
 		writeError(w, fail(400, "request_id_required", "操作必须带有效请求编号"), id)
@@ -274,7 +347,7 @@ func (s *Service) mutateAfter(w http.ResponseWriter, r *http.Request, body any, 
 	fingerprint := hex.EncodeToString(sum[:])
 	var reply adminapi.Envelope
 	status := 200
-	err := s.store.transaction(r.Context(), func(tx *sql.Tx) error {
+	err := transaction(r.Context(), func(tx *sql.Tx) error {
 		prior, ok, err := readRequest(r.Context(), tx, id)
 		if err != nil {
 			return err
@@ -316,7 +389,23 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&memory)
 	hostname, _ := os.Hostname()
 	result := adminapi.Status{Version: adminapi.Version, Language: "go", OS: runtime.GOOS + "/" + runtime.GOARCH, Hostname: hostname, UptimeSeconds: int64(time.Since(s.started).Seconds()), MemoryBytes: memory.Alloc, Goroutines: runtime.NumGoroutine(), PID: os.Getpid(), ServerRoot: s.config.ServerRoot, Database: s.config.GameDatabase, DatabaseState: "unconfigured", GameState: "unknown", Ports: []adminapi.Port{}, CheckedAt: time.Now().UTC(), Capabilities: []string{"status", "config", "codes", "audit", "accounts.query", "characters.query", "records.query", "player_reports.query"}}
-	if s.config.DirectDatabase {
+	result.SystemRebootAllowed = s.config.AllowSystemReboot && runtime.GOOS == "windows"
+	if s.config.usesMySQL() {
+		result.WriteMode = "mysql"
+		if s.config.MySQLRehearsal != nil {
+			result.WriteMode = "mysql_rehearsal"
+		}
+		result.Capabilities = []string{"status", "audit", "accounts.query", "characters.query", "records.query",
+			"database.direct", "currency.credit", "currency.debit", "mail.send", "account.ban", "account.unban", "codes", "codes.game_database", "announcement.send",
+			"player_reports.query", "player_reports.review", "records.cleanup"}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		if err := s.store.db.PingContext(ctx); err == nil {
+			result.DatabaseState = "read_write_connected"
+		} else {
+			result.DatabaseState = "unavailable"
+		}
+		cancel()
+	} else if s.config.DirectDatabase {
 		result.WriteMode = "direct_sqlite"
 		result.Capabilities = append(result.Capabilities, "database.direct", "currency.credit", "mail.send", "account.ban", "account.unban", "codes.game_database", "records.cleanup", "player_reports.review")
 	}

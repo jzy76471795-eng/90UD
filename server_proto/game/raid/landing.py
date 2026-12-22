@@ -25,7 +25,11 @@ def is_raid_waiting_position(session, character_id: int) -> bool:
         return False
     marker = {23: 'anton_waiting_position_character_id',
               32: 'luke_waiting_position_character_id'}.get(channel)
-    owner = getattr(session, marker, None) if marker else None
+    if marker is None:
+        from game.imperial_arena_channel import is_arena_channel
+
+        return selected == character_id and selected > 0 and is_arena_channel(session)
+    owner = getattr(session, marker, None)
     return type(owner) is int and owner > 0 and owner == selected == character_id
 
 

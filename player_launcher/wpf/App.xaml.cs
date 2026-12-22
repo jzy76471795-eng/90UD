@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -26,6 +26,11 @@ namespace DNFLogin
                 _packageStartupRejected = true;
                 MessageBox.Show(error.Message, "登录器配置错误", MessageBoxButton.OK, MessageBoxImage.Warning);
                 Shutdown();
+                return;
+            }
+            if (Services.PythonLauncherSelfUpdate.TryHandleStartup(out var updateStatus))
+            {
+                Shutdown(updateStatus);
                 return;
             }
 #endif

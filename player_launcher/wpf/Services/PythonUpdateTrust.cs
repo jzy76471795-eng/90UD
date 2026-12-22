@@ -68,12 +68,14 @@ public static class PythonUpdateTrust
             throw new InvalidOperationException("更新下载地址必须为 HTTPS，不能包含账号密码或片段。");
         return uri;
     }
-    public static async Task<HttpResponseMessage> GetAsync(HttpClient client,Uri url,CancellationToken cancellation)
+    public static async Task<HttpResponseMessage> GetAsync(HttpClient client,Uri url,CancellationToken cancellation,long offset=0)
     {
         url=Https(url.AbsoluteUri);
         for(int i=0;i<=5;i++)
         {
             using var request=new HttpRequestMessage(HttpMethod.Get,url);
+            if (offset > 0) request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, null);
+            request.Headers.AcceptEncoding.ParseAdd("identity");
             var response=await client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,cancellation).ConfigureAwait(false);
             if(response.RequestMessage?.RequestUri is Uri final&&final!=url){response.Dispose();throw new InvalidOperationException("下载连接发生了未经检查的自动跳转。");}
             if(response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Redirect or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)

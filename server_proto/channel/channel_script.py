@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 
 from config import CHANNEL_RESPONSE_FLAG, PVF_PATH, SCRIPT_RESPONSE_OPCODE
+from channel import CAIN_CHANNEL_SCRIPT_SERVER_KEY
 from channel.channel_crypto import build_encrypted_packed_payload
 from channel.channel_wire import build_channel_packet
 
@@ -506,12 +507,13 @@ def build_cain_pvf_paired_script_plaintext(
     from channel.channel_info import (
         _filter_and_order_server_channel_rows,
         _read_pvf_channel_script_text,
+        enabled_channel_rows,
         extract_server_channels_from_script_text,
     )
 
     text = _read_pvf_channel_script_text(str(Path(pvf_path)))
     rows = extract_server_channels_from_script_text(text, include_none_group=True, max_channels=None)
-    rows = _filter_and_order_server_channel_rows(rows)
+    rows = _filter_and_order_server_channel_rows(rows, include_disabled=True)
     if max_channels is None:
         env_max = os.environ.get("USDOF_CHANNELINFO_MAX_CHANNELS") or os.environ.get("USDOF_SCRIPT_MAX_CHANNELS")
         if env_max and env_max.strip():
@@ -536,10 +538,15 @@ def build_cain_pvf_paired_script_plaintext(
         dungeon_parts.append(text[start : end + len("[/dungeon]")])
         search_from = end + len("[/dungeon]")
 
-    row_lines: list[str] = ["[server]", "1"]
-    for row in rows:
+    row_lines: list[str] = ["[server]", str(CAIN_CHANNEL_SCRIPT_SERVER_KEY)]
+    from channel.imperial_arena import ARENA_CHANNEL_GROUP, ARENA_CHANNEL_ID, US_CHANNEL_TYPE
+
+    for row in enabled_channel_rows(rows):
         display = row.name.replace("`", "")
         group = row.group_key if row.group_key.startswith("`") else f"`{row.group_key}`"
+        if (row.channel_id == ARENA_CHANNEL_ID and row.kind == US_CHANNEL_TYPE
+                and group == f"`{ARENA_CHANNEL_GROUP}`"):
+            group = "`[trade]`"
         first_value = str(int(getattr(row, "first_value", 0) or 0))
         recommend = getattr(row, "recommend", ()) or ()
         trailing = [str(int(v)) for v in recommend[:10]]

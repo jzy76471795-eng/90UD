@@ -15,13 +15,19 @@ import struct
 import time
 from threading import RLock
 
+from game.guild.guild_repository import GuildRepository
 from game.raid.runtime import RaidError
 
 _LOCK = RLock()
+GUILD_CHAT = 6
+MEGAPHONES = {0x0A: (36, 'server'), 0x0C: (37, 'channel')}
 LOG = logging.getLogger(__name__)
 
 
 def migrate_chat_records(repo):
+    if getattr(repo, 'mysql_backend', None) is not None:
+        # MySQL's chat table and index are supplied by the schema migration.
+        return
     with repo.inventory_transaction_scope() as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS manager_chat_records(
             id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, account_id INTEGER NOT NULL,
@@ -82,6 +88,11 @@ def dstring(value):
     return struct.pack('<I', len(value)) + value
 
 
+def system_notice(server, notice):
+    body = b'\0\0' + dstring("系统".encode()) + b'\0' + dstring(notice.encode())
+    return server._codec_response(0, 0x0041, body)
+
+
 def parse_message(raw):
     raw = bytes(raw)
     if len(raw) < 12:
@@ -106,6 +117,7 @@ class _Message:
     scope: tuple
     opcode: int
     body: bytes
+    kind: int
 
 
 class NativeChat:
@@ -113,11 +125,18 @@ class NativeChat:
         self.server = server
         self._queues = {}
         self._lock = RLock()
+        self._guild_repository = None
         self._chat_schema_ready = False
         self._chat_log_failed = False
 
-    def _record_accepted_chat(self, sender, name, scope, message, peer):
+    def _record_accepted_chat(self, sender, name, scope, message, peer) -> bool:
         repo = self.server._repo()
+        database_errors = (sqlite3.Error, OSError)
+        if getattr(repo, 'mysql_backend', None) is not None:
+            from mysql_backend import MySQLWriteGateUnavailable
+            from pymysql import MySQLError
+
+            database_errors += (MySQLError, MySQLWriteGateUnavailable)
         try:
             if not self._chat_schema_ready:
                 migrate_chat_records(repo)
@@ -129,12 +148,13 @@ class NativeChat:
                     peer_account_id,peer_character_id,peer_name) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (int(time.time()), sender[2], sender[4], name, sender[3], scope,
                      _chat_text(message), peer_account, peer_character, peer_name))
-        except sqlite3.Error as error:
+        except database_errors as error:
             if not self._chat_log_failed:
                 LOG.warning("GM chat record write unavailable (%s)", type(error).__name__)
             self._chat_log_failed = True
-        else:
-            self._chat_log_failed = False
+            return False
+        self._chat_log_failed = False
+        return True
 
     def _directory(self):
         value = getattr(self.server, 'native_game_connections', None)
@@ -147,6 +167,20 @@ class NativeChat:
                      if int(r.character_id) == selection[4]), None)
 
     def _scope(self, session, kind):
+        if kind == GUILD_CHAT:
+            try:
+                self._guild_repository = GuildRepository.for_character_repository(
+                    self.server._repo(), self._guild_repository
+                )
+                guild_id = self._guild_repository.get_active_guild_id(
+                    session.account_id, session.selected_character_id,
+                )
+            except ValueError as exc:
+                raise RaidError('guild chat requires current guild membership') from exc
+            return ('guild', guild_id)
+        if kind in MEGAPHONES:
+            scope = MEGAPHONES[kind][1]
+            return ('megaphone_server',) if scope == 'server' else ('megaphone_channel', session.selected_channel_id)
         # Native chat input emits kind3 for normal speech. Kind0 follows the
         # legacy local route; native presentation treats it as a system kind.
         if kind in (0, 3):
@@ -195,6 +229,39 @@ class NativeChat:
                         return ('solo', entry.domain, party.party_id)
             raise RaidError('actual ordinary-party chat membership unavailable')
 
+    def _consume_megaphone(self, sender, record, kind, target, slot):
+        if target or not 2 <= slot <= 0x7FFF or record.level < 30:
+            raise RaidError('invalid megaphone slot or character level')
+        if not any(role.level >= 86 for role in self.server._repo().list_by_account(sender[2])):
+            raise RaidError('megaphone requires a level 86 character on the account')
+        repo = self.server._repo()
+        item_id = MEGAPHONES[kind][0]
+        with repo.inventory_transaction_scope():
+            item = repo.get_inventory_item_at(sender[4], list_type=0, slot_index=slot)
+            if (item is None or item['item_template_id'] != item_id
+                    or item['item_kind'] != 'stackable' or item['equipment_lock_id']):
+                raise RaidError('megaphone is not present in the selected inventory slot')
+            consumed, _, _ = repo.consume_stackable_at(
+                sender[4], list_type=0, slot_index=slot, expected_item_id=item_id,
+            )
+            if not consumed:
+                raise RaidError('megaphone could not be consumed')
+
+    def publish_guild_notice(self, sender, guild_id, message):
+        directory = self._directory()
+        scope = ('guild', guild_id)
+        for recipient in directory.chat_selections():
+            if recipient == sender:
+                continue
+            try:
+                if self._scope(recipient[0].session, GUILD_CHAT) != scope:
+                    continue
+            except RaidError:
+                continue
+            with self._lock:
+                queue = self._queues.setdefault(recipient[0], deque(maxlen=128))
+                queue.append(_Message(sender, recipient, scope, 0x8D, dstring(message), GUILD_CHAT))
+
     def route(self, opcode, raw, session):
         directory = self._directory()
         sender = directory.chat_selection(session, sender=True)
@@ -216,6 +283,33 @@ class NativeChat:
             out_body = bytes([raw[0]]) + dstring(bytes(record.name_bytes) + b': ' + message)
         else:
             kind, target, context, message, name, aux = parse_message(raw)
+            command, _, argument = message.partition(b" ")
+            if kind in (0, 3) and command.lower() == b"!contract":
+                if argument.lower().split() == [b"recover"]:
+                    from game.shop.devil_weakness import handle_chat_recovery
+
+                    return handle_chat_recovery(self.server, session, sender[2], sender[4], argument)
+                from game.shop.devil_jar_actions import handle_jar_chat
+
+                return handle_jar_chat(self.server, session, sender[2], sender[4], argument)
+            if kind in (3, GUILD_CHAT) and command.lower() == b"!guildmark":
+                from game.guild.panel import handle_mark_command
+
+                return handle_mark_command(self.server, session, sender[2], sender[4], argument)
+            if kind == 3 and message.lower().split(maxsplit=1)[:1] == [b"arena"]:
+                from game.imperial_arena_lobby import dispatch
+
+                lobby = dispatch(self.server, session, sender[2], sender[4], message)
+                if lobby is not None:
+                    notices, balance = lobby
+                    packets = [self.server._codec_response(1, 0x0011, b'\x01')]
+                    if balance is not None:
+                        from game.chain_loader import load_chain
+
+                        wallet = load_chain("helper-dungeon_payloads.py").build_wallet_gold_update_000e(balance)
+                        packets.append(self.server._codec_response(0, 0x000E, wallet))
+                    packets.extend(system_notice(self.server, notice) for notice in notices)
+                    return packets, "arena lobby private notice"
             if kind in (1, 0x1f):
                 scope = ('whisper', target, name)
                 try:
@@ -224,7 +318,7 @@ class NativeChat:
                     message = message.decode('cp936', 'strict').encode('utf-8')
                     if len(message) > 1020:
                         raise ValueError('whisper text exceeds the native display limit')
-            elif kind in (0, 2, 3, 0x2f, 0x30):
+            elif kind in (0, 2, 3, GUILD_CHAT, 0x2f, 0x30) or kind in MEGAPHONES:
                 scope = self._scope(session, kind)
                 if kind == 0x30 and scope[1].leader_id != sender[4]:
                     raise RaidError('raid leader chat requires current leadership')
@@ -234,10 +328,17 @@ class NativeChat:
             out_body = bytes([kind, 0]) + dstring(bytes(record.name_bytes)) + bytes([aux]) + dstring(message)
             if kind == 0x1f:
                 out_body += dstring(name)
+            if kind in MEGAPHONES:
+                channel = sender[3]
+                if not isinstance(channel, int) or not 0 < channel < 255:
+                    raise RaidError('megaphone requires a valid channel')
+                out_opcode = 0x76
+                out_body = struct.pack('<BBBBH', kind, 0, 0, channel, 0)
+                out_body += dstring(bytes(record.name_bytes)) + dstring(message)
         recipients = []
         whisper_peer = (0, 0, "")
         for recipient in directory.chat_selections():
-            if recipient[3] != sender[3]:
+            if recipient[3] != sender[3] and scope[0] not in ('guild', 'megaphone_server'):
                 continue
             peer = recipient[0].session
             if scope[0] == 'whisper':
@@ -265,15 +366,21 @@ class NativeChat:
             for connection in tuple(self._queues):
                 if connection not in live:
                     self._queues.pop(connection, None)
+            if kind in MEGAPHONES:
+                if sender not in recipients or sender[0] not in live:
+                    raise RaidError('megaphone sender is no longer available')
+                self._consume_megaphone(sender, record, kind, target, context)
             # Recipient must consume only messages bound to this exact selection.
             for recipient in recipients:
                 queue = self._queues.setdefault(recipient[0], deque(maxlen=128))
-                queue.append(_Message(sender, recipient, scope, out_opcode, out_body))
+                queue.append(_Message(sender, recipient, scope, out_opcode, out_body, kind))
+        note = 'native chat queued recipients=%d' % len(recipients)
         if recipients:
             log_scope = 'raid_notice' if opcode == 0x298 else scope[0]
-            self._record_accepted_chat(sender, str(record.name), log_scope, message, whisper_peer)
+            if not self._record_accepted_chat(sender, str(record.name), log_scope, message, whisper_peer):
+                note += '; chat record unavailable'
         packets = [self.server._codec_response(1, 0x11, b'\x01')] if opcode == 0x11 else []
-        return packets, 'native chat queued recipients=%d' % len(recipients)
+        return packets, note
 
     def pump(self, session, client):
         directory = self._directory()
@@ -293,11 +400,16 @@ class NativeChat:
             if row.recipient != current:
                 continue
             try:
-                if directory.chat_selection(row.sender[0].session) != row.sender:
+                if row.kind in MEGAPHONES:
+                    # The already-paid broadcast was valid when queued. A
+                    # sender changing channel or logging out must not erase it.
+                    if self._scope(session, row.kind) != row.scope:
+                        continue
+                elif directory.chat_selection(row.sender[0].session) != row.sender:
                     continue
-                if row.scope[0] not in ('whisper',):
-                    kind = {'town': 0, 'dungeon_self': 0, 'raid': 0x2f, 'party': 2, 'solo': 2, 'normal_party': 2}[row.scope[0]]
-                    if self._scope(session, kind) != row.scope or self._scope(row.sender[0].session, kind) != row.scope:
+                elif row.scope[0] != 'whisper':
+                    if (self._scope(session, row.kind) != row.scope
+                            or self._scope(row.sender[0].session, row.kind) != row.scope):
                         continue
             except RaidError:
                 continue

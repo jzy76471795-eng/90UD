@@ -33,14 +33,18 @@ def save(server, body, *, session=None):
         return [], 'C1/0170 QUICKCHAT reject=owner_mismatch'
     column = _COLUMNS[bank]
     with repo.open() as conn:
-        conn.execute('BEGIN IMMEDIATE')
+        if not conn.in_transaction:
+            conn.execute('BEGIN IMMEDIATE')
         if conn.execute('SELECT 1 FROM characters WHERE character_id=? AND account_id=? '
                 'AND delete_flag=0', (cid,account)).fetchone() is None:
             return [], 'C1/0170 QUICKCHAT reject=owner_changed'
         repo._ensure_account_settings_schema(conn)
-        conn.execute('INSERT INTO account_settings(account_id,'+column+') VALUES(?,?) '
-            'ON CONFLICT(account_id) DO UPDATE SET '+column+'=excluded.'+column+
-            ',updated_at=CURRENT_TIMESTAMP', (account,data))
+        mysql = getattr(conn, 'dialect', None) == 'mysql'
+        conflict = ('AS incoming ON DUPLICATE KEY UPDATE' if mysql else
+                    'ON CONFLICT(account_id) DO UPDATE SET')
+        row = 'incoming' if mysql else 'excluded'
+        conn.execute(f'INSERT INTO account_settings(account_id,{column}) VALUES(?,?) '
+                     f'{conflict} {column}={row}.{column},updated_at=CURRENT_TIMESTAMP', (account, data))
     return [], 'C1/0170 QUICKCHAT saved bank=%d bytes=300 encoding=opaque' % bank
 
 

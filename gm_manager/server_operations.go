@@ -35,17 +35,69 @@ func (s *serverUI) refreshLifecycle() {
 		}
 	})
 }
+func (s *serverUI) refreshOperationButtons() {
+	client := currentManager()
+	ready := client != nil && !s.operationActive
+	for index, button := range s.operations {
+		if button != nil {
+			button.SetEnabled(ready && (index < 3 || s.rebootAllowed))
+		}
+	}
+	if s.lastReceipt != nil {
+		s.lastReceipt.SetEnabled(client != nil && s.operationID != "" && client.Endpoint() == s.operationEndpoint)
+	}
+}
+
+func (s *serverUI) lookupLastOperation() {
+	client := currentManager()
+	if client == nil || client.Endpoint() != s.operationEndpoint || s.operationID == "" {
+		return
+	}
+	id := s.operationID
+	var receipt adminapi.Receipt
+	managerJob("服务器管理", "查询启停回执", func(c *adminapi.Client) error {
+		return c.Do(context.Background(), "GET", "/manage/v1/receipts/"+id, "", nil, &receipt)
+	}, func(err error) {
+		if s.operationID != id || currentManager() != client {
+			return
+		}
+		if err != nil {
+			s.output.SetText(fmt.Sprintf("查询操作回执失败：%s\r\n请求：%s", err, id))
+			return
+		}
+		s.showServerReceipt(receipt, id)
+	})
+}
+
+func (s *serverUI) showServerReceipt(receipt adminapi.Receipt, id string) {
+	states := map[string]string{"pending": "处理中", "confirmed": "已确认", "failed": "失败"}
+	state := states[receipt.State]
+	if state == "" {
+		state = receipt.State
+	}
+	s.output.SetText(fmt.Sprintf("操作状态：%s\r\n%s\r\n请求：%s", state, receipt.Message, id))
+}
+
 func (s *serverUI) operate(command string) {
 	names := map[string]string{"start": "启动游戏服务", "stop": "停止游戏服务", "restart": "重启游戏服务", "reboot": "重启服务器系统", "cancel_reboot": "取消系统重启"}
 	name := names[command]
 	if name == "" {
 		return
 	}
-	if currentManager() == nil {
+	client := currentManager()
+	if client == nil {
 		s.output.SetText("请先连接管理服务。")
 		return
 	}
+	if s.operationActive {
+		return
+	}
+	if (command == "reboot" || command == "cancel_reboot") && !s.rebootAllowed {
+		s.output.SetText("当前管理服务未开放整机重启或取消重启。")
+		return
+	}
 	force := s.force.Checked()
+	hostname := s.hostname
 	message := name + "\r\n只操作服务器上配置的游戏计划任务。\r\n"
 	if command != "start" {
 		if force {
@@ -55,31 +107,38 @@ func (s *serverUI) operate(command string) {
 		}
 	}
 	if command == "reboot" {
-		message = "服务器：" + s.hostname + "\r\n地址：" + currentManager().Endpoint() + "\r\n整个Windows系统将在30秒后重启，所有游戏连接都会中断。确定执行？"
+		message = "服务器：" + hostname + "\r\n地址：" + client.Endpoint() + "\r\n整个Windows系统将在30秒后重启，所有游戏连接都会中断。确定执行？"
 	}
 	if command == "cancel_reboot" {
-		message = "取消当前Windows系统重启倒计时？"
+		message = "服务器：" + hostname + "\r\n地址：" + client.Endpoint() + "\r\n取消当前 Windows 系统重启倒计时？"
 	}
 	if !walkConfirm(applicationWindow, "确认"+name, message) {
 		return
 	}
-	for _, button := range s.operations {
-		button.SetEnabled(false)
+	if currentManager() != client {
+		return
 	}
+	s.operationActive = true
 	id := adminapi.NewRequestID()
+	s.operationID, s.operationEndpoint = id, client.Endpoint()
+	s.refreshOperationButtons()
+	timeout := 115 * time.Second
+	if (s.writeMode == "mysql" || s.writeMode == "mysql_rehearsal") && (command == "start" || command == "restart") {
+		timeout = 65 * time.Minute
+	}
 	var receipt adminapi.Receipt
 	s.output.SetText("正在提交" + name + "，请求：" + id)
 	managerJob("服务器管理", name, func(c *adminapi.Client) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 115*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		if err := c.Do(ctx, "POST", "/manage/v1/server", id, map[string]any{"command": command, "confirm": true, "force": force, "hostname": s.hostname}, &receipt); err != nil {
+		if err := c.Do(ctx, "POST", "/manage/v1/server", id, map[string]any{"command": command, "confirm": true, "force": force, "hostname": hostname}, &receipt); err != nil {
 			return err
 		}
 		for receipt.State == "pending" {
 			select {
 			case <-ctx.Done():
 				return fmt.Errorf("状态未确认，请查询原回执：%s", id)
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Second):
 			}
 			if err := c.Do(ctx, "GET", "/manage/v1/receipts/"+id, "", nil, &receipt); err != nil {
 				return err
@@ -90,14 +149,16 @@ func (s *serverUI) operate(command string) {
 		}
 		return nil
 	}, func(err error) {
-		for _, button := range s.operations {
-			button.SetEnabled(true)
-		}
-		if err != nil {
-			s.output.SetText(err.Error())
+		s.operationActive = false
+		s.refreshOperationButtons()
+		if currentManager() != client {
 			return
 		}
-		s.output.SetText(name + "已核对完成。\r\n" + receipt.Message + "\r\n请求：" + id)
+		if err != nil {
+			s.output.SetText(fmt.Sprintf("%s\r\n请求：%s", err, id))
+			return
+		}
+		s.showServerReceipt(receipt, id)
 		logUIAction("服务器管理", name, "固定游戏计划任务", receipt.Message)
 		s.refreshLifecycle()
 	})

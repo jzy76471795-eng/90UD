@@ -187,7 +187,7 @@ def _reverse_prereq_floor(
 def _project_levels_after_batch(
     *,
     job: int,
-    first_grow: int,
+    grow_type: int,
     char_level: int,
     work_levels: dict[int, int],
     free_floor: dict[int, int],
@@ -223,10 +223,10 @@ def _project_levels_after_batch(
         sd = get_skill_static(job_i, sid)
         if sd is None:
             continue
-        grow_max = sd.max_level_for_grow(first_grow)
+        grow_max = sd.max_level_for_grow(grow_type)
         if grow_max <= 0:
             continue
-        maximum_level = sd.maximum_level_for_grow(first_grow)
+        maximum_level = sd.maximum_level_for_grow(grow_type)
         if maximum_level <= 0:
             continue
         hard_max = min(maximum_level, grow_max)
@@ -247,6 +247,46 @@ def _project_levels_after_batch(
     return projected
 
 
+from game.character.pvp_skill_profile import atomic_skill_change
+
+
+def settle_expired_over_skill(repo, *, character_id, job, level, grow_type, skill_tree):
+    """Return formerly available skills to their free floor when prerequisites expire."""
+    with repo.inventory_transaction_scope():
+        rows = repo.load_character_skills(character_id, page=skill_tree)
+        levels = {int(row["skill_id"]): int(row["level"]) for row in rows}
+        projected = dict(levels)
+        floors = free_baseline_levels(job, grow_type)
+        while True:
+            rejected = []
+            for skill, rank in projected.items():
+                static = get_skill_static(job, skill)
+                if static is None:
+                    continue
+                floor = 0 if static.is_tp_skill else int(floors.get(skill, 0))
+                if rank > floor and (static.required_level > level or any(
+                    projected.get(dependency, 0) < required for dependency, required in static.pre_required
+                )):
+                    rejected.append((skill, floor))
+            if not rejected:
+                break
+            projected.update(rejected)
+        refunds = tuple(
+            BuySkillEntry(skill_id=skill, is_refund=1, level_delta=rank - projected[skill])
+            for skill, rank in levels.items() if rank > projected[skill]
+        )
+        if not refunds:
+            return None
+        result = execute_buy_skill(
+            repo, character_id=character_id, job=job, level=level, grow_type=grow_type,
+            skill_tree=skill_tree, entries=refunds,
+        )
+        if not result.success:
+            raise ValueError(f'expired contract skill refund failed: {result.note}')
+        return result
+
+
+@atomic_skill_change
 def execute_buy_skill(
     repo: Any,
     *,
@@ -277,6 +317,12 @@ def execute_buy_skill(
     gate_bonus = max(0, min(255, int(level_gate_bonus or 0)))
     gate_level = min(255, lv + gate_bonus)
     tree = 1 if int(skill_tree) == 1 else 0
+    if repo is not None and cid:
+        from game.character.skill_styles import permitted, ensure_second
+        if not permitted(repo, cid, int(skill_tree)):
+            return BuySkillResult(success=False, error_code=1, skill_tree=tree, note="skill_style_locked")
+        if tree:
+            ensure_second(repo, cid)
     grow = int(grow_type) & 0xFF
     first_grow = grow & 0x0F
 
@@ -293,8 +339,10 @@ def execute_buy_skill(
         character_id=cid,
         job=job_i,
         level=lv,
+        page=tree,
         bonus_sp=bonus_sp,
         bonus_tp=bonus_tp,
+        strict=True,
     )
     remain_sp = int(ledger["remaining_sp"])
     remain_tp = int(ledger["remaining_tp"])
@@ -363,7 +411,7 @@ def execute_buy_skill(
     # 初始化批量退点时，若 B 也在本包被退到 0，则不再卡住 A。
     final_projected = _project_levels_after_batch(
         job=job_i,
-        first_grow=first_grow,
+        grow_type=grow,
         char_level=gate_level,
         work_levels=work_levels,
         free_floor=free_floor,
@@ -441,7 +489,7 @@ def execute_buy_skill(
             continue
 
         cur = int(work_levels.get(sid, 0) or 0)
-        grow_max = sd.max_level_for_grow(first_grow)
+        grow_max = sd.max_level_for_grow(grow)
         if grow_max <= 0:
             continue
         maximum_level = sd.maximum_level_for_grow(first_grow)
@@ -590,20 +638,19 @@ def execute_buy_skill(
             page_header=int(remain_sp) & 0xFFFF,
         )
 
-    repo.upsert_character_skill_points(
+    if not repo.upsert_character_skill_points(
         cid,
         total_sp=total_sp,
         remaining_sp=remain_sp,
         total_tp=total_tp,
         remaining_tp=remain_tp,
         synced_level=lv,
+        page=tree,
+    ):
+        raise RuntimeError("character skill point write rejected")
+    repo.update_character_skills_page_header(
+        cid, page=tree, page_header=int(remain_sp) & 0xFFFF
     )
-    try:
-        repo.update_character_skills_page_header(
-            cid, page=tree, page_header=int(remain_sp) & 0xFFFF
-        )
-    except Exception:
-        pass
 
     note_parts = [
         "ok n=%s remain_sp=%s remain_tp=%s" % (len(result_entries), remain_sp, remain_tp),

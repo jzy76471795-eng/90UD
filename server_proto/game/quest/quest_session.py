@@ -155,12 +155,21 @@ def pack_client_finished_quest_correction(
     )
 
 
+def _finished_quest_body(finished_ids, session) -> bytes:
+    from game.dungeon import day_of_dungeon
+
+    if getattr(session, "cur_town_id", None) == day_of_dungeon.TOWN_ID:
+        return day_of_dungeon.selector_quest_snapshot(finished_ids, day_of_dungeon.open_dungeon_ids())
+    return build_clear_quest_list_0164(finished_ids)
+
+
 def pack_authoritative_finished_quest_snapshot(
     server: Any,
     *,
     character_id: int,
     allow_empty: bool = False,
     context: str = "snapshot",
+    session: Any = None,
 ) -> tuple[list[bytes], str]:
     """Pack the complete Stage3 completion projection without a feature gate."""
     data = project_client_finished_quest_snapshot(server._repo(), int(character_id))
@@ -178,7 +187,7 @@ def pack_authoritative_finished_quest_snapshot(
     packet = server._codec_response(
         0,
         0x0164,
-        build_clear_quest_list_0164(finished_ids),
+        _finished_quest_body(finished_ids, session),
     )
     return [packet], (
         "S0/0164 %s finished=%s reset_daily=%s claimed_daily=%s"
@@ -196,7 +205,9 @@ def resolve_selected_character(server: Any, session: Any = None) -> tuple[int | 
     return detail.get("character_id"), detail.get("job"), detail.get("level")
 
 
-def resolve_selected_character_detail(server: Any, session: Any = None) -> dict[str, Any]:
+def resolve_selected_character_detail(
+    server: Any, session: Any = None, *, maintain_inventory: bool = True
+) -> dict[str, Any]:
     out: dict[str, Any] = {
         "character_id": None,
         "job": None,
@@ -210,7 +221,10 @@ def resolve_selected_character_detail(server: Any, session: Any = None) -> dict[
     repo = server._repo()
     account_id = getattr(server, "account_id", 1)
     try:
-        rows = repo.list_by_account(account_id)
+        if maintain_inventory:
+            rows = repo.list_by_account(account_id)
+        else:
+            rows = repo.list_by_account(account_id, maintain_inventory=False)
     except Exception:
         if cid is not None:
             out["character_id"] = int(cid)
@@ -286,8 +300,10 @@ def ensure_local_map_unlock_quests(server: Any, *, character_id: int) -> dict[st
     repo = server._repo()
     newly = []
     archived = archived_achievement_flags(repo, character_id)
-    for qid in seeds:
-        if qid in archived or repo.is_quest_finished(int(character_id), qid):
+    eligible = tuple(qid for qid in dict.fromkeys(seeds) if qid not in archived)
+    finished = {qid for qid, _ in repo.list_finished_quests(int(character_id), quest_ids=eligible)}
+    for qid in eligible:
+        if qid in finished or repo.is_quest_finished(int(character_id), qid):
             continue
         ok, _detail = repo.mark_quest_finished(int(character_id), qid, flag_value=1)
         if ok:
@@ -324,6 +340,7 @@ def resolve_acceptable_ids(
     finished_flags: Mapping[int, int] | None = None,
     archived_flags: Mapping[int, int] | None = None,
     daily_completed_ids: Sequence[int] = (),
+    candidate_ids: Collection[int] | None = None,
 ) -> list[int]:
     """Prefer runtime PVF ComputeAcceptable.
 
@@ -342,6 +359,7 @@ def resolve_acceptable_ids(
                 archived_flags=archived_flags,
                 active_ids=active_ids,
                 daily_completed_ids=daily_completed_ids,
+                candidate_ids=candidate_ids,
             )
         except Exception:
             # Fail closed: empty acceptable list → 001F gate rejects.
@@ -370,7 +388,8 @@ def resolve_acceptable_ids(
     return [
         quest_id
         for quest_id in acceptable
-        if int(quest_id) not in daily_completed
+        if (candidate_ids is None or quest_id in candidate_ids)
+        and int(quest_id) not in daily_completed
         and not (
             callable(sequence_checker)
             and sequence_checker(quest_id)
@@ -806,11 +825,7 @@ def pack_quest_refresh_packets(
         if finished_n > 0 or expired_daily_n > 0 or allow_empty_0164 or env_bool(
             "USDOF_GAME_REPLY_FINISH_QUEST_CLEAR_0164", False
         ):
-            body_0164 = (
-                data["body_0164"]
-                if not excluded_finished_ids
-                else build_clear_quest_list_0164(reported_finished_ids)
-            )
+            body_0164 = _finished_quest_body(reported_finished_ids, session)
             packets.append(server._codec_response(0, 0x0164, body_0164))
             notes.append(
                 "S0/0164 finished=%s reset_daily=%s claimed_daily=%s excluded=%s"

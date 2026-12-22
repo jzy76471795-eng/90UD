@@ -24,20 +24,45 @@ class ExitRefunds:
         with self.service._lock:
             adapter = self.service.battle_adapter
             battle = entry.domain.battle
-            if (adapter is None or battle is None or battle.status == 'completed'
-                    and (entry.domain.single or battle.phase == 1)):
+            if adapter is None or battle is None:
                 return
+            # Only after the domain actually removed this admitted member.
+            # A retained offline seat or a failed removal is not an exit.
+            if any(m.character_id == character_id for m in entry.domain.members):
+                return
+            final = battle.status == 'completed' and (entry.domain.single or battle.phase == 1)
+            if final:
+                raid = entry.domain
+                if (raid.single or raid.family not in ('anton', 'luke')
+                        or getattr(adapter, 'clear_quota', None) is not True):
+                    return
+                # A frozen recipient is protected even while the transaction
+                # containing its personal clear and checkpoints is in flight.
+                minimum = raid._configuration.minimum_clears[1]
+                clears = dict(battle.member_clears).get(character_id, 0)
+                if (type(minimum) is not int or minimum <= 0
+                        or type(clears) is not int or not 0 <= clears < minimum
+                        or (1, character_id) in raid._recipients
+                        or any(k[:2] == (1, character_id) for keys in (
+                            raid._entitlements, raid._committed_rewards, raid._deferred_rewards)
+                            for k in keys)):
+                    return
             member = entry.domain._admitted.get(character_id)
             if member is None:
                 return
             key = (battle.instance_id, character_id)
             request = (adapter.ledger, int(member.account_id),
-                       'timed_out' if battle.status == 'timed_out' else 'abandoned')
+                       'unqualified' if final else 'timed_out' if battle.status == 'timed_out' else 'abandoned')
             # Save the exact instance before the live directory can be removed
             # or its numeric raid key reused by a different admission.
             self.pending.setdefault(key, request)
             try:
-                adapter.refund_unfinished(entry, character_id)
+                if final:
+                    from .ticket_refunds import queue
+                    queue(request[0], key[0], character_id, request[1], request[2],
+                          self.service._recovery_clock())
+                else:
+                    adapter.refund_unfinished(entry, character_id)
             except Exception as exc:
                 self.next_retry = monotonic() + 2
                 self._log(exc)

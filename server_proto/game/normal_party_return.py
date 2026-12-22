@@ -56,12 +56,15 @@ class PartyReturns:
 
     def leave(self, opcode, body, session, *, explicit_party_leave=False, expected=None):
         parties = self.parties
+        follow_up = False
         if opcode == 0x48:
             from game.chain_loader import load_chain
             eplp = load_chain('opcode0048-eplp_command.py')
             state, option = eplp._parse_eplp(body)
-            # A focus notification or linked retry must keep its native path.
-            if (state != 1 or option != 2
+            # Only a committed settlement choice may release the shared scene.
+            # Option 0 still invokes the native linked-dungeon path per account.
+            follow_up = option in (0, 1)
+            if (state != 1 or option not in (0, 1, 2)
                     or getattr(session, 'altar_final_clear_pending', False)
                     or getattr(session, 'dungeon_tournament_completed', False)
                     or int(getattr(session, 'dungeon_clear_phase', 0) or 0) < 2):
@@ -74,6 +77,20 @@ class PartyReturns:
             generation = int(getattr(session, 'dungeon_run_generation', 0) or 0)
             if party is None or owner not in party.members.values() or generation <= 0:
                 return None
+            if follow_up:
+                if len(party.members) < 2:
+                    return None
+                if party.owner != owner:
+                    return [], 'ordinary group continuation requires its current leader'
+                run = parties.runs._current(session)
+                if (run is None or not run.active or run.party is not party
+                        or not run.cycle.committed or parties.server.account_id != owner[2]
+                        or any(parties.runs._current(t[0].session) is not run
+                               or not parties._live(t)
+                               or not getattr(t[0].session, 'in_dungeon_run', False)
+                               or run.generations.get(t[0]) != getattr(t[0].session, 'dungeon_run_generation', None)
+                               for t in party.members.values())):
+                    return [], 'ordinary group continuation lost its shared scene'
             if expected is not None:
                 if self.waiting.get(id(session)) is not expected:
                     return None
@@ -101,6 +118,10 @@ class PartyReturns:
                 return [], 'completed group return queued until every member result'
             self.waiting.pop(id(session), None)
             self.pending[id(session)] = ticket
+            revision = party.revision if follow_up else None
+            cause = 'opcode_000d' if explicit_party_leave else {
+                42:'opcode_002a', 72:'opcode_0048', 132:'opcode_0084'}.get(opcode,'other')
+            parties._note_exit(owner, 'return_group' if keep_party else 'return_individual', cause)
         handler = self._handler(opcode)
         try:
             # Existing account-owned handler may read resources, save or send.
@@ -113,11 +134,16 @@ class PartyReturns:
                     self.pending.pop(id(session), None)
         with parties._lock:
             if self.pending.get(id(session)) is ticket and self._current(ticket):
+                if follow_up:
+                    if (party.revision != revision or party.owner != owner
+                            or not all(self._current(f) for f in followers)):
+                        return result
+                    parties.selectors.remember_return(party, (ticket, *followers))
                 for follower in followers:
                     if self._current(follower):
-                        # Queue only the operation, never another account's raw
-                        # payload. Each owner executes its own native handler.
-                        self.jobs[id(follower.owner[0].session)] = (follower, opcode, b'\1\2' if opcode == 0x48 else b'')
+                        # Rebuild only the native state and option on each owner thread.
+                        intent = bytes((1, option)) if opcode == 0x48 else b''
+                        self.jobs[id(follower.owner[0].session)] = (follower, opcode, intent)
         return result
 
     def pump(self, owner, client):
@@ -143,6 +169,8 @@ class PartyReturns:
                     client.sendall(packet)
             return
         with parties._lock:
+            if owner[0].client is not client or parties.server.account_id != owner[2]:
+                return
             job = self.jobs.pop(id(owner[0].session), None)
             if job is None:
                 return
@@ -189,7 +217,7 @@ class PartyReturns:
                 if cards is not None:
                     cards.forget(session)
             else:
-                parties._remove(ticket.owner, refresh_peers=False)
+                parties._remove(ticket.owner, refresh_peers=False, exit_reason='individual_return_confirmed')
         from game.normal_party import _log_route
         _log_route(parties.server, session, opcode,
             'ordinary completed group return confirmed; membership preserved' if ticket.keep_party

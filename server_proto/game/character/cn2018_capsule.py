@@ -77,6 +77,18 @@ def accumulate_tx(conn, account, experience, now=None):
         # A legacy-only PVF may run with the shared repository implementation.
         return
     week = config.week(time.time() if now is None else now)
+    if getattr(conn, "dialect", None) == "mysql":
+        # Character progression already holds the InnoDB write gate.
+        row = conn.execute("SELECT week_key,stored_exp FROM account_cn2018_capsules WHERE account_id=?",
+                           (account,)).fetchone()
+        if row is None:
+            conn.execute("INSERT INTO account_cn2018_capsules(account_id,week_key,stored_exp) VALUES (?,?,?)",
+                         (account, week, min(experience, config.maximum_exp)))
+        elif row[0] <= week:
+            total = (int(row[1]) if row[0] == week else 0) + experience
+            conn.execute("UPDATE account_cn2018_capsules SET week_key=?,stored_exp=? WHERE account_id=?",
+                         (week, min(total, config.maximum_exp), account))
+        return
     conn.execute(
         "INSERT INTO account_cn2018_capsules(account_id,week_key,stored_exp) VALUES (?,?,?) "
         "ON CONFLICT(account_id) DO UPDATE SET week_key=excluded.week_key, stored_exp="

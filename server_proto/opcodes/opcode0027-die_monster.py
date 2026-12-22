@@ -56,7 +56,7 @@ from game.quest.quest_session import (
 )
 from game.drop.room_drop_preload import consume_preloaded_actor_drops
 from game.drop.room_drop_preload import preload_room_drops_before_visibility
-from game.drop.drop_service import create_and_register_session_item_drop
+from game.drop.drop_service import create_and_register_session_item_drop, mark_passive_drop_visible
 
 _payloads = load_chain("helper-dungeon_payloads.py")
 _altar_payloads = load_chain("helper-altar-payloads.py")
@@ -135,11 +135,18 @@ def _parse_die_monster_body(plain: bytes) -> dict[str, Any]:
         "layout": "unknown",
         "runtime_object_key": None,
         "owner_object_key": None,
+        "native_static_building_code": None,
     }
     if len(raw) >= 4:
         out["runtime_object_key"] = int.from_bytes(raw[0:4], "little")
     if len(raw) >= 6:
         out["owner_object_key"] = int.from_bytes(raw[4:6], "little")
+    # The client's dedicated static-object writer starts with a u32 template,
+    # a ffff owner, then fixed fields and eight pairs of party counters. Its
+    # first u16 can look like an ordinary actor sequence to the legacy parser.
+    if (len(raw) == 99 and raw[4:6] == b"\xff\xff" and raw[6:28] == bytes(22)
+            and raw[29:31] == b"\x01\x00" and raw[33] == 0):
+        out["native_static_building_code"] = out["runtime_object_key"]
     # A two-byte body is unambiguously the Stage3 actor sequence.  Runtime
     # actor keys share the character actor table and may occupy the high half
     # of u16, so do not apply the legacy <0x8000 heuristic to this exact form.
@@ -180,21 +187,6 @@ def _parse_die_monster_body(plain: bytes) -> dict[str, Any]:
     return out
 
 
-def _session_skill_point_state(session: Any) -> Any:
-    if session is None:
-        return None
-    remain_sp = getattr(session, "skill_remain_sp", None)
-    remain_tp = getattr(session, "skill_remain_tp", None)
-    if not isinstance(remain_sp, int) or not isinstance(remain_tp, int):
-        return None
-    return SkillPointProtocolState(
-        page0_sp=max(0, int(remain_sp)) & 0xFFFF,
-        page1_sp=max(0, int(remain_sp)) & 0xFFFF,
-        page0_tp=max(0, int(remain_tp)) & 0xFFFF,
-        page1_tp=max(0, int(remain_tp)) & 0xFFFF,
-    )
-
-
 def _resolve_kill_skill_point_state(
     *,
     level: int,
@@ -203,13 +195,13 @@ def _resolve_kill_skill_point_state(
     repo: Any,
     session: Any,
 ) -> tuple[Any, str]:
-    state = (
-        _session_skill_point_state(session)
-        if int(levels_gained) <= 0
-        else None
-    )
-    if state is not None:
-        return state, "session"
+    # A single remaining-SP pair can refer to either tree. Cache only a complete
+    # snapshot for this role, level and run, and only outside a duel.
+    key = (int(character_id), int(level), getattr(session, "dungeon_run_generation", None))
+    cached = getattr(session, "ordinary_skill_point_snapshot", None)
+    ordinary = not getattr(repo, "is_pvp_skill_profile", False)
+    if ordinary and int(levels_gained) <= 0 and cached and cached[0] == key:
+        return cached[1], "session"
     state = resolve_skill_point_protocol_state(
         level=int(level),
         character_id=int(character_id),
@@ -218,6 +210,7 @@ def _resolve_kill_skill_point_state(
     )
     if session is not None:
         try:
+            session.ordinary_skill_point_snapshot = (key, state) if ordinary else None
             session.skill_remain_sp = int(state.page0_sp)
             session.skill_remain_tp = int(state.page0_tp)
         except Exception:
@@ -295,6 +288,15 @@ def _resolve_die_mon_row(session: Any, parsed: dict[str, Any]) -> dict[str, Any]
     mon = _find_mon(session, parsed.get("seq"))
     if mon is not None:
         return mon
+    # A client-owned building's u32 code may resemble seq+uid (e.g. 68003).
+    # Recover it only for recognized building-report lengths and a matching
+    # room actor, with real sequences taking priority.
+    full_code = int(parsed.get("runtime_object_key") or 0)
+    if parsed.get("raw_len") in (4, 8, 10) and full_code > 0xFFFF:
+        candidate = _find_mon_by_code(session, full_code, prefer_passive=True)
+        if candidate is not None and candidate.get("kind") == "special_passive":
+            parsed["monster_code"] = full_code
+            return candidate
     # u32_monster layout：seq 常被填成 code 低 16 位，房间表无此 seq
     code = parsed.get("monster_code")
     if code is None:
@@ -339,6 +341,48 @@ def _resolve_die_mon_row(session: Any, parsed: dict[str, Any]) -> dict[str, Any]
         except Exception:
             pass
     return mon
+
+
+def _settled_building_drop_confirmed(
+    session: Any, actor: dict[str, Any], report_seq: int | None,
+) -> bool:
+    if type(report_seq) is int and report_seq > 0 and actor.get("seq") == report_seq:
+        return True
+    code = int(actor.get("code") or actor.get("monster_code") or 0)
+    if code <= 0:
+        return False
+    # A template-code report cannot establish which of several map instances
+    # died. Include killed actors so a replay never releases the next building.
+    actors = (
+        *(getattr(session, "dungeon_room_mons", None) or ()),
+        *(getattr(session, "dungeon_room_passive_objects", None) or ()),
+    )
+    return not any(
+        other is not actor and is_passive_actor(other)
+        and int(other.get("code") or other.get("monster_code") or 0) == code
+        for other in actors
+    )
+
+
+def _unique_native_static_drop_building(
+    session: Any, code: int | None,
+) -> dict[str, Any] | None:
+    # Small templates already use the legacy code fallback. Extend lookup only
+    # when that fallback can truncate a verified full-width building template.
+    if code is None or code <= 0xFFFF:
+        return None
+    map_index = int(getattr(session, "dungeon_map_index", 0) or 0)
+    if map_index <= 0:
+        return None
+    matches = [
+        row for row in (getattr(session, "dungeon_room_passive_objects", None) or ())
+        if row.get("kind") == "special_passive" and row.get("item_drop_refs")
+        and row.get("runtime_map_index") == map_index and not row.get("seq")
+        and int(row.get("code") or 0) == code
+    ]
+    if len(matches) == 1 and _settled_building_drop_confirmed(session, matches[0], None):
+        return matches[0]
+    return None
 
 
 def _preserves_client_passive_last_action(mon: dict[str, Any] | None) -> bool:
@@ -472,6 +516,30 @@ class DieMonster0027Service:
             "0026/%s/len=%d seq=%d drops=0 reason=%s"
             % (mode26, len(body_0026), seq_i, reason)
         )
+
+    def _handle_arena_death(self, parsed, session, cursor):
+        from game.imperial_arena_settlement import (
+            ArenaRoomNotSettled, commit_current_room, expected_round_actors,
+        )
+
+        # Arena scenes contain ordinary published monsters. Keep their native
+        # sequence identity and avoid the general passive/quest fallbacks.
+        if (parsed["layout"], parsed["raw_len"]) != ("u16_seq", 2):
+            return [], "arena_death_unconfirmed_layout"
+        try:
+            actors = expected_round_actors(session, cursor)
+        except ArenaRoomNotSettled as exc:
+            return [], str(exc)
+        seq = parsed["seq"]
+        matches = [row for row in actors if row.get("seq") == seq and row.get("wire_visible", True)]
+        if len(matches) != 1:
+            return [], "arena_death_actor_not_published"
+        actor = matches[0]
+        packets, notes = [], []
+        self._append_empty_death_projection(packets, notes, seq=seq, reason="imperial_arena")
+        actor["killed"] = True
+        rewards, note = commit_current_room(self.server, session)
+        return packets + rewards, "; ".join((*notes, note))
 
     @staticmethod
     def _boss_cleanup_target_seqs(
@@ -846,14 +914,18 @@ class DieMonster0027Service:
             item_ids=[int(x[0]) for x in drops if int(x[0]) > 0],
         )
         pairs: list[tuple[int, int]] = []
+        from game.shop import devil_contract
+        quest_helper = devil_contract.account_service_active(
+            repo, int(getattr(self.server, "account_id", 0) or 0), devil_contract.QUEST_HELPER, int(time.time()),
+        )
         for drop in drops:
             item_id = int(drop[0])
             count = int(drop[1])
             base_rate = int(drop[2])
             rate = (
-                premium_effects.compute_quest_item_drop_rate(base_rate)
+                premium_effects.compute_quest_item_drop_rate(base_rate, quest_helper=quest_helper)
                 if premium_effects is not None
-                else max(0, min(100, base_rate))
+                else max(0, min(100, (base_rate * 120 + 99) // 100 if quest_helper else base_rate))
             )
             max_stack = int(drop[3]) if len(drop) >= 4 else -1
             iid = int(item_id)
@@ -1089,8 +1161,18 @@ class DieMonster0027Service:
         packets: list[bytes] = []
         notes: list[str] = []
         in_run = bool(getattr(session, "in_dungeon_run", False)) if session is not None else False
+        arena_cursor = getattr(session, "imperial_arena_settlement_cursor", None)
+        if in_run and arena_cursor is not None:
+            if not combat_on:
+                return [], "arena_death_combat_disabled"
+            arena_packets, arena_note = self._handle_arena_death(parsed, session, arena_cursor)
+            return arena_packets, f"{base}; {arena_note}"
         shared_row, adventure_key = owned_party_death_event(self.server, session) if in_run else (None, None)
         seq = parsed.get("seq") if shared_row is None else shared_row.get("seq")
+        static_building = (
+            _unique_native_static_drop_building(session, parsed["native_static_building_code"])
+            if in_run and shared_row is None else None
+        )
         layered_scene_active = False
         if in_run:
             try:
@@ -1128,7 +1210,7 @@ class DieMonster0027Service:
                 ", ".join(notes),
             )
 
-        if shared_row is None and (seq is None or int(seq) <= 0):
+        if shared_row is None and static_building is None and (seq is None or int(seq) <= 0):
             notes.append("skip_combat no_seq")
             q_packets, q_note = self._quest_drop_packets(parsed, session=session, base=base)
             packets.extend(q_packets)
@@ -1156,7 +1238,12 @@ class DieMonster0027Service:
             else:
                 if clear_shadow_note != "clear_shadow=skip_no_state":
                     notes.append(clear_shadow_note)
-                mon = _resolve_die_mon_row(session, parsed)
+                mon = static_building if static_building is not None else _resolve_die_mon_row(session, parsed)
+        static_building_matched = static_building is not None and mon is static_building
+        if static_building_matched:
+            parsed["monster_code"] = parsed["native_static_building_code"]
+            seq_i = 0
+            notes.append("static_building=unique_room_template")
         if mon is not None and parsed.get("monster_code") is None:
             try:
                 parsed["monster_code"] = int(
@@ -1246,7 +1333,9 @@ class DieMonster0027Service:
         mon_ally = actor_is_ally(mon) if mon is not None else False
         mon_combat = actor_counts_for_combat(mon) if mon is not None else False
         mon_passive = is_passive_actor(mon) if mon is not None else False
-        preserve_passive_last_action = _preserves_client_passive_last_action(mon)
+        preserve_passive_last_action = (
+            static_building_matched or _preserves_client_passive_last_action(mon)
+        )
         clear_condition_matched = False
         clear_condition_complete = False
 
@@ -1311,6 +1400,9 @@ class DieMonster0027Service:
             # (or before a conditional summon became visible). DIE only consumes
             # that cache.
             if mon_passive:
+                released = mark_passive_drop_visible(session, mon)
+                if released:
+                    notes.append(f"assist_passive_drop_visible={released}")
                 if preserve_passive_last_action:
                     # The object already exists and dies in the client.  Its PVF
                     # [last action] may create the rescued/converted actor, so a
@@ -1495,6 +1587,21 @@ class DieMonster0027Service:
 
         # 已结算(phase>=2)：只消亡 0026，不再发经验/二次 ENABLE_CLEAR（防重刷 boss）
         if clear_phase >= 2 and env_bool("USDOF_GAME_DUNGEON_DIE_IGNORE_AFTER_SETTLE", True):
+            # The room packet already reserved these MAP drops. A building can
+            # still break after the boss settles. Release its existing drops
+            # without entering the combat, quest, or reward handlers again.
+            # Longer DIE messages can expose a template's low bits as a
+            # sequence. Trust the exact sequence form or the matched party row.
+            confirmed_seq = (
+                seq if shared_row is not None or parsed["raw_len"] == 2 else None
+            )
+            if (mon is not None and mon.get("kind") == "special_passive"
+                    and mon.get("item_drop_refs") and not mon.get("killed")
+                    and _settled_building_drop_confirmed(session, mon, confirmed_seq)):
+                released = mark_passive_drop_visible(session, mon)
+                mon["killed"] = True
+                if released:
+                    notes.append(f"assist_passive_drop_visible={released}")
             notes.append("early_return settled phase=%s no_exp" % clear_phase)
             return packets, (
                 "%s; reply=[%s]; doc_ref=副本实现A §5.5.2; "
@@ -2146,7 +2253,9 @@ class DieMonster0027Service:
                         from game.character.collectbox_buff_panel import preserve_dungeon_skill_projection
                         skills = preserve_dungeon_skill_projection(self.server._repo(), session, int(cid), skills)
                     with self._stage("packet_build"):
-                        body_0013 = build_skillinfo_from_pvf(
+                        from game.character.pvp_skill_profile import build_profile_skillinfo
+                        body_0013 = build_profile_skillinfo(
+                            self.server._repo() if cid is not None else None, cid, job, lv_for_sp,
                             skills,
                             page0_sp=int(getattr(skill_sp, "page0_sp", 0) or 0),
                             page1_sp=int(getattr(skill_sp, "page1_sp", 0) or 0),
@@ -2276,6 +2385,9 @@ class DieMonster0027Service:
         if logical_room_cleared and not is_death_tower:
             try:
                 if mark_room_cleared(session, cell_x, cell_y):
+                    from game.character.pet_progression import room_clear_packets
+
+                    packets.extend(room_clear_packets(self.server, session, (cell_x, cell_y)))
                     notes.append("room_state mark_cleared cell=(%d,%d)" % (cell_x, cell_y))
                 else:
                     notes.append("room_state already_cleared cell=(%d,%d)" % (cell_x, cell_y))

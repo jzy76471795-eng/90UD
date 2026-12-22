@@ -9,7 +9,7 @@ from game.shop.cube_contract import (
     CUBE_CONTRACT_STATE_OPCODE,
     resolve_cube_contract_state,
 )
-from game.shop.premium_contract_index import PREMIUM_TYPE_CUBE
+from game.shop.premium_contract_index import PREMIUM_TYPE_BLACK_DIAMOND, PREMIUM_TYPE_CUBE
 
 
 def build_premium_activation_notice(
@@ -63,6 +63,13 @@ def build_system_reward_activation_packets(
             )
         )
         notes.append("premium_type=%d remaining=%d" % (premium_type, remaining))
+
+    if PREMIUM_TYPE_BLACK_DIAMOND in latest_by_type:
+        from game.character.fatigue_flow import ensure_daily_balance, native_body
+
+        fatigue = ensure_daily_balance(repo, int(account_id), int(character_id)).balance
+        packets.append(server._codec_response(0, 0x0024, native_body(fatigue)))
+        notes.append("black_diamond_fatigue=%d/%d" % (fatigue.remaining, fatigue.limit))
 
     if PREMIUM_TYPE_CUBE in latest_by_type:
         now_unix = max(

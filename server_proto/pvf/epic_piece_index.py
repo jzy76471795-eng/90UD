@@ -13,6 +13,7 @@ import threading
 from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
 
+from game.content_blocking import unavailable_job_equipment_ids
 from pvf import pvf_runtime
 
 
@@ -162,6 +163,7 @@ class EpicPieceIndex:
         registered_item_ids = set(paths)
         registered_item_ids.update(_stackable_item_ids())
         by_level: Dict[int, List[EpicPieceDropEntry]] = {}
+        unavailable = unavailable_job_equipment_ids()
         for output_item_id, piece_id in self.piece_by_equipment.items():
             path = paths.get(int(output_item_id))
             if not path:
@@ -188,6 +190,8 @@ class EpicPieceIndex:
                     "epicpieceinfo output is not epic id=%d rarity=%d"
                     % (output_item_id, rarity)
                 )
+            if output_item_id in unavailable:
+                continue
             by_level.setdefault(output_level, []).append(
                 EpicPieceDropEntry(
                     piece_id=int(piece_id),

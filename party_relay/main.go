@@ -11,8 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -62,13 +64,34 @@ func edgeExitCode(err error) string {
 	return "unclassified"
 }
 
+// The managed traffic policy is injected only into the release build.
+var managedTrafficRelease string
+var standaloneStreamRelease string
+var verifiedPeerRelease string
+
 func main() {
+	pilotTrafficDefault := managedTrafficRelease == "pilot-v7" || verifiedPeerRelease == "peer-only-v1"
 	mode := flag.String("mode", "relay", "relay or edge")
 	config := flag.String("config", "", "server configuration path")
 	ready := flag.String("ready", "", "nonsecret ready report")
 	report := flag.String("report", "", "nonsecret exit report")
 	stop := flag.String("stop-file", "", "optional supervisor stop marker")
 	duration := flag.Duration("duration", 0, "optional bounded runtime")
+	nativePayloadAudit := flag.Bool("native-payload-audit", false, "count recent native UDP payload equality in memory")
+	orderedReliable := flag.Bool("managed-wss-ordered-reliable", pilotTrafficDefault, "negotiate acknowledged reliable-record references on managed WSS")
+	directPartySignaling := flag.Bool("direct-party-signaling", false, "enable isolated loopback pair signaling")
+	peerOnly := flag.Bool("direct-party-peer-only", verifiedPeerRelease == "peer-only-v1", "require mutually negotiated direct player UDP or WSS; never relay game payloads")
+	directPartySignalingLAN := flag.Bool("direct-party-signaling-lan", false, "allow same-source RFC1918 host candidates in isolated pair signaling")
+	directPilotPath := flag.String("direct-party-pilot-accounts", "", "allowlisted internal accounts for same-host direct party pilot")
+	directLANPath := flag.String("direct-party-exact-lan-policy", "", "two approved private LAN UDP endpoints on the managed pilot")
+	autoPeer := flag.Bool("direct-party-auto", verifiedPeerRelease == "pilot-ipv4-v1", "allow mutually approved peer WSS and automatic route choice")
+	cutEnabled := flag.Bool("direct-party-drained-return", false, "enable monitored same-host handoff with matched bidirectional delivery reports")
+	directRecoveryShadow := flag.Bool("direct-party-rediscovery-shadow", false, "enable authorized peer readiness checks without changing game routing")
+	publicUDP := flag.Bool("direct-party-public-udp", verifiedPeerRelease == "pilot-ipv4-v1", "offer IPv4 peer discovery for consenting pilot users")
+	directLANWSS := flag.Bool("direct-party-exact-lan-wss", false, "also approve the two authorized LAN tuples for mutually authenticated peer WSS")
+	managedStandbyLarge := flag.Bool("managed-standby-large-probe", pilotTrafficDefault, "offer adaptive full-size UDP standby probes to pilot sessions")
+	partyPush := flag.Bool("managed-party-state-stream", pilotTrafficDefault, "allow negotiated three- and four-member state streams for pilot sessions")
+	standalonePush := flag.Bool("edge-party-state-stream", standaloneStreamRelease == "changes-party-v1" || verifiedPeerRelease == "peer-only-v1", "offer party state push to authenticated H2 clients without a managed media profile")
 	flag.Parse()
 	if *mode == "edge" {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -136,11 +159,82 @@ func main() {
 	if e != nil {
 		panic("server TLS certificate unavailable")
 	}
+	var pilotAccounts map[uint32]bool
+	pilotPath := *directPilotPath
+	if pilotPath == "" && !*peerOnly && !*directPartySignaling && !*directPartySignalingLAN {
+		executable, err := os.Executable()
+		if err != nil {
+			panic("relay runtime directory unavailable")
+		}
+		approved := filepath.Join(filepath.Dir(executable), "direct-same-host-pilot.json")
+		if _, err := os.Stat(approved); err == nil {
+			pilotPath = approved
+		} else if !errors.Is(err, os.ErrNotExist) {
+			panic("direct pilot policy could not be checked")
+		}
+	}
+	if pilotPath != "" {
+		if *directPartySignaling || *directPartySignalingLAN {
+			panic("choose either a direct pilot or isolated signaling")
+		}
+		pilotAccounts, e = readDirectPilotAccounts(pilotPath)
+		if e != nil {
+			panic(e.Error())
+		}
+	}
+	var lanEndpoints map[uint32]netip.AddrPort
+	if *directLANWSS && *directLANPath == "" {
+		panic("peer LAN WSS requires an exact LAN policy")
+	}
+	if *directLANPath != "" {
+		if *directPartySignaling || *directPartySignalingLAN {
+			panic("exact LAN requires managed signaling")
+		}
+		lanEndpoints, e = readExactLAN(*directLANPath)
+		if e != nil {
+			panic(e.Error())
+		}
+	}
 	listener, e := net.Listen("tcp", cfg.Listen)
 	if e != nil {
 		panic("service bind failed")
 	}
 	service := newService(key, cfg.MaxSessions)
+	service.managedStandbyLarge = pilotAccounts != nil && *managedStandbyLarge
+	service.partyStateStream = pilotAccounts != nil && *partyPush
+	service.standaloneStream = *standalonePush
+	if *directPartySignaling || pilotAccounts != nil || lanEndpoints != nil {
+		service.directParty = newDirectController(*directPartySignalingLAN)
+		service.directParty.pilotAccounts = pilotAccounts
+		service.directParty.lanEndpoints = lanEndpoints
+		service.directParty.autoPeer = pilotAccounts != nil && *autoPeer
+		service.directParty.publicUDP = pilotAccounts != nil && *publicUDP
+		service.directParty.allowLANWSS = *directLANWSS
+		service.directRecoveryShadow.Store(*directRecoveryShadow || *cutEnabled)
+		service.directCutEnabled = pilotAccounts != nil && *cutEnabled
+		service.orderedReliable = pilotAccounts != nil && *orderedReliable
+	}
+	if pilotAccounts != nil || lanEndpoints != nil {
+		service.independentControl = true
+	}
+	if *peerOnly {
+		// Peer-only replaces pilot enrollment with explicit authenticated
+		// consent. Keep any explicit operator restriction on WAN discovery.
+		auto, public := true, true
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "direct-party-auto":
+				auto = *autoPeer
+			case "direct-party-public-udp":
+				public = *publicUDP
+			}
+		})
+		service.enablePeerOnly(auto, public, *partyPush, *managedStandbyLarge)
+		service.peerRecovery = true
+	}
+	if *nativePayloadAudit {
+		service.payloadAudit = &payloadAudit{}
+	}
 	if (cfg.UDPListen == "") != (cfg.UDPPublic == "") {
 		panic("paired UDP listen and public endpoint required")
 	}
@@ -162,9 +256,9 @@ func main() {
 			panic("UDP public endpoint unavailable")
 		}
 	}
-	server := &http.Server{Handler: service, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, MaxHeaderBytes: 8192, TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}}
+	server := newRelayHTTPServer(service, certificate)
 	errors := make(chan error, 1)
-	go func() { errors <- server.Serve(tls.NewListener(listener, server.TLSConfig)) }()
+	go func() { errors <- server.ServeTLS(listener, "", "") }()
 	if *ready != "" {
 		b, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "role": "relay", "listen": listener.Addr().String(), "boot": service.registry.boot, "protocol": "RLV2", "separate_edge_required": true})
 		if os.WriteFile(*ready, b, 0600) != nil {
@@ -204,5 +298,23 @@ func main() {
 		if os.WriteFile(*report, b, 0600) != nil {
 			fmt.Fprintln(os.Stderr, "exit report unavailable")
 		}
+	}
+}
+
+// Configure the HTTPS listener before serving. The handler limits HTTP/2 to
+// authenticated edge control, and legacy WebSocket remains an HTTP/1.1 upgrade.
+func newRelayHTTPServer(service *service, certificate tls.Certificate) *http.Server {
+	service.edgeHTTPSHTTP2 = true
+	return &http.Server{
+		Handler:           service,
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		MaxHeaderBytes:    8192,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			MinVersion:   tls.VersionTLS12,
+		},
+		Protocols: edgeHTTPSProtocols(true),
 	}
 }

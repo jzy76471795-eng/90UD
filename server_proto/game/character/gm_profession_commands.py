@@ -45,7 +45,7 @@ class GmProfessionControlCommands:
         db_path = getattr(repo, "db_path", None)
         if db_path is None:
             return 0, ""
-        guild = GuildRepository(db_path).get_guild_for_character(character_id)
+        guild = GuildRepository.for_character_repository(repo).get_guild_for_character(character_id)
         if guild is None:
             return 0, ""
         return int(guild.guild_id), guild.display_name
@@ -149,6 +149,7 @@ class GmProfessionControlCommands:
         exp: int,
         expertise_exp: int = 0,
         include_0164: bool = False,
+        guild_snapshot: tuple[bool, int, str] | None = None,
     ) -> tuple[list[bytes], dict[str, Any], str]:
         """Build the complete live level snapshot used by ``character.set_level``."""
         target_level = max(1, int(level))
@@ -191,8 +192,11 @@ class GmProfessionControlCommands:
             repo, record
         )
         adventure_group_level = int(adventure_progression.adventure_level)
-        guild_membership_active = has_active_guild_membership(repo, record)
-        guild_id, guild_name = self._guild_identity(repo, int(character_id))
+        if guild_snapshot is None:
+            guild_membership_active = has_active_guild_membership(repo, record)
+            guild_id, guild_name = self._guild_identity(repo, int(character_id))
+        else:
+            guild_membership_active, guild_id, guild_name = guild_snapshot
         packets = [
             self.server._codec_response(
                 0,
@@ -201,7 +205,7 @@ class GmProfessionControlCommands:
                     record,
                     equipment,
                     guild_name=guild_name,
-                    guild_id=guild_id,
+                    skill_repo=repo, guild_id=guild_id,
                 ),
             ),
             _JOB_CHANGE.pack_job_change_avatar_visibility(
@@ -225,13 +229,13 @@ class GmProfessionControlCommands:
         ]
         guild_status_rows = pack_guild_membership_status_rows(
             self.server,
-            guild_membership_active,
+            guild_membership_active, session=session,
         )
         packets.extend(packet for packet, _note in guild_status_rows)
         packets.extend(
             [
                 _JOB_CHANGE.pack_job_change_skillinfo(
-                    self.server,
+                    self.server, character_id=int(record.character_id),
                     skills=skills,
                     remaining_sp=int(skill_state.page0_sp),
                     remaining_tp=int(skill_state.page0_tp),
@@ -429,7 +433,7 @@ class GmProfessionControlCommands:
                 record=record,
             ),
             _JOB_CHANGE.pack_job_change_skillinfo(
-                self.server,
+                self.server, character_id=int(record.character_id),
                 skills=result.skills,
                 remaining_sp=result.remaining_sp,
                 remaining_tp=result.remaining_tp,
@@ -443,7 +447,7 @@ class GmProfessionControlCommands:
         ]
         guild_status_rows = pack_guild_membership_status_rows(
             self.server,
-            guild_membership_active,
+            guild_membership_active, session=session,
         )
         packets.extend(packet for packet, _note in guild_status_rows)
         refresh, refresh_note = pack_quest_refresh_packets(

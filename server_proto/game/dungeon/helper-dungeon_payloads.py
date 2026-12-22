@@ -1414,6 +1414,13 @@ def build_item_list_clear_slot_000e(
     )
 
 
+def build_quiet_inventory_completion_0012() -> bytes:
+    """Complete a local dungeon action without printing a trade notice."""
+    # The native handler reads the empty count. GameAssist consumes the
+    # optional trailer at the trade-notice call site.
+    return b"\0\0ACQ1"
+
+
 def build_wallet_gold_update_000e(gold_total: int, *, list_type: int = 0) -> bytes:
     """S0/0x000E 钱包金币刷新：list0 slot0 item_id=0 count=wallet_total。
 
@@ -1604,6 +1611,10 @@ def build_clear_dungeon_reward_0023_stage3(
     free_card_item_id: int = 0,
     free_card_item_count: int = 0,
     paid_card_cost: int = 0,
+    black_diamond_active: bool = False,
+    black_diamond_item_id: int = 0,
+    black_diamond_item_count: int = 0,
+    black_diamond_gold: int = 0,
     show_result: int = 1,
 ) -> bytes:
     """S0/0x0023 CLEAR_DUNGEON_REWARD — Stage3 ``sub_1645DA0`` 完整体.
@@ -1621,7 +1632,7 @@ def build_clear_dungeon_reward_0023_stage3(
       u8  drop_count (=0)
       8× (u8 seat_count [+ count×(u32,u32)])  card group1
       u32 paid_card_cost
-      8× u8 seat_count (=0)                     card group2
+      8× (u8 seat_count [+ count×(u32,u32)])  card group2 (Black Diamond)
       8× u8 seat_count (=0)                     card group3
       u32 pretail
       u32 value0
@@ -1701,8 +1712,18 @@ def build_clear_dungeon_reward_0023_stage3(
     # before the two following card groups, so keeping it at zero makes the
     # paid-card UI display a free/empty lower row.
     body += struct.pack("<I", max(0, int(paid_card_cost)) & 0xFFFFFFFF)
-    body += bytes([0] * 8)  # card group2 empty
-    body += bytes([0] * 8)  # card group3 empty (count=0 时无 trailing u8)
+    # The native kind-1 card group starts after the paid-card cost.
+    bonus_pairs: list[tuple[int, int]] = []
+    if black_diamond_active:
+        if black_diamond_gold > 0:
+            bonus_pairs.append((0, int(black_diamond_gold)))
+        if black_diamond_item_id > 0 and black_diamond_item_count > 0:
+            bonus_pairs.append((int(black_diamond_item_id), int(black_diamond_item_count)))
+    body.append(len(bonus_pairs))
+    for pair in bonus_pairs:
+        body += struct.pack("<II", *pair)
+    body += bytes(7)  # Other bonus seats are filled by the ordinary party board.
+    body += bytes(8)  # card group3 empty
     body += struct.pack("<I", 0)  # pretail v54
     body += struct.pack("<I", 0)  # value0 / v41
     body += bytes([int(show_result) & 0xFF, 0])  # v83 ShowResult, v81 flag0
@@ -1725,6 +1746,11 @@ def build_clear_dungeon_reward_0023_stub(
     free_item_count: int = 0,
     paid_card_cost: int = 0,
     score_bonus_exp: int = 0,
+    black_diamond_exp: int = 0,
+    black_diamond_active: bool = False,
+    black_diamond_item_id: int = 0,
+    black_diamond_item_count: int = 0,
+    black_diamond_gold: int = 0,
     neo_premium_exp: int = 0,
     adventure_exp: int = 0,
     potion_exp: int = 0,
@@ -1742,6 +1768,7 @@ def build_clear_dungeon_reward_0023_stub(
     return build_clear_dungeon_reward_0023_stage3(
         clear_base_exp=clear_base_exp,
         score_bonus_exp=score_bonus_exp,
+        clear_bonus_exp=black_diamond_exp,
         neo_premium_exp=neo_premium_exp,
         adventure_exp=adventure_exp,
         potion_exp=potion_exp,
@@ -1756,6 +1783,10 @@ def build_clear_dungeon_reward_0023_stub(
         free_card_item_id=free_item_id,
         free_card_item_count=free_item_count,
         paid_card_cost=paid_card_cost,
+        black_diamond_active=black_diamond_active,
+        black_diamond_item_id=black_diamond_item_id,
+        black_diamond_item_count=black_diamond_item_count,
+        black_diamond_gold=black_diamond_gold,
         show_result=show_result,
     )
 

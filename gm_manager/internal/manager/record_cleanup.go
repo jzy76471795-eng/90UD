@@ -122,12 +122,16 @@ func (s *Service) previewRecordCleanup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err, "")
 		return
 	}
-	db, err := s.reader.open()
-	if err != nil {
-		writeError(w, err, "")
-		return
+	mysql := s.config.usesMySQL()
+	db := s.store.db
+	if !mysql {
+		db, err = s.reader.open()
+		if err != nil {
+			writeError(w, err, "")
+			return
+		}
+		defer db.Close()
 	}
-	defer db.Close()
 	tx, err := db.BeginTx(r.Context(), nil)
 	if err != nil {
 		writeError(w, recordQueryError(err), "")
@@ -135,7 +139,12 @@ func (s *Service) previewRecordCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	for i, source := range sources {
-		if err = source.preview(r.Context(), tx, cutoff, &plan.Targets[i]); err != nil {
+		if mysql {
+			err = source.previewMySQL(r.Context(), tx, cutoff, &plan.Targets[i])
+		} else {
+			err = source.preview(r.Context(), tx, cutoff, &plan.Targets[i])
+		}
+		if err != nil {
 			writeError(w, err, "")
 			return
 		}
@@ -171,7 +180,7 @@ func (s *Service) cleanRecords(w http.ResponseWriter, r *http.Request) {
 		details = append(details, fmt.Sprintf("%s %d 条", adminapi.RecordCleanupLabel(target.Kind), target.Count))
 	}
 	targetDescription := body.Plan.Before + " 之前的流水（" + strings.Join(details, "，") + "）"
-	s.mutate(w, r, body, "记录查询", "records.cleanup", targetDescription, func(tx *sql.Tx) (any, error) {
+	s.mutateGameData(w, r, body, "记录查询", "records.cleanup", targetDescription, func(tx *sql.Tx) (any, error) {
 		now := time.Now()
 		if !now.Before(body.Plan.ExpiresAt) {
 			return nil, fail(409, "cleanup_preview_expired", "清理预览已过期，请重新预览")
@@ -179,6 +188,9 @@ func (s *Service) cleanRecords(w http.ResponseWriter, r *http.Request) {
 		cutoff, err := cleanupBefore(body.Plan.Before, now)
 		if err != nil {
 			return nil, err
+		}
+		if s.config.usesMySQL() {
+			return executeMySQLRecordCleanup(r.Context(), tx, sources, cutoff, body)
 		}
 		return executeRecordCleanup(r.Context(), tx, sources, cutoff, body)
 	})

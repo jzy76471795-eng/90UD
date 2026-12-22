@@ -327,7 +327,10 @@ def resolve_skills_for_character(
     repair_note = "grow_baseline=not_checked"
     if seed_if_empty:
         try:
-            existing = int(repo.count_character_skills(cid) or 0)
+            if getattr(repo, "is_pvp_skill_profile", False) is True:
+                existing = int(repo.count_character_skills(cid, page=0) or 0)
+            else:
+                existing = int(repo.count_character_skills(cid) or 0)
         except Exception as exc:
             fallback = list(get_initial_skills_for_job(job_i))
             return fallback, "skills_resolve count_fail=%r fallback_json n=%s" % (
@@ -431,28 +434,24 @@ def persist_skill_slot_swap(
     cid = int(character_id or 0)
     if repo is None or cid <= 0:
         return False, "persist_swap skip=no_repo_or_cid"
-    # 保证有行可换（新号首次拖技能）
-    _skills, seed_note = resolve_skills_for_character(
-        repo,
-        cid,
-        int(job or 0),
-        page_header=int(page_header) & 0xFFFF,
-        seed_if_empty=True,
-    )
     try:
-        result = repo.swap_character_skill_slot(
-            cid,
-            int(page),
-            int(slot1),
-            int(slot2),
-        )
+        with repo.inventory_transaction_scope():
+            # 保证有行可换（新号首次拖技能）
+            _skills, seed_note = resolve_skills_for_character(
+                repo,
+                cid,
+                int(job or 0),
+                page_header=int(page_header) & 0xFFFF,
+                seed_if_empty=True,
+            )
+            result = repo.swap_character_skill_slot(cid, int(page), int(slot1), int(slot2))
+            if not result.get("ok"):
+                raise RuntimeError("skill-slot swap rejected")
     except Exception as exc:
-        return False, "persist_swap err=%r; %s" % (exc, seed_note)
-    ok = bool(result.get("ok"))
-    return ok, (
-        "persist_swap ok=%s affected=%s page=%s slot1=%s slot2=%s detail=%s; %s"
+        return False, "persist_swap err=%s" % type(exc).__name__
+    return True, (
+        "persist_swap ok=1 affected=%s page=%s slot1=%s slot2=%s detail=%s; %s"
         % (
-            int(ok),
             result.get("affected"),
             result.get("page"),
             result.get("slot1"),

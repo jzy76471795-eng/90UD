@@ -6,6 +6,8 @@ control key or chooses account/login/native bindings.
 """
 from __future__ import annotations
 import hashlib,hmac,json,secrets,ssl,threading,time,urllib.error,urllib.parse,urllib.request
+import http.client
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,9 +80,12 @@ class RelayConfig:
     ca_file:str
     key_file:str
     rollout_accounts:tuple|None=None
+    control_loopback:bool=False
 
     def __post_init__(self):
         RelayRollout(self.rollout_accounts)
+        if type(self.control_loopback) is not bool:
+            raise RelayUnavailable('invalid relay control loopback setting')
 
     @classmethod
     def load(cls,path):
@@ -88,7 +93,8 @@ class RelayConfig:
         if len(raw)>16384:raise RelayUnavailable('bounded relay configuration required')
         value=json.loads(raw,object_pairs_hook=_object)
         required={'control_url','public_url','ca_file','key_file'}
-        if (not isinstance(value,dict) or set(value) not in (required,required|{'rollout_accounts'})
+        if (not isinstance(value,dict) or not required <= value.keys()
+                or value.keys() - required - {'rollout_accounts','control_loopback'}
                 or any(not isinstance(value[k],str) or not value[k] for k in required)):
             raise RelayUnavailable('invalid relay configuration')
         accounts=None
@@ -96,7 +102,24 @@ class RelayConfig:
             if type(value['rollout_accounts']) is not list:raise RelayUnavailable('invalid relay rollout accounts')
             accounts=tuple(value['rollout_accounts'])
             RelayRollout(accounts)
-        return cls(_endpoint(value['control_url']),_endpoint(value['public_url']),value['ca_file'],value['key_file'],accounts)
+        return cls(_endpoint(value['control_url']),_endpoint(value['public_url']),
+                   value['ca_file'],value['key_file'],accounts,value.get('control_loopback',False))
+
+
+class _LoopbackControlConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = self._connect_local
+
+    @staticmethod
+    def _connect_local(address, timeout, source_address):
+        # Preserve the URL hostname for TLS and HTTP while routing locally.
+        return socket.create_connection(("127.0.0.1", address[1]), timeout, source_address)
+
+
+class _LoopbackControlHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(_LoopbackControlConnection, request, context=self._context)
 
 class RelayControl:
     def __init__(self,config):
@@ -104,12 +127,18 @@ class RelayControl:
         if len(self._key)!=32:raise RelayUnavailable('private relay control key unavailable')
         tls=ssl.create_default_context(cafile=config.ca_file)
         tls.minimum_version=ssl.TLSVersion.TLSv1_2
-        self._opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=tls))
+        handler = _LoopbackControlHandler if config.control_loopback else urllib.request.HTTPSHandler
+        self._opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),handler(context=tls))
         self._capacity=threading.BoundedSemaphore(8);self._lock=threading.RLock()
         self._issued={};self._accounts={};self._account_locks={}
+        self._idle_probe_supported=False
+        self._udp_budget_supported=False
+        self._peer_town_supported=False
+        self._peer_media_supported=False
+        self._peer_wss_supported=False
 
     def request(self,method,path,value=None):
-        if path not in {'/v1/control/session','/v1/control/revoke','/v1/control/bind','/v1/control/routes','/v1/control/status'}:
+        if path not in {'/v1/control/session','/v1/control/revoke','/v1/control/bind','/v1/control/routes','/v1/control/routes/idle-probe-v1','/v1/control/routes/established-udp-v1','/v1/control/status'}:
             raise RelayUnavailable('unsupported relay control operation')
         body=b'' if value is None else json.dumps(value,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode('ascii')
         if len(body)>65536:raise RelayUnavailable('bounded relay request required')
@@ -126,6 +155,15 @@ class RelayControl:
                 if len(raw)>65536:raise RelayUnavailable('bounded relay response required')
                 result=json.loads(raw,object_pairs_hook=_object)
                 if not isinstance(result,dict):raise RelayUnavailable('invalid relay control response')
+                if path=='/v1/control/status':
+                    self._idle_probe_supported=result.get('idle_probe_v1') is True
+                    self._udp_budget_supported=result.get('established_udp_budget_v1') is True
+                    self._peer_town_supported=(result.get('peer_town_upgrade_v1') is True
+                        and result.get('direct_party_peer_only') is True)
+                    self._peer_media_supported=(self._peer_town_supported
+                        and result.get('peer_media_gate_v1') is True)
+                    self._peer_wss_supported=(self._peer_media_supported
+                        and result.get('peer_wss_batch_v1') is True)
                 return result
             except urllib.error.HTTPError as exc:
                 if exc.code==409 and path=='/v1/control/bind':raise RelayBindingRejected('native relay binding rejected') from None
@@ -177,7 +215,86 @@ class RelayControl:
             with self._lock:
                 if self._accounts.get(account,())[0:2]==(login,member):self._accounts.pop(account,None)
 
-    def publish(self,boot,version,members,pending):
+    def publish(self,boot,version,members,pending,*,warm_probe_members=None,established_udp_budget=False,
+                peer_town_members=None,peer_room_members=None,peer_batch_members=None,peer_wss_members=None,peer_udp_source=False):
         snapshot={'boot':boot,'version':version,'issued_ms':int(time.time()*1000),'lease_ms':5000,'members':members,'pending':pending,'mac':''}
         snapshot['mac']=hmac.new(self._key,authority_body(snapshot),hashlib.sha256).hexdigest()
+        if warm_probe_members is not None and self._idle_probe_supported:
+            value={'snapshot':snapshot,'warm_probe_members':warm_probe_members}
+            if peer_town_members and getattr(self,'_peer_town_supported',False):
+                active={row['id'] for row in members if row.get('active') is True}
+                town=sorted({m for m in peer_town_members if type(m) is int and m in active})
+                if town and len(town)<=512:
+                    value['peer_town_members']=town
+                    # This advisory must never cost the signed roster its heartbeat.
+                    if len(json.dumps(value,separators=(',',':'),ensure_ascii=True))>65536:
+                        del value['peer_town_members']
+            if getattr(self,'_peer_media_supported',False) and self._peer_town_supported:
+                # Both keys are required even with zero permissions. Omitting
+                # them would activate the old H town defaults on the receiver.
+                active={row['id'] for row in members if row.get('active') is True}
+                allowed=set(value.get('peer_town_members',()))
+                rooms={};invalid=False
+                for row in peer_room_members or ():
+                    m=row.get('member');phase=row.get('phase')
+                    if (type(m) is not int or m not in active or type(phase) is not int
+                            or not 0<phase<2**64 or m in rooms or m in allowed):
+                        invalid=True;break
+                    rooms[m]=phase
+                batch={m for m in (peer_batch_members or ()) if type(m) is int and m in allowed}
+                value['peer_room_members']=[{'member':m,'phase':phase} for m,phase in sorted(rooms.items())]
+                value['peer_batch_members']=sorted(batch)
+                def oversized():
+                    return len(json.dumps(value,separators=(',',':'),ensure_ascii=True))>65536
+                if invalid or len(rooms)>512 or oversized():
+                    value['peer_room_members']=[]
+                    if invalid or oversized():
+                        value.pop('peer_town_members',None)
+                        value['peer_batch_members']=[]
+                        if oversized():
+                            # No town and no room means neither old nor new
+                            # controllers can grant an upgrade or batching.
+                            del value['peer_room_members'],value['peer_batch_members']
+                if getattr(self,'_peer_wss_supported',False) and 'peer_room_members' in value:
+                    # Lowest priority. Never sacrifice a J permission, route
+                    # or the signed roster to fit optional K combat hints.
+                    value['peer_wss_members']=[]
+                    if not invalid and peer_wss_members:
+                        try:
+                            value['peer_wss_members']=_wss_hints(peer_wss_members,members,allowed|rooms.keys())
+                        except (KeyError,TypeError,ValueError):
+                            pass
+                    if oversized():
+                        value['peer_wss_members']=[]
+                        if oversized():del value['peer_wss_members']
+                if (peer_udp_source is True and not invalid and
+                        (value.get('peer_room_members') or value.get('peer_wss_members'))):
+                    value['peer_udp_source']=True
+                    if oversized():del value['peer_udp_source']
+            route='established-udp-v1' if established_udp_budget and self._udp_budget_supported else 'idle-probe-v1'
+            return self.request('PUT','/v1/control/routes/'+route,value)
         return self.request('PUT','/v1/control/routes',snapshot)
+
+
+def _wss_hints(rows,members,forbidden):
+    """Require one full, distinct active group per non-clear combat phase."""
+    active={r['id']:(r['scope'],r['epoch']) for r in members if r['active'] is True}
+    if len(rows)>512:return []
+    expected={}
+    for m,path in active.items():expected.setdefault(path,set()).add(m)
+    phases={};ids=set();paths=set()
+    for row in rows:
+        m,phase=row['member'],row['phase']
+        if (type(m) is not int or m<=0 or m not in active or m in ids or m in forbidden
+                or type(phase) is not int or not (1<<63)<phase<(1<<64)):
+            return []
+        phases.setdefault(phase,set()).add(m)
+        ids.add(m)
+    out=[]
+    for phase,group in phases.items():
+        path=active[next(iter(group))]
+        if not 2<=len(group)<=4 or path in paths or group!=expected[path] or not all(path):
+            return []
+        paths.add(path)
+        out.extend({'member':m,'phase':phase} for m in group)
+    return sorted(out,key=lambda row:row['member'])

@@ -188,7 +188,7 @@ class EplpCommand0048Service:
 
         layout_sent = bool(getattr(session, "dungeon_card_layout_sent", False))
         # 缺布局时补发 0045/0046（结算 UI 关键）。SKIP 只跳过 0047 交互，不挡布局。
-        if (not layout_sent) and _env_bool(
+        if not layout_sent and not getattr(session, "hundred_floor_challenge", None) and _env_bool(
             "USDOF_GAME_DUNGEON_EPLP_SEND_CARD_IF_MISSING", True
         ):
             body_45 = build_card_select_right_state_0045(1)

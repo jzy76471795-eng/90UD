@@ -38,6 +38,7 @@ class GameSessionState:
     selected_character_id: int | None = None
     selected_slot: int | None = None
     selected_character_name: str | None = None
+    account_cargo_quoted_key: int | None = None
     rename_return_select_requested: bool = False
     chat_selection_generation: int = 0
     # Full owner cid of this connection's strict Anton temporary town spawn.
@@ -95,6 +96,7 @@ class GameSessionState:
     cur_pos_y: int | None = None
     cur_direction: int | None = None
     cur_area_state: int | None = None
+    day_of_dungeon_return_town_id: int | None = None
     # Quest session (task doc 5.1): DB is authority; session is hot cache.
     active_quest_ids: list | None = None
     active_quest_pairs: list | None = None
@@ -122,6 +124,7 @@ class GameSessionState:
     dungeon_select_active: bool = False
     in_dungeon_run: bool = False
     buff_projected_character_id: int | None = None
+    buff_cast_projection: object | None = None
     collectbox_expiry_watch: tuple[tuple[int, int, int], int] | None = None
     collectbox_expiry_retry_at: int = 0
     # A death report arms exactly one revive-coin request for the current
@@ -158,6 +161,9 @@ class GameSessionState:
     dungeon_run_neo_exp: int = 0
     dungeon_run_fatigue_burn_exp: int = 0
     dungeon_run_started_monotonic: float | None = None
+    imperial_arena_room_binding: object | None = None
+    imperial_arena_run_id: str | None = None
+    imperial_arena_settlement_cursor: object | None = None
     adventure_season1_run: tuple[str, int, int, bool, bool] | None = None
     weekly_attendance_run: tuple[str, int, int] | None = None
     dungeon_run_play_time_ms: int | None = None
@@ -314,6 +320,7 @@ class GameSessionState:
         self.dungeon_solo_party_owner = None
         self.chat_selection_generation += 1
         self.clear_anton_waiting_position()
+        self.day_of_dungeon_return_town_id = None
         self.selected_character_id = int(character_id)
         self.selected_slot = int(slot)
         self.selected_character_name = str(name)
@@ -323,6 +330,7 @@ class GameSessionState:
         self.character_level = None
         self.character_exp = None
         self.character_expertise_exp = None
+        self.ordinary_skill_point_snapshot = None
         self.skill_remain_sp = None
         self.skill_remain_tp = None
         self.client_exp_primed = False
@@ -350,6 +358,7 @@ class GameSessionState:
         self.dungeon_select_active = False
         self.in_dungeon_run = False
         self.buff_projected_character_id = None
+        self.buff_cast_projection = None
         self.collectbox_expiry_watch = None
         self.collectbox_expiry_retry_at = 0
         self.dungeon_death_pending = False
@@ -380,6 +389,9 @@ class GameSessionState:
         self.dungeon_run_neo_exp = 0
         self.dungeon_run_fatigue_burn_exp = 0
         self.dungeon_run_started_monotonic = None
+        self.imperial_arena_room_binding = None
+        self.imperial_arena_run_id = None
+        self.imperial_arena_settlement_cursor = None
         self.adventure_season1_run = None
         self.weekly_attendance_run = None
         self.dungeon_run_play_time_ms = None

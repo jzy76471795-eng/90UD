@@ -75,10 +75,7 @@ class PvfIndexCache:
         self.cleanup_count = 0
         self.last_status: dict[str, str] = {}
         if self.enabled:
-            try:
-                self._prepare()
-            except OSError:
-                self.enabled = False
+            self._prepare()
 
     def _prepare(self) -> None:
         with _LOCK:
@@ -105,7 +102,7 @@ class PvfIndexCache:
                 shutil.rmtree(str(path))
             else:
                 path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
 
     def artifact_path(self, domain: str) -> Path:
@@ -169,22 +166,18 @@ class PvfIndexCache:
         encoded = json.dumps(document, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
         compressed = gzip.compress(encoded, compresslevel=6)
         path = self.artifact_path(domain)
-        try:
-            with _LOCK:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                fd, temp_name = tempfile.mkstemp(prefix="idx-", suffix=".tmp", dir=path.parent)
-                try:
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(compressed)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.replace(temp_name, path)
-                finally:
-                    self._remove(Path(temp_name))
-        except OSError:
-            self.enabled = False
-            self.last_status[domain] = "disabled"
-            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _LOCK:
+            fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(compressed)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp_name, str(path))
+            finally:
+                if os.path.exists(temp_name):
+                    os.unlink(temp_name)
         previous = self.last_status.get(domain)
         self.last_status[domain] = "rebuild" if (self.clear_requested or previous == "rebuild") else "miss"
 

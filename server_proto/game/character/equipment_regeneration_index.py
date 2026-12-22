@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING
 from typing import Any, Iterable
 
+from game.content_blocking import unavailable_job_equipment_ids
 from game.character.item_metadata import job_label_for_id
 from pvf import pvf_runtime
 
@@ -475,7 +476,11 @@ class EquipmentRegenerationIndex:
             (int(category), int(rarity), max(0, int(minimum_level))),
             (),
         )
-        return tuple(entry for entry in pool if entry.allows_job(character_job))
+        unavailable = unavailable_job_equipment_ids()
+        return tuple(
+            entry for entry in pool
+            if entry.item_id not in unavailable and entry.allows_job(character_job)
+        )
 
     def roll(
         self,

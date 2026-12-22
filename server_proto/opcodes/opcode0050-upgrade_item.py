@@ -32,6 +32,7 @@ from game.character.upgrade_ticket import (
     find_upgrade_ticket_rule,
 )
 from game.character.random_enchant_ticket import find_random_enchant_ticket
+from game.character.sao_crystal_light import apply_crystal_light_multiplier, crystal_light_active_bonus
 from game.chain_loader import load_chain
 from game.quest.quest_session import resolve_selected_character_detail
 
@@ -654,6 +655,9 @@ class UpgradeItem0050Service:
                 if portable_rule is not None
                 else int(policy.success_weight)
             )
+            if upgrade_mode == 0:
+                bonus = crystal_light_active_bonus(repo, cid)
+                success_weight = apply_crystal_light_multiplier(success_weight, bonus)
             roll = int(self.rng.randrange(UPGRADE_WEIGHT_SCALE))
             if roll < success_weight:
                 result_code, new_level = 0, old_level + 1

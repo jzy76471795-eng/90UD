@@ -56,6 +56,23 @@ class RaidLedger:
     def ensure_schema(self):
         if self._schema_ready:
             return
+        if getattr(self.repo, 'mysql_backend', None) is not None:
+            required = {
+                'raid_admission_receipts', 'raid_daily_entries', 'raid_reward_receipts', 'raid_clear_receipts',
+                'raid_character_clears', 'raid_clear_resets', 'raid_fate_weekly', 'raid_ticket_refunds',
+                'raid_reward_checkpoints', 'raid_phase0_daily_rewards', 'raid_pending_rewards',
+            }
+            required_columns = {('raid_admission_receipts', 'manifest_json'), ('raid_pending_rewards', 'rowid'),
+                                ('raid_reward_checkpoints', 'rowid')}
+            with self.repo.open() as conn:
+                columns = {(row[0], row[1]) for row in conn.execute(
+                    "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND LEFT(TABLE_NAME,5)='raid_'",
+                )}
+                if not required.issubset({table for table, _ in columns}) or not required_columns.issubset(columns):
+                    raise LedgerError('migrated MySQL raid ledger is incomplete')
+            self._schema_ready = True
+            return
         path = Path(__file__).resolve().parents[2] / 'data' / 'resources' / 'migrations' / '20261013_raid.sql'
         statements = [line for line in path.read_text(encoding='utf-8').splitlines() if not line.lstrip().startswith('--')]
         with self.repo.inventory_transaction_scope() as conn:
@@ -75,6 +92,8 @@ class RaidLedger:
                          'PRIMARY KEY(instance_id,character_id))')
             conn.execute('CREATE INDEX IF NOT EXISTS raid_character_clear_period '
                          'ON raid_character_clears(character_id,family,week_key,day_key)')
+            from .clear_quota import ensure_reset_schema
+            ensure_reset_schema(conn)
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS raid_fate_weekly ("
                 "account_id INTEGER NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE, "
@@ -163,7 +182,16 @@ class RaidLedger:
                 if not ok or int(detail.get('removed', 0)) != count:
                     raise LedgerError('ticket debit failed: ' + str(note))
             for aid in sorted(set(owners.values())):
-                conn.execute('INSERT INTO raid_daily_entries(account_id,family,period_key,entry_count) VALUES(?,?,?,1) ON CONFLICT(account_id,family,period_key) DO UPDATE SET entry_count=entry_count+1', (aid, family, period_key))
+                if getattr(conn, 'dialect', None) == 'mysql':
+                    conn.execute(
+                        'INSERT INTO raid_daily_entries(account_id,family,period_key,entry_count) VALUES(?,?,?,1) '
+                        'ON DUPLICATE KEY UPDATE entry_count=raid_daily_entries.entry_count+1', (aid, family, period_key),
+                    )
+                else:
+                    conn.execute(
+                        'INSERT INTO raid_daily_entries(account_id,family,period_key,entry_count) VALUES(?,?,?,1) '
+                        'ON CONFLICT(account_id,family,period_key) DO UPDATE SET entry_count=entry_count+1', (aid, family, period_key),
+                    )
             conn.execute('INSERT INTO raid_admission_receipts(instance_id,family,manifest_sha256,manifest_json) VALUES(?,?,?,?)', (instance_id, family, manifest, json.dumps(manifest_value, separators=(',', ':'))))
         return True
 
@@ -307,11 +335,12 @@ class RaidLedger:
         )
         if not ok:
             raise LedgerError("reward grant failed: " + str(note))
-        conn.execute(
-            "INSERT INTO raid_fate_weekly(account_id,week_start,quantity) VALUES(?,?,?) "
-            "ON CONFLICT(account_id,week_start) DO UPDATE SET quantity=excluded.quantity",
-            (account_id, week_start, used + granted),
-        )
+        if row is None:
+            conn.execute("INSERT INTO raid_fate_weekly(account_id,week_start,quantity) VALUES(?,?,?)",
+                         (account_id, week_start, granted))
+        else:
+            conn.execute("UPDATE raid_fate_weekly SET quantity=? WHERE account_id=? AND week_start=?",
+                         (used + granted, account_id, week_start))
         record_raid_fate_award(conn, account_id, reward_key, granted, now=now)
 
     def grant_entitlement(self, entitlement, plan, resolver):

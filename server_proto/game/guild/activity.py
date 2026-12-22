@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import sqlite3
 
 
 GAME_ZONE = timezone(timedelta(hours=8))
@@ -51,6 +52,7 @@ class GuildPanelActivity:
     attendance: int = 0
     content: tuple[tuple[int, int, int, int], ...] = ()
     grade_rows: tuple[tuple[int, bytes], ...] = DEFAULT_GRADE_ROWS
+    recommended_channel: int | None = None
 
 
 def game_day(now: float) -> str:
@@ -108,6 +110,8 @@ def migrate(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS guild_content_entitlements (
                  guild_id INTEGER NOT NULL, kind INTEGER NOT NULL, catalog_id INTEGER NOT NULL,
                  expires_at INTEGER, PRIMARY KEY(guild_id, kind))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS guild_recommended_channels (
+                 guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL CHECK(channel_id BETWEEN 1 AND 254))""")
     conn.execute("""CREATE TABLE IF NOT EXISTS guild_marks (
                  guild_id INTEGER PRIMARY KEY, mark_index INTEGER NOT NULL)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS guild_last_gold_donation (
@@ -116,9 +120,13 @@ def migrate(conn):
 
 
 def add_mileage(conn, guild_id: int, character_id: int, entry_key: str, points: int, now: float):
-    conn.execute("""INSERT INTO guild_mileage_entries(guild_id, character_id, entry_key, points, created_at)
-                 VALUES(?,?,?,?,?) ON CONFLICT(guild_id, character_id, entry_key) DO NOTHING""",
-                 (guild_id, character_id, entry_key, points, int(now)))
+    sql = """INSERT INTO guild_mileage_entries(guild_id, character_id, entry_key, points, created_at)
+             VALUES(?,?,?,?,?)"""
+    if isinstance(conn, sqlite3.Connection):
+        sql += " ON CONFLICT(guild_id, character_id, entry_key) DO NOTHING"
+    else:
+        sql += " ON DUPLICATE KEY UPDATE entry_key=guild_mileage_entries.entry_key"
+    conn.execute(sql, (guild_id, character_id, entry_key, points, int(now)))
 
 
 def mileage(conn, guild_id: int) -> int:
@@ -154,5 +162,5 @@ def guild_grade_rows(conn, guild_id: int) -> tuple[tuple[int, bytes], ...]:
 
 def clear_guild(conn, guild_id: int):
     for table in ('guild_daily_attendance', 'guild_mileage_entries', 'guild_content_entitlements',
-                  'guild_marks', 'guild_grade_settings', 'guild_introductions'):
+                  'guild_marks', 'guild_grade_settings', 'guild_introductions', 'guild_recommended_channels'):
         conn.execute(f"DELETE FROM {table} WHERE guild_id=?", (guild_id,))

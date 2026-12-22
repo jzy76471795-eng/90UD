@@ -158,12 +158,19 @@ class OpenAuraSkinSlot035EService:
                 % request_value,
             )
 
-        repo = self.server._repo()
-        ticket_item_ids = self._resolve_ticket_item_ids(repo, int(character_id))
-        ok, detail = repo.open_aura_skin_slot(
-            int(character_id),
-            ticket_item_ids=ticket_item_ids,
-        )
+        try:
+            repo = self.server._repo()
+            with repo.inventory_transaction_scope():
+                ticket_item_ids = self._resolve_ticket_item_ids(repo, character_id)
+                ok, detail = repo.open_aura_skin_slot(character_id, ticket_item_ids=ticket_item_ids)
+                if ok:
+                    inventory_packet, inventory_count = self._main_inventory_refresh(repo, character_id)
+        except Exception as exc:
+            return self._failure(
+                ERROR_CANNOT_USE,
+                "OPEN_AURA_SKIN_SLOT/035E cid=%d persist_fail=%s"
+                % (character_id, type(exc).__name__),
+            )
         if not ok:
             error_code = (
                 ERROR_CANNOT_USE
@@ -176,14 +183,7 @@ class OpenAuraSkinSlot035EService:
                 % (character_id, request_value, detail.get("reason")),
             )
 
-        packets = [
-            self._response(build_open_aura_skin_slot_result(success=True))
-        ]
-        inventory_packet, inventory_count = self._main_inventory_refresh(
-            repo,
-            int(character_id),
-        )
-        packets.append(inventory_packet)
+        packets = [self._response(build_open_aura_skin_slot_result(success=True)), inventory_packet]
         return packets, (
             "OPEN_AURA_SKIN_SLOT/035E cid=%d request=0x%08X result=%s "
             "consumed=%d ticket=%d slot=%d remaining=%d state=0x%02X->0x%02X; "

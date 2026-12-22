@@ -4,15 +4,17 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/lxn/walk"
 	decl "github.com/lxn/walk/declarative"
 )
 
 type cdkRow struct {
-	Name, Code string
-	Reward     rewardBundle
-	State      string
+	Name, Code           string
+	Reward               rewardBundle
+	State                string
+	AdventureSeasonStart int64
 }
 
 type cdkModel struct {
@@ -69,16 +71,17 @@ type cdkUI struct {
 	manual                       *walk.LineEdit
 	search, recordSearch, player *walk.LineEdit
 
-	status                      *walk.ComboBox
-	output, detail              *walk.TextEdit
-	count, recordCount          *walk.Label
-	batchCopyStatus, copyStatus *walk.Label
-	table                       *walk.TableView
-	model                       *cdkModel
-	recordModel                 *redemptionModel
-	pageNumber, total, sequence int
-	generating                  bool
-	generatedCodes              []string
+	status                                        *walk.ComboBox
+	adventureQuantity                             *walk.LineEdit
+	output, detail                                *walk.TextEdit
+	count, recordCount                            *walk.Label
+	generationStatus, batchCopyStatus, copyStatus *walk.Label
+	table                                         *walk.TableView
+	model                                         *cdkModel
+	recordModel                                   *redemptionModel
+	pageNumber, total, sequence                   int
+	generating                                    bool
+	generatedCodes                                []string
 }
 
 func newCDKUI() *cdkUI {
@@ -89,7 +92,7 @@ func (c *cdkUI) page() decl.TabPage {
 	return decl.TabPage{
 		Title: "CDK管理", Layout: decl.VBox{Margins: decl.Margins{8, 8, 8, 8}, Spacing: 8},
 		Children: []decl.Widget{
-			decl.Label{Text: "直接向游戏数据库生成随机CDK，每码一次。游戏兑换协议支持物品、点券和金币；代币请使用发放页面。"},
+			decl.Label{Text: "每个 CDK 可兑换一次。普通 CDK 支持物品、点券和金币，探险记专用 CDK 激活本赛季的高级探险家资格。"},
 			decl.TabWidget{ContentMarginsZero: true, Pages: []decl.TabPage{c.generatePage(), c.queryPage(), c.recordPage()}},
 		},
 	}
@@ -109,14 +112,28 @@ func (c *cdkUI) generatePage() decl.TabPage {
 					decl.PushButton{Text: "清空结果", OnClicked: func() {
 						c.generatedCodes = nil
 						c.batchCopyStatus.SetText("")
-						c.output.SetText("")
+						c.renderGeneratedCodes()
+						c.generationStatus.SetText("")
+						c.generationStatus.SetToolTipText("")
 					}},
 					decl.Label{AssignTo: &c.batchCopyStatus}, decl.HSpacer{},
 				},
 			},
+			decl.Composite{
+				Layout: decl.HBox{MarginsZero: true, Spacing: 8},
+				Children: []decl.Widget{
+					decl.Label{Text: "探险记专用 CDK 数量"},
+					decl.LineEdit{AssignTo: &c.adventureQuantity, Text: "1", MinSize: decl.Size{Width: 90}},
+					decl.PushButton{Text: "生成高级探险家 CDK", OnClicked: c.generateAdventure},
+					decl.HSpacer{},
+				},
+			},
 			decl.GroupBox{
 				Title: "生成结果", Layout: decl.VBox{Margins: decl.Margins{8, 8, 8, 8}}, StretchFactor: 1,
-				Children: []decl.Widget{decl.TextEdit{AssignTo: &c.output, ReadOnly: true, VScroll: true, Text: "连接管理服务后，填写名称和奖励并点击“生成并保存”；已保存结果可在“CDK查询”中查看。"}},
+				Children: []decl.Widget{
+					decl.Label{AssignTo: &c.generationStatus, Text: "生成后每行显示一个 CDK，已保存结果可在“CDK查询”中查看。"},
+					decl.TextEdit{AssignTo: &c.output, ReadOnly: true, VScroll: true, StretchFactor: 1},
+				},
 			},
 		},
 	}
@@ -130,9 +147,9 @@ func (c *cdkUI) queryPage() decl.TabPage {
 				Layout: decl.HBox{MarginsZero: true, Spacing: 8},
 				Children: []decl.Widget{
 					decl.Label{Text: "名称 / CDK："}, decl.LineEdit{AssignTo: &c.search, StretchFactor: 1},
-					decl.Label{Text: "状态："}, decl.ComboBox{AssignTo: &c.status, Model: []string{"所有状态", "未兑换", "已兑换", "已停用"}, CurrentIndex: 0, MinSize: decl.Size{Width: 120}, MaxSize: decl.Size{Width: 150}, OnCurrentIndexChanged: c.query},
-					decl.PushButton{Text: "查询", OnClicked: c.query},
-					decl.PushButton{Text: "重置", OnClicked: func() { c.search.SetText(""); c.status.SetCurrentIndex(0); c.query() }},
+					decl.Label{Text: "状态："}, decl.ComboBox{AssignTo: &c.status, Model: []string{"所有状态", "未兑换", "已兑换", "已停用"}, CurrentIndex: 0, MinSize: decl.Size{Width: 120}, MaxSize: decl.Size{Width: 150}, OnCurrentIndexChanged: c.queryFirst},
+					decl.PushButton{Text: "查询", OnClicked: c.queryFirst},
+					decl.PushButton{Text: "重置", OnClicked: func() { c.search.SetText(""); c.status.SetCurrentIndex(0); c.queryFirst() }},
 				},
 			},
 			decl.Composite{Layout: decl.HBox{MarginsZero: true, Spacing: 8}, Children: []decl.Widget{decl.Label{AssignTo: &c.count, Text: "尚未查询"}, decl.PushButton{Text: "上一页", OnClicked: func() {
@@ -199,9 +216,13 @@ func (c *cdkUI) recordPage() decl.TabPage {
 	}
 }
 
+func (c *cdkUI) renderGeneratedCodes() {
+	c.output.SetText(strings.Join(c.generatedCodes, "\r\n"))
+}
+
 func (c *cdkUI) inputsChanged() {
-	if c.output != nil && len(c.generatedCodes) == 0 {
-		c.output.SetText("奖励方案已更新。点击“生成并保存”创建新一批管理码；已保存的管理码不会随表单变化。")
+	if c.generationStatus != nil && len(c.generatedCodes) == 0 {
+		c.generationStatus.SetText("奖励方案已更新。点击“生成并保存”创建新一批管理码；已保存的管理码不会随表单变化。")
 	}
 }
 
@@ -230,13 +251,23 @@ func (c *cdkUI) deleteSelectedCode() {
 	}
 	code := c.model.rows[index].Code
 	deleteManagedCode("CDK管理", "cdk", code, c.copyStatus, func() {
+		priorCount := len(c.generatedCodes)
 		c.generatedCodes = withoutCode(c.generatedCodes, code)
+		if len(c.generatedCodes) != priorCount {
+			c.renderGeneratedCodes()
+			c.generationStatus.SetText(fmt.Sprintf("本批剩余 %d 个 CDK。", len(c.generatedCodes)))
+		}
 		c.batchCopyStatus.SetText("")
 		if len(c.model.rows) == 1 && c.model.rows[0].Code == code && c.pageNumber > 1 {
 			c.pageNumber--
 		}
 		c.query()
 	})
+}
+
+func (c *cdkUI) queryFirst() {
+	c.pageNumber = 1
+	c.query()
 }
 
 func (c *cdkUI) query() {
@@ -256,7 +287,7 @@ func (c *cdkUI) showDetail() {
 		return
 	}
 	r := c.model.rows[index]
-	c.detail.SetText(fmt.Sprintf("名称：%s\r\nCDK：%s\r\n%s", r.Name, r.Code, r.Reward.description()))
+	c.detail.SetText(fmt.Sprintf("名称：%s\r\nCDK：%s\r\n%s", r.Name, r.Code, cdkRewardDescription(r.Reward, r.AdventureSeasonStart)))
 }
 
 func (c *cdkUI) queryRecords() {

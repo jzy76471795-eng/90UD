@@ -5,7 +5,9 @@ import time
 from typing import Any
 
 from game.shop.cube_contract import (
+    CUBE_CONTRACT_STATE_OPCODE,
     CUBE_CONTRACT_UPDATE_OPCODE,
+    build_cube_contract_state_body,
     parse_cube_contract_update,
 )
 from game.shop.premium_contract_index import PREMIUM_TYPE_CUBE
@@ -76,10 +78,16 @@ class UpdateCubeContract0218Service:
                 % (save_note, character_id, request.selection)
             )
 
+        from game.shop.cube_contract_dungeon import selection_committed
+
         packet = self._emit(build_cube_contract_update_success())
-        return [packet], (
+        state_packet = self.server._codec_response(
+            0, CUBE_CONTRACT_STATE_OPCODE, build_cube_contract_state_body(request.selection),
+        )
+        selection_committed(session, request.selection)
+        return [packet, state_packet], (
             "C1/0218 CUBE_CONTRACT OK cid=%d account=%d mode=%d selection=%02x "
-            "remaining=%d; S1/0218 success=1"
+            "remaining=%d; S1/0218 success=1; S0/0383 refreshed"
             % (
                 character_id,
                 int(detail.get("account_id", 0) or 0),

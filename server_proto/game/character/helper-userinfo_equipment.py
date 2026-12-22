@@ -160,6 +160,10 @@ def normalize_equipment_entries(entries: Any) -> list[tuple[int, int, int, int, 
         item_i = int(item_id) & 0xFFFFFFFF
         if item_i <= 0:
             continue
+        # Compact lists describe the model. The owner inventory keeps the actual clone.
+        copied = entry.get("clear_avatar_id", 0) if isinstance(entry, dict) else getattr(entry, "clear_avatar_id", 0)
+        if is_avatar_appearance_slot(slot_i) and copied:
+            item_i = int(copied) & 0xFFFFFFFF
         result.append(
             (
                 slot_i,
@@ -305,6 +309,7 @@ def _load_live_equipped_from_repo(repo: Any, character_id: int) -> tuple[Any, ..
                     "option_value": option_value,
                     "marker_16": marker_16,
                     "clear_avatar_id": clear_avatar_id,
+                    "durability": row.get("durability"),
                     "extra_json": extra_json,
                     "aux1": expire,
                     "flag": pack_userinfo0_equipment_state(
@@ -578,9 +583,8 @@ def build_userinfo0_appearance_packets(
     )
     guild_id = 0
     guild_name = ""
-    guild_db_path = getattr(use_repo, "db_path", None)
-    if guild_db_path is not None:
-        guild = GuildRepository(guild_db_path).get_guild_for_character(
+    if getattr(use_repo, "db_path", None) is not None:
+        guild = GuildRepository.for_character_repository(use_repo).get_guild_for_character(
             int(character_id)
         )
         if guild is not None:
@@ -589,11 +593,14 @@ def build_userinfo0_appearance_packets(
     packets: list[bytes] = []
     notes: list[str] = []
     try:
+        from game.shop.devil_weakness import session_vitality
+
         body_u0 = build_userinfo_subtype0_min(
             view,
             equipment,
             guild_name=guild_name,
-            guild_id=guild_id,
+            skill_repo=repo, guild_id=guild_id,
+            weakness_percent=session_vitality(session, int(character_id)),
         )
         packet_u0 = server._codec_response(0, 0x0002, body_u0)
         if session is not None and not in_dungeon:
@@ -686,7 +693,7 @@ def build_userinfo0_appearance_packets(
             packets.append(server._codec_response(0, 0x0002, body_u1))
             guild_status_rows = pack_guild_membership_status_rows(
                 server,
-                guild_membership_active,
+                guild_membership_active, session=session,
             )
             packets.extend(packet for packet, _note in guild_status_rows)
             notes.extend(note for _packet, note in guild_status_rows)

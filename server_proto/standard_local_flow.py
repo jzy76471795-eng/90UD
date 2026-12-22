@@ -96,7 +96,7 @@ def standard_local_flow_env() -> dict[str, str]:
         "USDOF_GAME_CHANNEL_LEAVE_SEND_0007": "0",
         "USDOF_GAME_CHANNEL_LEAVE_0007_MODE": "codec",
         "USDOF_GAME_CHANNEL_LEAVE_0007_FLAG": "1",
-        "USDOF_GAME_CHANNEL_LEAVE_SEND_SUCCESS_ACK": "0",
+        "USDOF_GAME_CHANNEL_LEAVE_SEND_SUCCESS_ACK": "1",
         "USDOF_GAME_CHANNEL_LEAVE_SKIP_DUP_EARLY_ACK": "0",
         "USDOF_GAME_CHANNEL_LEAVE_SEND_0244": "0",
         "USDOF_GAME_CHANNEL_MOVE_0323_MODE": "codec",
@@ -292,14 +292,11 @@ def standard_local_flow_env() -> dict[str, str]:
         "USDOF_GAME_REPLY_QUEST_TRIGGER_LIST_0123": "0",
         # 空 0164 默认 OFF（START_MAP / finish 仅 non-empty）
         "USDOF_GAME_REPLY_FINISH_QUEST_CLEAR_0164": "0",
-        # 容器默认满展（2026-07-20 IDA + PVF）：
-        #   背包 Main list_param16=16（Stage3 UI 档2；56 会闪退）
-        #   个人金库 list2=200（用户确认基线；S4 券档仅到 152，本地直接满档）
-        #   账号金库 selection_key=80（PVF accountcargo.etc 顶档）
-        # 账号金库 PVF min_level=60 本地屏蔽（min_level=1）
-        "USDOF_GAME_INVENTORY_MAIN_LIST_PARAM": "16",
-        "USDOF_GAME_INVENTORY_PERSONAL_CARGO_LIST_PARAM": "200",
-        "USDOF_GAME_ACCOUNT_CARGO_SELECTION_KEY": "80",
+        # 新号物品栏 0 档、个人金库 8 格、账号金库未开通。
+        # 已有档位保留，首次付费开通账号金库时单独验证 60 级门槛。
+        "USDOF_GAME_INVENTORY_MAIN_LIST_PARAM": "0",
+        "USDOF_GAME_INVENTORY_PERSONAL_CARGO_LIST_PARAM": "8",
+        "USDOF_GAME_ACCOUNT_CARGO_SELECTION_KEY": "0",
         "USDOF_GAME_ACCOUNT_CARGO_MIN_LEVEL": "1",
         "USDOF_GAME_INVENTORY_ALLOW_EXPAND": "1",
         # 消耗品入包：优先角色快捷栏 3..8，再背包 65..120；背包满仍可进快捷空槽

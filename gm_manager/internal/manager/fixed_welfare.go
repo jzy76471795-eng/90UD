@@ -44,8 +44,17 @@ func (s *Service) runFixedWelfare(ctx context.Context, rule jobRule, now time.Ti
 	minute := local.Format("15:04")
 	period := local.Format("2006-01-02 15:04")
 	if rule.value["enabled"] == true && snap != nil && snap.Complete && local.Second() < 5 && strings.Contains(","+times+",", ","+minute+",") {
-		err := s.store.transaction(ctx, func(tx *sql.Tx) error {
-			result, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO manager_welfare_slots(period,reward) SELECT ?,? WHERE EXISTS (SELECT 1 FROM manager_job_rules WHERE section=? AND revision=?)", period, jsonText(rule.value["reward"]), rule.section, rule.revision)
+		err := s.gameDataTransaction(ctx, func(tx *sql.Tx) error {
+			slotQuery := "INSERT OR IGNORE INTO manager_welfare_slots(period,reward) SELECT ?,? WHERE EXISTS (SELECT 1 FROM manager_job_rules WHERE section=? AND revision=?)"
+			slotArgs := []any{period, jsonText(rule.value["reward"]), rule.section, rule.revision}
+			queueQuery := "INSERT OR IGNORE INTO manager_welfare_queue(period,character_id,account_id) SELECT ?,character_id,account_id FROM characters WHERE character_id=? AND account_id=? AND delete_flag=0"
+			mysql := s.config.usesMySQL()
+			if mysql {
+				slotQuery = "INSERT INTO manager_welfare_slots(period,reward) SELECT ?,? WHERE EXISTS (SELECT 1 FROM manager_job_rules WHERE section=? AND revision=?) AND NOT EXISTS (SELECT 1 FROM manager_welfare_slots WHERE period=?)"
+				slotArgs = append(slotArgs, period)
+				queueQuery = "INSERT INTO manager_welfare_queue(period,character_id,account_id) SELECT ?,character_id,account_id FROM characters WHERE character_id=? AND account_id=? AND delete_flag=0 AND NOT EXISTS (SELECT 1 FROM manager_welfare_queue WHERE period=? AND character_id=?)"
+			}
+			result, e := tx.ExecContext(ctx, slotQuery, slotArgs...)
 			if e != nil {
 				return e
 			}
@@ -57,7 +66,11 @@ func (s *Service) runFixedWelfare(ctx context.Context, rule jobRule, now time.Ti
 				if row.CharacterID <= 0 || row.AccountID <= 0 {
 					continue
 				}
-				_, e = tx.ExecContext(ctx, "INSERT OR IGNORE INTO manager_welfare_queue(period,character_id,account_id) SELECT ?,character_id,account_id FROM characters WHERE character_id=? AND account_id=? AND delete_flag=0", period, row.CharacterID, row.AccountID)
+				args := []any{period, row.CharacterID, row.AccountID}
+				if mysql {
+					args = append(args, period, row.CharacterID)
+				}
+				_, e = tx.ExecContext(ctx, queueQuery, args...)
 				if e != nil {
 					return e
 				}
@@ -69,7 +82,7 @@ func (s *Service) runFixedWelfare(ctx context.Context, rule jobRule, now time.Ti
 		}
 	}
 	// Frozen grants survive restarts and configuration edits.
-	return s.store.transaction(ctx, func(tx *sql.Tx) error {
+	return s.gameDataTransaction(ctx, func(tx *sql.Tx) error {
 		rows, e := tx.QueryContext(ctx, "SELECT q.period,q.character_id,q.account_id,s.reward FROM manager_welfare_queue q JOIN manager_welfare_slots s ON s.period=q.period ORDER BY q.period,q.character_id LIMIT 100")
 		if e != nil {
 			return e
@@ -98,7 +111,7 @@ func (s *Service) runFixedWelfare(ctx context.Context, rule jobRule, now time.Ti
 				return e
 			}
 			ref := fmt.Sprintf("job:welfare.online:%d:%s", g.target.character, g.period)
-			result, e := directReward(ctx, tx, g.target, reward, "GM定时福利", g.period, ref)
+			result, e := directReward(ctx, tx, g.target, reward, "GM定时福利", g.period, ref, s.config.usesMySQL())
 			if e != nil {
 				return e
 			}

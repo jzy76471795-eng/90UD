@@ -19,6 +19,7 @@ GUILD_MEMBER_LIST_SUCCESS = 0x01
 GUILD_MEMBER_LIST_FAILURE = 0x00
 GUILD_MEMBER_LIST_STRING_CAPACITY = 31
 GUILD_ALL_MEMBER_LIST_TRAILER = 0
+# S0/0046 uses the live Cain directory (region 0), not the PVF script block number.
 GUILD_INFO_SERVER_KEY = 1
 GUILD_INFO_DEFAULT_CHANNEL_ID = 1
 GUILD_INFO_BODY_LENGTH = 249
@@ -104,6 +105,7 @@ def build_guild_info_body(
     notice: bytes = b"",
     introduction: bytes = b"",
     guild_id: int = 0,
+    recipient_is_leader: bool = False,
     activity: GuildPanelActivity = GuildPanelActivity(),
     contribution: GuildContribution = GuildContribution(),
 ) -> bytes:
@@ -111,14 +113,15 @@ def build_guild_info_body(
 
     current_server_key = int(server_key)
     current_channel_id = int(channel_id)
-    if not 0 < current_server_key <= 0xFFFFFFFF:
+    if not 0 <= current_server_key <= 0xFFFFFFFF:
         raise ValueError("guild server key is outside u32")
-    if not 0 < current_channel_id <= 0xFFFFFFFF:
+    if not 0 <= current_channel_id <= 0xFFFFFFFF:
         raise ValueError("guild channel id is outside u32")
 
     name = guild_name.encode("utf-8")
     body = bytearray(_stream_bytes(name))
-    body += struct.pack("<BBHB", 0, 0, guild_id & 0xFFFF, 0)
+    # The client uses this byte to enable the channel settings control.
+    body += struct.pack("<BBHB", int(recipient_is_leader), 0, guild_id & 0xFFFF, 0)
     body += _stream_bytes(notice)
     body += struct.pack("<BBBBI", 0, 0, 0, activity.mark, 0)
     body += _stream_bytes(b"")
@@ -249,8 +252,9 @@ class GuildMemberList0043Service:
         self._guild_repository: Optional[GuildRepository] = None
 
     def _repository(self) -> GuildRepository:
-        if self._guild_repository is None:
-            self._guild_repository = GuildRepository(self.server._repo().db_path)
+        self._guild_repository = GuildRepository.for_character_repository(
+            self.server._repo(), self._guild_repository
+        )
         return self._guild_repository
 
     def _online_channels(self) -> dict[int, int]:
@@ -266,14 +270,21 @@ class GuildMemberList0043Service:
     def info_body(self, member_list: GuildMemberList, session: Any) -> bytes:
         repo = self._repository()
         guild_id = member_list.guild.guild_id
+        character_id = int(getattr(session, "selected_character_id", 0) or 0)
+        recipient_is_leader = any(
+            int(member.character_id) == character_id and member.member_role == 0
+            for member in member_list.members
+        )
+        activity = repo.panel_activity(guild_id, time())
         return build_guild_info_body(
-            channel_id=_session_channel_id(session),
+            channel_id=0,
             guild_name=member_list.guild.display_name,
             guild_id=guild_id,
+            recipient_is_leader=recipient_is_leader,
             notice=repo.get_guild_notice(guild_id),
             introduction=repo.get_guild_introduction(guild_id),
-            activity=repo.panel_activity(guild_id, time()),
-            contribution=repo.contribution_totals(guild_id, int(getattr(session, "selected_character_id", 0) or 0)),
+            activity=activity,
+            contribution=repo.contribution_totals(guild_id, character_id),
         )
 
     def _failure(

@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -45,12 +46,20 @@ def result_body(error=0, points=0, mails=0):
 def backend_redeem(server, account, character, code):
     db = Path(server._repo().db_path).resolve()
     root = Path(os.environ.get('USDOF_REPO_ROOT') or db.parents[2]).resolve()
-    path = root / 'gm_manager/go-manager.json'
+    path = Path(os.environ.get('USDOF_NATIVE_COUPON_CONFIG') or root / 'gm_manager/go-manager.json')
     if not path.is_file() or path.stat().st_size > 65536:
         raise RuntimeError('manager configuration unavailable')
     config = json.loads(path.read_text('utf-8-sig'))
     host, separator, port = str(config.get('listen', '')).rpartition(':')
-    if not separator or host not in ('127.0.0.1', 'localhost', '0.0.0.0') or not port.isdecimal() or not 1 <= int(port) <= 65535:
+    if host in ('localhost', '0.0.0.0'):
+        host = '127.0.0.1'
+    if not separator or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise RuntimeError('unsupported local manager listener')
+    try:
+        listen_ip = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        raise RuntimeError('unsupported local manager listener') from None
+    if not listen_ip.is_loopback:
         raise RuntimeError('unsupported local manager listener')
     token = config.get('token')
     if not isinstance(token, str) or len(token) < 32:
@@ -64,14 +73,14 @@ def backend_redeem(server, account, character, code):
         context = ssl.create_default_context(cadata=pem)
         # The fixed loopback address is pinned to this exact configured leaf.
         context.check_hostname = False
-        connection = http.client.HTTPSConnection('127.0.0.1', int(port), timeout=6, context=context)
+        connection = http.client.HTTPSConnection(host, int(port), timeout=6, context=context)
         connection.connect()
         expected = ssl.PEM_cert_to_DER_cert(pem)
         if hashlib.sha256(connection.sock.getpeercert(binary_form=True)).digest() != hashlib.sha256(expected).digest():
             connection.close()
             raise RuntimeError('manager TLS identity mismatch')
     else:
-        connection = http.client.HTTPConnection('127.0.0.1', int(port), timeout=6)
+        connection = http.client.HTTPConnection(host, int(port), timeout=6)
     try:
         payload = json.dumps(dict(account_id=account, character_id=character, code=code)).encode('utf-8')
         connection.request('POST', '/manage/v1/native/coupon', body=payload, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
@@ -120,6 +129,9 @@ def handle(server, body, *, session=None, redeem=None):
         if type(deliveries) is not int or not 0 <= deliveries <= 100:
             raise ValueError('invalid Coupon delivery summary')
         packets = [emit(1, 0x0497, result_body(points=points, mails=deliveries))]
+        if result.get('adventureAdvanced') is True:
+            from game.native_chat import system_notice
+            packets.append(system_notice(server, '本赛季高级探险家资格已激活。重新打开探险记即可查看。'))
     except Exception as exc:
         # Never record the private configuration, token, input code or raw HTTP
         # exception text. No local fallback award is permitted.

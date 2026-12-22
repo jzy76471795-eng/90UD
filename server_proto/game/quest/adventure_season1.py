@@ -1,5 +1,8 @@
 """Apply the supplied CN adventure configuration to authenticated game events."""
 from bisect import bisect_right
+from collections import Counter
+from dataclasses import dataclass, field
+from threading import RLock
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from hashlib import sha256
@@ -14,11 +17,13 @@ from game.native_mailbox import identity, metadata, store_for
 from game.quest.adventure_cn_advanced_data import ADVANCED_REWARD_DEFINITIONS, ADVANCED_REWARDS
 from game.quest.adventure_cn_data import (
     BASIC_REWARD_DEFINITIONS, BASIC_REWARDS, CONFIG_SHA256, DAILY, DAILY_ADVANCED_RATIO,
-    LEVEL_XP, MISSIONS, RIFT_DUNGEON_ID, SEASON, WEEKLY,
+    LEVEL_XP, MISSIONS as ORIGINAL_MISSIONS, RIFT_DUNGEON_ID, SEASON, WEEKLY,
 )
+from game.quest.adventure_reward_items import CERA_AMOUNT, CERA_COUPON
 
 
 START_ENV = "USDOF_GAME_ADVENTURE_CN_START"
+TASK_RULES_START_ENV = "USDOF_GAME_ADVENTURE_TASK_RULES_START"
 ADVANCED_CERTIFICATE_ID = 490705043
 ADVANCED_PACKAGE_ID = 490705044
 ADVANCED_SHOP_IDS = frozenset((ADVANCED_CERTIFICATE_ID, ADVANCED_PACKAGE_ID))
@@ -28,6 +33,47 @@ SEASON_SECONDS = len(DAILY) * DAY_SECONDS
 TOTALS = tuple(accumulate(LEVEL_XP[:-1]))
 MAX_LEVEL = len(LEVEL_XP)
 DELUXE_LEVEL = 40
+
+# Item IDs and normal dungeon IDs are registered in the current 90US PVF.
+MATERIAL_PICKUP_EVENTS = {
+    3341: "pick_up_magtonium",
+    10158700: "pick_up_terranium",
+    10099829: "pick_up_data_chip",
+}
+ENERGY_CENTER_DUNGEONS = frozenset(range(101, 105))
+METRO_CENTER_DUNGEONS = frozenset(range(310, 316))
+TASK_RULE_MISSIONS = {
+    71: ("通关能源中心副本", 5, 100, 46, -1),
+    72: ("通关地轨中心副本", 5, 100, 47, -1),
+    73: ("分解装备", 20, 100, 17, -1),
+    74: ("出售装备", 20, 100, 48, -1),
+    75: ("拾取魔刹石", 50, 100, 49, 3341),
+    76: ("拾取时空石", 50, 100, 49, 10158700),
+    77: ("拾取数据芯片", 20, 100, 49, 10099829),
+    78: ("通关绝望之塔", 5, 1000, 7, -1),
+    79: ("通关悲叹之塔", 5, 1000, 45, -1),
+    80: ("不使用增幅券成功增幅装备", 5, 1000, 50, -1),
+    81: ("不使用强化券成功强化装备", 5, 1000, 51, -1),
+    82: ("装备附魔", 5, 1000, 27, -1),
+    83: ("通关安图恩团本", 80, 1600, 52, -1),
+    84: ("不使用增幅券达成增幅+10", 2, 1600, 53, 10),
+}
+MISSIONS = ORIGINAL_MISSIONS | TASK_RULE_MISSIONS
+TASK_RULE_BONUS_DAILY = (75, 76, 77)
+TASK_RULE_DAILY = (71, 72, 73, 74, *TASK_RULE_BONUS_DAILY)
+TASK_RULE_WEEKLY = (78, 79, 80, 81, 82)
+TASK_RULE_SEASON = (51, 83, 59, 53, 60, 70, 61, 62, 63, 84, 65, 66, 67, 68, 69, 56, 54, 55)
+TASK_RULE_SEASON_TARGETS = {53: 20, 56: 40}
+TASK_RULE_SEASON_NAMES = {
+    54: "完成每日任务",
+    55: "完成每周任务",
+    56: "登录游戏",
+    59: "通关卢克团本",
+    66: "合成获得华丽的徽章",
+    67: "合成获得灿烂的徽章",
+}
+PRIOR_SEASON_CREDIT = {84: 64}
+
 SPECIAL_DUNGEON_CLEAR_EVENTS = {
     RIFT_DUNGEON_ID: "magic_rift_clear",
     5097: "aiken_clear",  # 艾肯 - 遗落的神殿 in both paired PVFs
@@ -44,6 +90,16 @@ EVENTS = {
     "login_day": (30, -1),
     "enter_guild_hall": (10, 8),
     "visit_cash_shop": (11, -1),
+    "energy_center_clear": (46, -1),
+    "metro_center_clear": (47, -1),
+    "sell_equipment": (48, -1),
+    "pick_up_magtonium": (49, 3341),
+    "pick_up_terranium": (49, 10158700),
+    "pick_up_data_chip": (49, 10099829),
+    "amp_success": (50, -1),
+    "enhance_success": (51, -1),
+    "anton_raid_clear": (52, -1),
+    "amp_10": (53, 10),
     "guild_contribution_earned": (9, -1),
     "daily_completed": (36, 0),
     "weekly_completed": (36, 1),
@@ -69,6 +125,7 @@ EVENTS = {
     "dimensional_rift_clear": (44, -1),
     "raid_clear": (32, -1),
     "luke_raid_clear": (34, -1),
+    "imperial_arena_clear": (35, -1),
     "brave_crystals_earned": (26, -1),
     "glory_crystals_earned": (29, -1),
     "jonathan_refined_terranium_spent": (28, 10158964),
@@ -83,22 +140,23 @@ EVENTS = {
 WIRED = frozenset(EVENTS.values())
 AVATAR_EVENTS = frozenset(("avatar_combine", "avatar_disassemble"))
 SETTLED_GAME_ACTIONS = frozenset((
-    "expedition_start", "quest_complete", "equipment_repair", "disjoint_equipment", "fatigue_spent", "enchant_equipment",
+    "expedition_start", "quest_complete", "equipment_repair", "disjoint_equipment",
+    "sell_equipment", "fatigue_spent", "enchant_equipment",
     "glory_crystals_earned", "jonathan_refined_terranium_spent", "monster_card_compound", "monster_card_upgrade", "raid_fate_spent", "npc_gift",
 ))
 EMBLEM_UPGRADES = {(1, 2): "splendid_emblem", (2, 3): "brilliant_emblem"}
 
 
 @lru_cache(maxsize=8)
-def _parse_start(value: str) -> int | None:
+def _parse_start(value: str, label: str = START_ENV) -> int | None:
     if not value:
         return None
     moment = datetime.fromisoformat(value)
     if moment.utcoffset() is None:
-        raise ValueError(f"{START_ENV} must include a UTC offset")
+        raise ValueError(f"{label} must include a UTC offset")
     local = moment.astimezone(CHINA_TIME)
     if (local.hour, local.minute, local.second, local.microsecond) != (6, 0, 0, 0):
-        raise ValueError(f"{START_ENV} must start at 06:00 in China")
+        raise ValueError(f"{label} must start at 06:00 in China")
     return int(moment.timestamp())
 
 
@@ -114,18 +172,49 @@ def _optional_start(now: float) -> int | None:
         return None
 
 
+def _task_rules_start() -> int | None:
+    return _parse_start(os.environ.get(TASK_RULES_START_ENV, "").strip(), TASK_RULES_START_ENV)
+
+
 def _rotation(start: int, now: float):
     day = int((now - start) // DAY_SECONDS)
     first_thursday = (3 - datetime.fromtimestamp(start, CHINA_TIME).weekday()) % 7 or 7
     week = 0 if day < first_thursday else 1 + (day - first_thursday) // 7
-    return {
-        "daily": (day, DAILY[day]),
-        "weekly": (week, WEEKLY[week] if week < len(WEEKLY) else ()),
-        "season": (0, SEASON),
-    }
+    day_start = start + day * DAY_SECONDS
+    week_start = start if week == 0 else start + (first_thursday + (week - 1) * 7) * DAY_SECONDS
+    cutover = _task_rules_start()
+    daily, weekly, seasonal = DAILY[day], WEEKLY[week] if week < len(WEEKLY) else (), SEASON
+    if cutover is not None:
+        # Keep the assignments for a period already underway at the cutover.
+        if day_start >= cutover:
+            daily = TASK_RULE_DAILY
+        if week_start >= cutover:
+            weekly = TASK_RULE_WEEKLY
+        if now >= cutover:
+            seasonal = TASK_RULE_SEASON
+    return {"daily": (day, daily), "weekly": (week, weekly), "season": (0, seasonal)}
+
+
+def _daily_bonus_missions(codes):
+    """Retain the original XP awards after opening all dailies to basic accounts."""
+    if codes == TASK_RULE_DAILY:
+        return TASK_RULE_BONUS_DAILY
+    return codes[3:4]
+
+
+def _mission(code, now):
+    name, target, xp, kind, qualifier = MISSIONS[code]
+    if code in TASK_RULE_SEASON_TARGETS or code in TASK_RULE_SEASON_NAMES:
+        start = _task_rules_start()
+        if start is not None and now >= start:
+            name = TASK_RULE_SEASON_NAMES.get(code, name)
+            target = TASK_RULE_SEASON_TARGETS.get(code, target)
+    return name, target, xp, kind, qualifier
 
 
 def _ensure_schema(conn) -> None:
+    if getattr(conn, "dialect", None) == "mysql":
+        return
     conn.execute(
         """CREATE TABLE IF NOT EXISTS adventure_cn_events (
            activity_start INTEGER NOT NULL,
@@ -191,24 +280,8 @@ def _certificate_stock(conn, start: int, account_id: int, now: float) -> int:
 
 
 def cash_shop_certificate_stock(server, session, *, now: float | None = None) -> int:
-    now = time() if now is None else now
-    start = _optional_start(now)
-    if start is None:
-        return 0
-    with server._repo().open() as conn:
-        conn.execute("BEGIN")
-        identity(server, session, conn)
-        existing = {row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-            "('adventure_cn_advanced_entitlements','adventure_cn_deluxe_xp','adventure_cn_mission_receipts')"
-        )}
-        if len(existing) == 3:
-            return _certificate_stock(conn, start, session.account_id, now)
-    # Old saves can predate the deluxe XP table. Migrate once before computing eligibility.
-    with server._repo().inventory_transaction_scope() as conn:
-        identity(server, session, conn)
-        _ensure_schema(conn)
-        return _certificate_stock(conn, start, session.account_id, now)
+    """The launcher uses zero stock for the retired CERA offers."""
+    return 0
 
 
 def record_advanced_certificate_purchase(
@@ -217,7 +290,14 @@ def record_advanced_certificate_purchase(
     _ensure_schema(conn)
     scope = (start, account_id)
     stock = _certificate_stock(conn, start, account_id, now)
+    mysql = getattr(conn, "dialect", None) == "mysql"
     if item_id == ADVANCED_CERTIFICATE_ID and stock & 1:
+        if mysql:
+            return conn.execute(
+                "INSERT INTO adventure_cn_advanced_entitlements "
+                "(activity_start, account_id, commodity_id, purchased_at) VALUES (?,?,?,?)",
+                (*scope, item_id, now),
+            ).rowcount == 1
         return conn.execute(
             """INSERT INTO adventure_cn_advanced_entitlements
                (activity_start, account_id, commodity_id, purchased_at) VALUES (?,?,?,?)
@@ -227,13 +307,26 @@ def record_advanced_certificate_purchase(
     if item_id != ADVANCED_PACKAGE_ID or not stock & 2:
         return False
     xp, _ = _xp_and_level(conn, start, account_id)
-    changed = conn.execute(
-        """INSERT INTO adventure_cn_advanced_entitlements
-           (activity_start, account_id, commodity_id, purchased_at) VALUES (?,?,?,?)
-           ON CONFLICT(activity_start, account_id) DO UPDATE SET commodity_id=excluded.commodity_id
-           WHERE commodity_id=? AND purchased_at>=? AND purchased_at<=?""",
-        (*scope, item_id, now, ADVANCED_CERTIFICATE_ID, start, now),
-    ).rowcount
+    if mysql and stock & 1:
+        changed = conn.execute(
+            "INSERT INTO adventure_cn_advanced_entitlements "
+            "(activity_start, account_id, commodity_id, purchased_at) VALUES (?,?,?,?)",
+            (*scope, item_id, now),
+        ).rowcount
+    elif mysql:
+        changed = conn.execute(
+            "UPDATE adventure_cn_advanced_entitlements SET commodity_id=? WHERE activity_start=? AND account_id=? "
+            "AND commodity_id=? AND purchased_at>=? AND purchased_at<=?",
+            (item_id, *scope, ADVANCED_CERTIFICATE_ID, start, now),
+        ).rowcount
+    else:
+        changed = conn.execute(
+            """INSERT INTO adventure_cn_advanced_entitlements
+               (activity_start, account_id, commodity_id, purchased_at) VALUES (?,?,?,?)
+               ON CONFLICT(activity_start, account_id) DO UPDATE SET commodity_id=excluded.commodity_id
+               WHERE commodity_id=? AND purchased_at>=? AND purchased_at<=?""",
+            (*scope, item_id, now, ADVANCED_CERTIFICATE_ID, start, now),
+        ).rowcount
     if not changed:
         return False
     conn.execute(
@@ -253,18 +346,26 @@ def _record(conn, start: int, now: float, account_id: int, event: str, event_key
     signature = EVENTS[event]
     matched = False
     _ensure_schema(conn)
+    mysql = getattr(conn, "dialect", None) == "mysql"
     for period, (bucket, codes) in _rotation(start, now).items():
-        # The fourth daily slot requires the donor's advanced entitlement.
-        if period == "daily" and not _advanced_entitled(conn, start, account_id, now):
-            codes = codes[:3]
         for code in codes:
-            _, target, _, kind, qualifier = MISSIONS[code]
+            _, target, _, kind, qualifier = _mission(code, now)
             if (kind, qualifier) != signature:
                 continue
             scope = (start, account_id, period, bucket, code)
-            count = min(amount, target - _count(conn, scope))
+            before = _count(conn, scope)
+            count = min(amount, target - before)
             if count > 0:
                 keys = (event_key,) if amount == 1 else (f"{event_key}:{i}" for i in range(count))
+                if mysql:
+                    conn.executemany(
+                        """INSERT INTO adventure_cn_events
+                           (activity_start, account_id, period, bucket, mission_id, event_key) VALUES (?,?,?,?,?,?)
+                           ON DUPLICATE KEY UPDATE event_key=adventure_cn_events.event_key""",
+                        [(*scope, key) for key in keys],
+                    )
+                    matched = matched or _count(conn, scope) > before
+                    continue
                 inserted = conn.executemany(
                     """INSERT INTO adventure_cn_events VALUES (?,?,?,?,?,?)
                        ON CONFLICT(activity_start, account_id, period, bucket, mission_id, event_key) DO NOTHING""",
@@ -361,14 +462,92 @@ def record_quick_standing(server, session, *, now: float | None = None) -> bool:
         return _record(conn, start, now, session.account_id, "quick_standing_used", run_id)
 
 
+@dataclass
+class _CastMaterialState:
+    lock: RLock = field(default_factory=RLock)
+    scope: tuple = ()
+    receipts: dict = field(default_factory=dict)
+
+    def enter_room(self, session, run):
+        scope = (run[0], session.account_id, session.selected_character_id, session.dungeon_maze_index,
+                 session.dungeon_cell_x, session.dungeon_cell_y, session.dungeon_map_index)
+        if self.scope != scope:
+            self.scope = scope
+            self.receipts.clear()
+
+    def preceding_payments(self, sequence, cost):
+        """Only consecutive action-2 receipts whose exact sum pays this cast."""
+        remaining = cost
+        ok = True
+        cursor = (sequence - 1) & 0xFFFF
+        while cursor in self.receipts:
+            count, paid, _, _ = self.receipts[cursor]
+            remaining -= count
+            if remaining < 0:
+                break
+            ok = ok and paid
+            if remaining == 0:
+                return ok
+            cursor = (cursor - 1) & 0xFFFF
+        return None
+
+
+def _cast_material_state(session):
+    state = getattr(session, "adventure_cast_materials", None)
+    if state is None:
+        # Session state belongs to one game connection, including its replays.
+        state = vars(session).setdefault("adventure_cast_materials", _CastMaterialState())
+    return state
+
+
+def _current_cube_count(repo, aid):
+    return next((row["stack_count"] for row in repo.list_cube_fragments(aid)
+                 if row["item_template_id"] == 3037), 0)
+
+
+def debit_reported_skill_material(server, session, aid, count, sequence):
+    """The client's explicit action-2 debit remains authoritative on its own."""
+    repo = server._repo()
+    run = _active_skill_run(session, time())
+    if run is None or session.account_id != aid or not 0 <= sequence <= 0xFFFF:
+        return repo.consume_cube_fragment(aid, 3037, count)
+
+    state = _cast_material_state(session)
+    with state.lock:
+        state.enter_room(session, run)
+        previous = state.receipts.get(sequence)
+        if previous and previous[0] == count:
+            _, paid, note, stock = previous
+            return paid, "repeat " + note, dict(stock, remaining=_current_cube_count(repo, aid))
+        if previous:
+            return False, "conflicting_material_sequence", {
+                "item_template_id": 3037, "slot_index": 358, "removed": 0,
+                "remaining": _current_cube_count(repo, aid),
+            }
+        with repo.inventory_transaction_scope():
+            paid, note, stock = repo.consume_cube_fragment(aid, 3037, count)
+        if len(state.receipts) >= 256:
+            del state.receipts[next(iter(state.receipts))]
+        state.receipts[sequence] = (count, paid, note, dict(stock))
+        return paid, note, stock
+
+
 def settle_colorless_skill(server, session, skill_id: int, sequence: int, *, now: float | None = None):
-    """Debit the real cube balance and credit the cast in one transaction."""
-    from game.chain_loader import load_chain
+    """Settle each confirmed cast against its explicit debit or its fallback charge."""
 
     now = time() if now is None else now
     run = _active_skill_run(session, now)
     if run is None or not 0 <= sequence <= 0xFFFF:
         return None
+    state = _cast_material_state(session)
+    with state.lock:
+        state.enter_room(session, run)
+        return _settle_reported_cast(server, session, skill_id, sequence, now, run, state)
+
+
+def _settle_reported_cast(server, session, skill_id, sequence, now, run, state):
+    from game.chain_loader import load_chain
+
     run_id, _, start, _, _ = run
     last = getattr(session, "adventure_colorless_sequence", None)
     if last and last[0] == run_id and not 0 < ((sequence - last[1]) & 0xFFFF) < 0x8000:
@@ -389,7 +568,14 @@ def settle_colorless_skill(server, session, skill_id: int, sequence: int, *, now
                    for value in repo.load_character_skills(cid)):
             return None
 
-        consumed, _, stock = repo.consume_cube_fragment(session.account_id, 3037, skill.colorless_cube_cost)
+        cost = skill.colorless_cube_cost
+        prepaid = state.preceding_payments(sequence, cost)
+        if prepaid is None:
+            consumed, _, stock = repo.consume_cube_fragment(session.account_id, 3037, cost)
+        else:
+            consumed = prepaid
+            stock = {"slot_index": 358, "removed": 0, "remaining": _current_cube_count(repo, session.account_id),
+                     "prepaid": cost if prepaid else 0}
         if consumed:
             _record(conn, start, now, session.account_id, "colorless_skill_used", f"{run_id}:{sequence}")
     session.adventure_colorless_sequence = (run_id, sequence)
@@ -441,17 +627,35 @@ def record_clear(
     s_rank_party_run_id: str | None = None,
 ) -> bool:
     now = time() if now is None else now
-    run = _current_run(session, now, include_rank_only=s_rank_cleared)
+    run = _current_run(session, now, include_rank_only=bool(s_rank_party_run_id))
     if run is None or session.dungeon_clear_phase != 1:
         return False
     run_id, dungeon_id, start, recommended, revived = run
     with server._repo().inventory_transaction_scope() as conn:
         cid = identity(server, session, conn)
+        region_event = None
+        if dungeon_id in ENERGY_CENTER_DUNGEONS:
+            region_event = "energy_center_clear"
+        elif dungeon_id in METRO_CENTER_DUNGEONS:
+            region_event = "metro_center_clear"
         if getattr(session, "adventure_season1_rank_only", False):
-            return bool(s_rank_party_run_id and _record(
-                conn, start, now, session.account_id, "s_rank_clear", s_rank_party_run_id,
-            ))
-        eligible = []
+            if not s_rank_party_run_id:
+                return False
+            actions = []
+            if recommended:
+                actions.append("recommended_clear")
+            if s_rank_cleared:
+                actions.append("s_rank_clear")
+            if region_event:
+                actions.append(region_event)
+            if dungeon_id == RIFT_DUNGEON_ID:
+                actions.append("magic_rift_clear")
+            recorded = [
+                _record(conn, start, now, session.account_id, event, s_rank_party_run_id)
+                for event in actions
+            ]
+            return any(recorded)
+        eligible = [region_event] if region_event else []
         contribution_recorded = False
         if recommended:
             eligible.append("recommended_clear")
@@ -484,6 +688,15 @@ def record_raid_clear(conn, account_id: int, family: str, instance_id: str, comp
     _record(conn, start, completed_at, account_id, "raid_clear", instance_id)
     if family == "luke":
         _record(conn, start, completed_at, account_id, "luke_raid_clear", instance_id)
+    elif family == "anton":
+        _record(conn, start, completed_at, account_id, "anton_raid_clear", instance_id)
+
+
+def record_arena_victory(conn, account_id: int, run_id: str, completed_at: float) -> bool:
+    start = _optional_start(completed_at)
+    if start is None or not conn.in_transaction:
+        return False
+    return _record(conn, start, completed_at, account_id, "imperial_arena_clear", run_id)
 
 
 def record_raid_fate_award(conn, account_id: int, reward_key: str, amount: int, *, now: float | None = None) -> bool:
@@ -512,9 +725,13 @@ def record_emblem_compound(conn, account_id: int, source_grade: int, result_grad
         return
     operation = uuid4().hex
     _record(conn, start, now, account_id, "emblem_combine", operation)
-    for grade in set(result_grades):
-        objective = EMBLEM_UPGRADES.get((source_grade, grade))
-        if objective is not None:
+    counts = Counter(result_grades)
+    cutover = _task_rules_start()
+    for grade, objective in ((2, "splendid_emblem"), (3, "brilliant_emblem")):
+        if cutover is not None and now >= cutover:
+            if counts[grade]:
+                _record(conn, start, now, account_id, objective, operation, amount=counts[grade])
+        elif counts[grade] and EMBLEM_UPGRADES.get((source_grade, grade)) == objective:
             _record(conn, start, now, account_id, objective, operation)
 
 
@@ -525,10 +742,20 @@ def record_equipment_upgrade(conn, account_id: int, *, amplified: bool, successf
         return
     operation = uuid4().hex
     _record(conn, start, now, account_id, "amp_attempt" if amplified else "enhance_attempt", operation)
+    if successful_level <= 0:
+        return
+    _record(conn, start, now, account_id, "amp_success" if amplified else "enhance_success", operation)
     if amplified and successful_level == 7:
         _record(conn, start, now, account_id, "amp_7", operation)
-    elif not amplified and successful_level == 10:
-        _record(conn, start, now, account_id, "enhance_10", operation)
+    elif successful_level == 10:
+        _record(conn, start, now, account_id, "amp_10" if amplified else "enhance_10", operation)
+
+
+def record_material_pickup(conn, account_id, item_id, delivered):
+    now = time()
+    start = _optional_start(now)
+    if start is not None and delivered > 0:
+        _record(conn, start, now, account_id, MATERIAL_PICKUP_EVENTS[item_id], uuid4().hex, amount=delivered)
 
 
 def record_game_actions(conn, account_id: int, objective: str, keys, *, now: float | None = None) -> None:
@@ -547,16 +774,25 @@ def record_brave_crystals(conn, account_id: int, checkpoint: int, earned: int, *
     start = _optional_start(now)
     if start is None or not conn.in_transaction:
         return
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS adventure_cn_brave_baselines (
-           activity_start INTEGER NOT NULL,
-           account_id INTEGER NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
-           PRIMARY KEY(activity_start, account_id))"""
-    )
-    first_observation = conn.execute(
-        "INSERT INTO adventure_cn_brave_baselines VALUES (?,?) ON CONFLICT DO NOTHING",
-        (start, account_id),
-    ).rowcount == 1
+    if getattr(conn, "dialect", None) == "mysql":
+        first_observation = conn.execute(
+            "SELECT 1 FROM adventure_cn_brave_baselines WHERE activity_start=? AND account_id=?",
+            (start, account_id),
+        ).fetchone() is None
+        if first_observation:
+            conn.execute("INSERT INTO adventure_cn_brave_baselines (activity_start,account_id) VALUES (?,?)",
+                         (start, account_id))
+    else:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS adventure_cn_brave_baselines (
+               activity_start INTEGER NOT NULL,
+               account_id INTEGER NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+               PRIMARY KEY(activity_start, account_id))"""
+        )
+        first_observation = conn.execute(
+            "INSERT INTO adventure_cn_brave_baselines VALUES (?,?) ON CONFLICT DO NOTHING",
+            (start, account_id),
+        ).rowcount == 1
     if earned > 0 and not first_observation:
         _record(conn, start, now, account_id, "brave_crystals_earned", str(checkpoint))
 
@@ -571,26 +807,39 @@ def complete_mission(server, session, period: str, bucket: int, mission_id: int,
     rotation = _rotation(start, now).get(period)
     if rotation is None or rotation[0] != bucket or mission_id not in rotation[1]:
         raise ValueError("探险记任务已刷新，请重新打开。")
-    advanced = period == "daily" and mission_id == rotation[1][3]
-    _, target, xp, kind, qualifier = MISSIONS[mission_id]
+    _, target, xp, kind, qualifier = _mission(mission_id, now)
     if (kind, qualifier) not in WIRED:
         raise ValueError("该探险记任务尚未接入。")
+    if period == "daily" and mission_id in _daily_bonus_missions(rotation[1]):
+        xp *= DAILY_ADVANCED_RATIO
     with server._repo().inventory_transaction_scope() as conn:
         identity(server, session, conn)
         _ensure_schema(conn)
         aid = session.account_id
-        if advanced:
-            if not _advanced_entitled(conn, start, aid, now):
-                raise ValueError("该任务需要高级探险家资格。")
-            xp *= DAILY_ADVANCED_RATIO
         scope = (start, aid, period, bucket, mission_id)
+        prior = PRIOR_SEASON_CREDIT.get(mission_id) if period == "season" else None
+        if prior is not None and conn.execute(
+            "SELECT 1 FROM adventure_cn_mission_receipts "
+            "WHERE activity_start=? AND account_id=? AND period=? AND bucket=? AND mission_id=?",
+            (*scope[:4], prior),
+        ).fetchone():
+            return False
         if _count(conn, scope) < target:
             raise ValueError("探险记任务进度尚未达标。")
-        added = conn.execute(
-            """INSERT INTO adventure_cn_mission_receipts VALUES (?,?,?,?,?,?)
-               ON CONFLICT(activity_start, account_id, period, bucket, mission_id) DO NOTHING""",
-            (*scope, xp),
-        ).rowcount == 1
+        if getattr(conn, "dialect", None) == "mysql":
+            if conn.execute(
+                "SELECT 1 FROM adventure_cn_mission_receipts "
+                "WHERE activity_start=? AND account_id=? AND period=? AND bucket=? AND mission_id=?", scope,
+            ).fetchone() is not None:
+                return False
+            added = conn.execute("INSERT INTO adventure_cn_mission_receipts VALUES (?,?,?,?,?,?)",
+                                 (*scope, xp)).rowcount == 1
+        else:
+            added = conn.execute(
+                """INSERT INTO adventure_cn_mission_receipts VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(activity_start, account_id, period, bucket, mission_id) DO NOTHING""",
+                (*scope, xp),
+            ).rowcount == 1
         if added and period in ("daily", "weekly"):
             _record(conn, start, now, aid, f"{period}_completed", f"{bucket}:{mission_id}")
         return added
@@ -605,7 +854,7 @@ def _xp_and_level(conn, start: int, account_id: int) -> tuple[int, int]:
         "SELECT xp FROM adventure_cn_deluxe_xp WHERE activity_start=? AND account_id=?",
         (start, account_id),
     ).fetchone()
-    xp = min(TOTALS[-1], earned + (boost[0] if boost else 0))
+    xp = min(TOTALS[-1], int(earned) + (boost[0] if boost else 0))
     return xp, bisect_right(TOTALS, xp) + 1
 
 
@@ -630,17 +879,20 @@ def status(server, session, *, now: float | None = None) -> dict | None:
         missions = {}
         for period, (bucket, codes) in _rotation(start, now).items():
             rows = []
-            for index, code in enumerate(codes):
-                name, target, mission_xp, kind, qualifier = MISSIONS[code]
-                advanced = period == "daily" and index == 3
+            bonus_codes = _daily_bonus_missions(codes) if period == "daily" else ()
+            for code in codes:
+                name, target, mission_xp, kind, qualifier = _mission(code, now)
                 wired = (kind, qualifier) in WIRED
-                current = _count(conn, (*scope, period, bucket, code))
-                claimed = (period, bucket, code) in completed
+                current = min(target, _count(conn, (*scope, period, bucket, code)))
+                prior = PRIOR_SEASON_CREDIT.get(code) if period == "season" else None
+                claimed = (period, bucket, code) in completed or (period, bucket, prior) in completed
+                if claimed:
+                    current = target
                 rows.append({
                     "mission_id": code, "bucket": bucket, "name": name, "current": current, "target": target,
-                    "advanced": advanced, "wired": wired, "claimed": claimed,
-                    "xp": mission_xp * (DAILY_ADVANCED_RATIO if advanced else 1),
-                    "can_complete": wired and (entitled or not advanced) and not claimed and current >= target,
+                    "advanced": False, "wired": wired, "claimed": claimed,
+                    "xp": mission_xp * (DAILY_ADVANCED_RATIO if code in bonus_codes else 1),
+                    "can_complete": wired and not claimed and current >= target,
                 })
             missions[period] = rows
         claimed_levels = _claimed_levels(conn, start, aid)
@@ -713,7 +965,8 @@ def _claim_rewards(server, session, level: int | None, *, advanced=False, now: f
     store = store_for(server)
     table = "adventure_cn_advanced_receipts" if advanced else "adventure_cn_basic_receipts"
     grade = "高级" if advanced else "初级"
-    with server._repo().inventory_transaction_scope() as conn:
+    repo = server._repo()
+    with repo.inventory_transaction_scope() as conn:
         cid = identity(server, session, conn)
         aid = session.account_id
         _ensure_schema(conn)
@@ -724,24 +977,33 @@ def _claim_rewards(server, session, level: int | None, *, advanced=False, now: f
             raise ValueError("当前探险记等级不足。")
         previous = _claimed_levels(conn, start, aid, advanced=advanced)
         candidates = (level,) if level is not None else sorted(available_levels)
-        delivered = []
-        for reward_level in candidates:
-            if reward_level > current_level or reward_level in previous:
-                continue
-            mid = store.send_mail(
-                {"characterId": cid, "title": "阿拉德探险记", "body": f"Lv.{reward_level} {grade}探险家奖励。"}, conn,
-            )
-            if mid >= ITEM_ID_BASE:
-                raise ValueError("奖励邮件编号超出客户端范围。")
-            for position, (item_id, quantity) in enumerate(rewards[reward_level]):
-                attachment = conn.execute(
-                    "INSERT INTO gmkit_mail_items(mail_id,position,item_id,quantity,item_name) VALUES(?,?,?,?,?)",
-                    (mid, position, item_id, quantity, metadata(item_id).name),
-                ).lastrowid
-                if attachment >= ITEM_ID_BASE:
-                    raise ValueError("奖励附件编号超出客户端范围。")
+        delivered = [rank for rank in candidates if rank <= current_level and rank not in previous]
+        cera = CERA_AMOUNT * sum(
+            quantity for rank in delivered for item_id, quantity in rewards[rank] if item_id == CERA_COUPON
+        )
+        if cera:
+            credited, _reason, _balance = repo.grant_account_cera(aid, cera)
+            if not credited:
+                raise ValueError("账号点券余额已达上限，奖励尚未领取。")
+        for reward_level in delivered:
+            attachments = [(item, count) for item, count in rewards[reward_level] if item != CERA_COUPON]
+            # Point-only levels still need an account claim receipt, with no mail to collect.
+            mid = 0
+            if attachments:
+                mid = store.send_mail(
+                    {"characterId": cid, "title": "阿拉德探险记", "body": f"Lv.{reward_level} {grade}探险家奖励。"},
+                    conn,
+                )
+                if mid >= ITEM_ID_BASE:
+                    raise ValueError("奖励邮件编号超出客户端范围。")
+                for position, (item_id, quantity) in enumerate(attachments):
+                    attachment = conn.execute(
+                        "INSERT INTO gmkit_mail_items(mail_id,position,item_id,quantity,item_name) VALUES(?,?,?,?,?)",
+                        (mid, position, item_id, quantity, metadata(item_id).name),
+                    ).lastrowid
+                    if attachment >= ITEM_ID_BASE:
+                        raise ValueError("奖励附件编号超出客户端范围。")
             conn.execute(f"INSERT INTO {table} VALUES (?,?,?,?)", (start, aid, reward_level, mid))
-            delivered.append(reward_level)
         return delivered
 
 

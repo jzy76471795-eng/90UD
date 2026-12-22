@@ -17,10 +17,18 @@ class Userinfo0Projection:
 
 
 @dataclass(frozen=True)
+class Userinfo1EquipmentSection:
+    start: int
+    end: int
+    rows: tuple
+
+
+@dataclass(frozen=True)
 class Userinfo1Projection:
     character_id: int
     namespace: int
     logical_size: int
+    equipment_section: Userinfo1EquipmentSection | None = None
 
 
 @dataclass(frozen=True)
@@ -67,13 +75,17 @@ class _ProducedUserinfo1(bytes):
         raise AttributeError('immutable USERINFO1 producer projection')
 
 
-def _stamp_userinfo1(body, *, character_id):
+def _stamp_userinfo1(body, *, character_id, equipment_section=None):
     if (type(body) is not bytes or type(character_id) is not int
             or len(body) < 139 or body[:3] != b'\x01\x01\x00'
             or int.from_bytes(body[22:24], 'little') != character_id):
         raise ValueError('actual USERINFO1 projection does not match its model')
-    projection = Userinfo1Projection(character_id, body[3], len(body))
+    projection = Userinfo1Projection(character_id, body[3], len(body), equipment_section)
     return _ProducedUserinfo1(body, projection, _FACTORY)
+
+
+def userinfo1_projection(body):
+    return body._projection if type(body) is _ProducedUserinfo1 else None
 
 
 class _EncodedProfilePacket(bytes):

@@ -47,6 +47,7 @@ class _Scope:
     replaced_binding: object = None
     hatchery_source: object = None
     hatchery_reservation: object = None
+    hatchery_source_state: dict | None = None
 
 
 @dataclass
@@ -97,6 +98,13 @@ _RELEVANT = {
 }
 
 
+def _hatchery_session_field(name):
+    return name.startswith(('dungeon_', 'cur_dungeon_', 'another_arad_')) or name in {
+        'in_dungeon_run', 'in_dungeon_select', 'selected_dungeon_id', 'selected_difficulty',
+        'quest_connected', 'license_settlement', 'adventure_season1_run', 'weekly_attendance_run',
+    }
+
+
 class RaidTransportHooks:
     def __init__(self, battle, *, packet_key):
         if not callable(packet_key) or not hasattr(battle, "bridge"):
@@ -110,6 +118,23 @@ class RaidTransportHooks:
         self._rejected_entries = {}
         self._lock = RLock()
         self.bridge._shared_actor_resolver = self.resolve_shared_actor
+
+    def begin_hatchery_transition(self, session):
+        """End the source scene after destination validation and before its setup."""
+        with self._lock:
+            scope = self._scopes.get(id(session))
+            if scope is None or scope.hatchery_source is None:
+                return False
+            self.bridge._check(self.bridge._record(session, scope.hatchery_source))
+            scope.hatchery_source_state = {key: value for key, value in vars(session).items()
+                                           if _hatchery_session_field(key)}
+            session.in_dungeon_run = False
+            session.dungeon_finish_loading = False
+            session.dungeon_room_mons = []
+            session.dungeon_room_passive_objects = []
+            session.dungeon_drops = {}
+            session.dungeon_drop_meta = {}
+            return True
 
     def prepare_entry_plan(self, session, start, seed, difficulty, entry_option):
         """Inside real0010, before maze/seed/actor encoding can diverge."""
@@ -500,6 +525,7 @@ class RaidTransportHooks:
                         batch = self._retire(session, scope.hatchery_source, 'replaced_run', bridge_retired=True)
                         if batch:
                             self._queue_notification(session, batch)
+                        result = (packets, f'{_note}; hatchery_exit source=218 enter={dgn}')
                     else:
                         binding = self.bridge.bind_owned_entry(raid, session, ids, ticket=ticket)
                     source_ticket = scope.hatchery_source.ticket if scope.hatchery_source is not None else None
@@ -552,6 +578,13 @@ class RaidTransportHooks:
                     self._rejected_entries[id(session)] = (session, getattr(session, '_raid_selected_epoch', None))
                 return [], "raid_transport reject %s" % exc
             finally:
+                if (scope.hatchery_source_state is not None
+                        and self.bridge.current(session) is scope.hatchery_source):
+                    state = vars(session)
+                    for key in tuple(state):
+                        if _hatchery_session_field(key) and key not in scope.hatchery_source_state:
+                            del state[key]
+                    state.update(scope.hatchery_source_state)
                 self._scopes.pop(id(session), None)
                 if scope.hatchery_reservation is not None:
                     self.bridge.abandon_unused_hatchery_entry(scope.hatchery_reservation)

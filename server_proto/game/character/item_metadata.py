@@ -23,6 +23,9 @@ from pvf.nkpi_reader import PvfReader
 
 DEFAULT_ITEM_PVF = BASE_DIR / "data" / "pvf" / "USDOF_client_script_readable_20260705.pvf"
 
+# The 2018 catalog includes this action. The 90US workstation is unavailable.
+EPIC_PRODUCTION_PLUS_COUNT = "[epic production plus count]"
+
 # Main bag (list_type=0) physical slot bands.
 # Stage3 IDA sub_1B676B0 / sub_1B67800（2026-07-19）真值；S4 旧值仅作对照。
 # 快捷消耗栏（角色 HUD）：QuickSlotStart/End = 3..8
@@ -500,6 +503,9 @@ class ItemMetadata:
         return int(level) >= need
 
     def can_equip(self, *, job: int, level: int, equip_slot: int | None = None) -> tuple[bool, str]:
+        from game.content_blocking import is_unavailable_job_equipment
+        if is_unavailable_job_equipment(self.item_id):
+            return False, "profession_unavailable"
         if not self.is_equipment:
             return False, "not_equipment"
         if not self.is_job_allowed(int(job)):

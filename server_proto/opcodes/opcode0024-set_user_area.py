@@ -29,7 +29,9 @@ import struct
 from typing import Any
 
 from game.character.payloads import build_area_users, build_user_area
+from game.dungeon import day_of_dungeon
 from game.quest.adventure_season1 import record_guild_hall_entry
+from game.town_cera_rooms import resolve_login_spawn
 
 
 # Both PVFs map town 8 to guildagit.twn; the 90US file has areas 0–4.
@@ -120,8 +122,39 @@ class SetUserArea0024Service:
                 "chain_file=game/chains/opcode0024-set_user_area.py"
             )
 
+        previous_town = getattr(session, "cur_town_id", None)
+        return_town = getattr(session, "day_of_dungeon_return_town_id", None)
+        # The native exit-town action sends FF/FF, with the area-state hint
+        # carrying its source town. Recognize retries after leaving the ruins.
+        target_town, target_area = parsed["town_id"], parsed["area_id"]
+        from game.character.pvp_landing import DUEL_TOWN_ID, is_duel_landing_session
+        duel_town = is_duel_landing_session(session)
+        if duel_town and target_town != DUEL_TOWN_ID:
+            return [self.server._codec_response(1, 0x0024,
+                bytes((0, 0x15, target_town, target_area)))], "duel town transition denied"
+        if (target_town, target_area) == (0xFF, 0xFF) and (
+            day_of_dungeon.is_activity_area(previous_town, getattr(session, "cur_area_id", None))
+            or (return_town is not None and previous_town == return_town
+                and parsed["state_hint"] == day_of_dungeon.TOWN_ID)
+        ):
+            if getattr(session, "in_dungeon_run", False):
+                return [self.server._codec_response(1, 0x0024,
+                    bytes((0, 0x15, target_town, target_area)))], "day_of_dungeon return denied: in dungeon"
+            room = resolve_login_spawn(town_id=return_town)
+            parsed.update(
+                town_id=room.town_id,
+                area_id=room.area_id,
+                pos_x=room.pos_x,
+                pos_y=room.pos_y,
+                direction=room.direction,
+                area_state=room.area_state,
+            )
+            parse_note = (
+                f"day_of_dungeon return=previous; town={room.town_id} area={room.area_id} "
+                f"pos=({room.pos_x},{room.pos_y}) dir={room.direction} state={room.area_state}"
+            )
+
         from game.raid.lobby_bindings import guard_area
-        target_town, target_area = parsed['town_id'], parsed['area_id']
         parsed, raid_gate_note = guard_area(self.server, session, parsed)
         if raid_gate_note:
             parse_note = raid_gate_note
@@ -133,7 +166,15 @@ class SetUserArea0024Service:
             return [self.server._codec_response(1, 0x0024,
                 bytes((0, 0x15, target_town, target_area)))], parse_note
 
-        previous_town = getattr(session, "cur_town_id", None)
+        activity_town = parsed["town_id"] == day_of_dungeon.TOWN_ID
+        if activity_town:
+            reason = day_of_dungeon.town_denial(self.server._repo(), character_id, session, parsed["area_id"])
+            if reason:
+                return [self.server._codec_response(1, 0x0024,
+                    bytes((0, 0x15, target_town, target_area)))], f"day_of_dungeon town denied: {reason}"
+            if previous_town != day_of_dungeon.TOWN_ID:
+                session.day_of_dungeon_return_town_id = previous_town
+                parsed["pos_x"], parsed["pos_y"] = 810, 248
         if session is not None:
             # An accepted native area request rebuilds local actors even when
             # its town/area equals the previous scope. Movement (0023) does not.
@@ -152,7 +193,8 @@ class SetUserArea0024Service:
         waiting_position = is_raid_waiting_position(session, character_id)
         persist_note = "persist=skip"
         position_saved = False
-        if _env_bool("USDOF_GAME_SET_USER_AREA_PERSIST", True) and not waiting_position and not raid_gate_note:
+        if (_env_bool("USDOF_GAME_SET_USER_AREA_PERSIST", True)
+            and not waiting_position and not raid_gate_note and not activity_town and not duel_town):
             try:
                 repo = self.server._repo()
                 position_saved = repo.update_position(
@@ -182,6 +224,16 @@ class SetUserArea0024Service:
                     persist_note += " adventure_season1_guild_hall=1"
             except (OSError, ValueError, sqlite3.Error) as exc:
                 persist_note += f" adventure_season1_guild_hall_error={type(exc).__name__}:{exc}"
+
+        if activity_town:
+            # The client checks for a visible dungeon before sending C1/000F.
+            from game.quest.quest_session import pack_authoritative_finished_quest_snapshot
+
+            visibility, visibility_note = pack_authoritative_finished_quest_snapshot(
+                self.server, character_id=character_id, session=session, context="day_of_dungeon_town",
+            )
+            packets.extend(visibility)
+            notes.append(visibility_note)
 
         if _env_bool("USDOF_GAME_SET_USER_AREA_SEND_0017", True):
             body_0017 = build_user_area(

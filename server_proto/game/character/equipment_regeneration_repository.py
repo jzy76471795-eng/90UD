@@ -88,10 +88,12 @@ def apply_equipment_regeneration(
     )
     result_seal_flag = 1 if attach_type == "sealing" else 0
 
-    repo._ensure_schema()
+    database_errors = (sqlite3.Error, ValueError)
+    if getattr(repo, "mysql_backend", None) is not None:
+        from pymysql import MySQLError
+        database_errors += (MySQLError,)
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             character = conn.execute(
                 "SELECT account_id FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -331,7 +333,18 @@ def apply_equipment_regeneration(
                 ),
             )
             if int(changed.rowcount or 0) != 1:
-                raise _RegenerationReject("target_item_changed_during_commit")
+                # MySQL can report zero changed rows when the same equipment is drawn.
+                unchanged_result = result_item_id == source_item_id and conn.execute(
+                    "SELECT 1 FROM character_items WHERE item_uid = ? AND character_id = ? "
+                    "AND list_type = 0 AND slot_index = ? AND item_template_id = ? "
+                    "AND item_kind = 'equipment' AND stack_count = 1 AND instance_value = ? "
+                    "AND durability = ? AND seal_flag = ? AND option_value = 0 "
+                    "AND expire_time = 0 AND marker_16 = 0 AND pet_serial_or_handle = 0 "
+                    "AND extra_json = '{}'",
+                    (target_uid, cid, slot, result_item_id, EQUIP_TOP_QUALITY_SEED, durability, result_seal_flag),
+                ).fetchone()
+                if not unchanged_result:
+                    raise _RegenerationReject("target_item_changed_during_commit")
 
             settlement = EquipmentRegenerationSettlement(
                 target_slot=slot,
@@ -358,7 +371,7 @@ def apply_equipment_regeneration(
         ), settlement
     except _RegenerationReject as exc:
         return False, str(exc), None
-    except (sqlite3.Error, ValueError) as exc:
+    except database_errors as exc:
         return False, "equipment_regeneration_transaction_error:%s:%s" % (
             type(exc).__name__,
             exc,

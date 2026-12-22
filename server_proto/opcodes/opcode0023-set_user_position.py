@@ -19,6 +19,7 @@ import os
 import struct
 from typing import Any
 
+from game.dungeon import day_of_dungeon
 from game.character.payloads import build_user_position_seria
 
 
@@ -98,9 +99,11 @@ class SetUserPosition0023Service:
             session.town_motion_state = parsed["param"]
 
         from game.raid.landing import is_raid_waiting_position
-        waiting_position = is_raid_waiting_position(session, character_id)
+        from game.character.pvp_landing import is_duel_landing_session
+        waiting_position = is_raid_waiting_position(session, character_id) or is_duel_landing_session(session)
         persist_note = "persist=skip"
-        if _env_bool("USDOF_GAME_SET_USER_POSITION_PERSIST", True) and not waiting_position:
+        activity_town = getattr(session, "cur_town_id", None) == day_of_dungeon.TOWN_ID
+        if _env_bool("USDOF_GAME_SET_USER_POSITION_PERSIST", True) and not waiting_position and not activity_town:
             try:
                 repo = self.server._repo()
                 town_id = int(getattr(session, "cur_town_id", 0) or 0)

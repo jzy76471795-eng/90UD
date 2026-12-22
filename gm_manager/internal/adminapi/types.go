@@ -66,24 +66,25 @@ type Port struct {
 	Reachable string `json:"reachable"`
 }
 type Status struct {
-	WriteMode        string    `json:"write_mode,omitempty"`
-	Version          string    `json:"version"`
-	Language         string    `json:"language"`
-	OS               string    `json:"os"`
-	Hostname         string    `json:"hostname"`
-	UptimeSeconds    int64     `json:"uptime_seconds"`
-	MemoryBytes      uint64    `json:"memory_bytes"`
-	Goroutines       int       `json:"goroutines"`
-	PID              int       `json:"pid"`
-	ServerRoot       string    `json:"server_root"`
-	Database         string    `json:"database"`
-	DatabaseState    string    `json:"database_state"`
-	GameState        string    `json:"game_state"`
-	OnlineAccounts   *int      `json:"online_accounts"`
-	OnlineCharacters *int      `json:"online_characters"`
-	Ports            []Port    `json:"ports"`
-	Capabilities     []string  `json:"capabilities"`
-	CheckedAt        time.Time `json:"checked_at"`
+	WriteMode           string    `json:"write_mode,omitempty"`
+	SystemRebootAllowed bool      `json:"system_reboot_allowed"`
+	Version             string    `json:"version"`
+	Language            string    `json:"language"`
+	OS                  string    `json:"os"`
+	Hostname            string    `json:"hostname"`
+	UptimeSeconds       int64     `json:"uptime_seconds"`
+	MemoryBytes         uint64    `json:"memory_bytes"`
+	Goroutines          int       `json:"goroutines"`
+	PID                 int       `json:"pid"`
+	ServerRoot          string    `json:"server_root"`
+	Database            string    `json:"database"`
+	DatabaseState       string    `json:"database_state"`
+	GameState           string    `json:"game_state"`
+	OnlineAccounts      *int      `json:"online_accounts"`
+	OnlineCharacters    *int      `json:"online_characters"`
+	Ports               []Port    `json:"ports"`
+	Capabilities        []string  `json:"capabilities"`
+	CheckedAt           time.Time `json:"checked_at"`
 }
 type Receipt struct {
 	DatabaseCommitted bool      `json:"database_committed,omitempty"`
@@ -108,18 +109,20 @@ type Action struct {
 	Confirm     bool   `json:"confirm"`
 }
 type Code struct {
-	Code      string    `json:"code"`
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
-	Reward    Reward    `json:"reward"`
-	State     string    `json:"state"`
-	CreatedAt time.Time `json:"created_at"`
+	Code                 string    `json:"code"`
+	Name                 string    `json:"name"`
+	Kind                 string    `json:"kind"`
+	Reward               Reward    `json:"reward"`
+	AdventureSeasonStart int64     `json:"adventure_season_start,omitempty"`
+	State                string    `json:"state"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 type CodeRequest struct {
-	Kind     string `json:"kind"`
-	Name     string `json:"name"`
-	Quantity int    `json:"quantity"`
-	Reward   Reward `json:"reward"`
+	Kind              string `json:"kind"`
+	Name              string `json:"name"`
+	Quantity          int    `json:"quantity"`
+	Reward            Reward `json:"reward"`
+	AdventureAdvanced bool   `json:"adventure_advanced,omitempty"`
 }
 type ConfigEntry struct {
 	DatabaseCommitted bool           `json:"database_committed,omitempty"`

@@ -127,7 +127,11 @@ internal sealed class PythonChannelRelay:IDisposable
                     timeout.CancelAfter(TimeSpan.FromSeconds(5));
                     await remote.ConnectAsync(RemoteAddress,remotePort,timeout.Token).ConfigureAwait(false);
                 }
-                var localStream=local.GetStream();var remoteStream=remote.GetStream();
+                var localStream=local.GetStream();
+                using var framed=identity is not null && ProfileStream.Enabled(remotePort)
+                    ? await ProfileStream.OpenAsync(remote.GetStream(),RemoteAddress.ToString(),lifetime.Token).ConfigureAwait(false)
+                    : null;
+                Stream remoteStream=(Stream?)framed??remote.GetStream();
                 if(identity is not null)
                 {
                     var prefix=new byte[24];
@@ -149,6 +153,11 @@ internal sealed class PythonChannelRelay:IDisposable
                         System.Security.Cryptography.CryptographicOperations.ZeroMemory(proof);
                     }
                 }
+                if(framed is not null)
+                {
+                    await new ProfileStream().PumpAsync(localStream,framed,lifetime).ConfigureAwait(false);
+                    return;
+                }
                 var up=CopyAsync(localStream,remoteStream,remote.Client,lifetime);
                 var down=CopyAsync(remoteStream,localStream,local.Client,lifetime);
                 await Task.WhenAll(up,down).ConfigureAwait(false);
@@ -157,12 +166,15 @@ internal sealed class PythonChannelRelay:IDisposable
             catch(ObjectDisposedException){}
             catch(SocketException error){Report($"connection error={error.SocketErrorCode}");}
             catch(UnauthorizedAccessException){Report("native connection owner rejected");}
+            catch(System.Security.Authentication.AuthenticationException){Report("Game profile TLS rejected");}
+            catch(InvalidDataException){Report("Game profile stream rejected");}
+            catch(NotSupportedException){Report("Game profile transport unavailable");}
             catch(IOException){Report("connection error=IOException");}
             finally{gameExited.Dispose();connections.TryRemove(local,out _);}
         }
     }
 
-    private static async Task CopyAsync(NetworkStream input,NetworkStream output,Socket destination,CancellationTokenSource lifetime)
+    private static async Task CopyAsync(Stream input,Stream output,Socket destination,CancellationTokenSource lifetime)
     {
         try
         {

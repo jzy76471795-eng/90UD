@@ -27,9 +27,14 @@ def pump_balance(server, session, client, *, now=None):
     if not owner:
         session.cera_sent_balance = None
         return
+    database_errors = (sqlite3.OperationalError,)
+    if getattr(server, 'mysql_backend', None) is not None:
+        from pymysql import MySQLError
+
+        database_errors += (MySQLError,)
     try:
         amount = server._repo().get_account_cera(owner[2])
-    except sqlite3.OperationalError:
+    except database_errors:
         return
     body = build_cera_balance(amount)
     key = (owner[2], owner[4], body)

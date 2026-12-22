@@ -366,7 +366,7 @@ class NativeParty:
         with self.service._lock:
             ordinary = getattr(self.service, 'ordinary_party', None)
             if ordinary is not None and ordinary.uses(entry):
-                if not ordinary.all_ready(entry):
+                if not ordinary.all_ready(entry, propagate_pending=True):
                     raise RaidError('all admitted ordinary parties await actual recipient publication')
                 return
             for member in entry.domain.members:
@@ -376,7 +376,7 @@ class NativeParty:
                     raise RaidError('native party preparation has no unique live recipient')
                 actor, snapshot = self._snapshot(frozen[0][0])
                 if snapshot is None or snapshot.clearing or self._sent.get(actor) != snapshot:
-                    raise RaidError('current native peer addresses and PARTY_INFO await ordered recipient delivery')
+                    raise NativePublicationPending('current native peer addresses and PARTY_INFO await ordered recipient delivery')
 
     def _discard_pending(self, session):
         for actor in tuple(self._pending):

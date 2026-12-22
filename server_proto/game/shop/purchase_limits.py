@@ -68,7 +68,7 @@ def handle_purchase_count_request(server, body, session):
         return [server._codec_response(1, 0x02CC, b'\x00')], 'SHOP_COUNT invalid owner'
     keys = _period_keys(time.time())
     with repo.open() as conn:
-        present = conn.execute(
+        present = getattr(conn, 'dialect', None) == 'mysql' or conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shop_purchase_counts'"
         ).fetchone()
         rows = conn.execute(
@@ -101,7 +101,8 @@ def reservation(repo,character_id,metadata,count,*,now=None):
   with repo.inventory_transaction_scope() as conn:
    owner=conn.execute('SELECT account_id FROM characters WHERE character_id=? AND delete_flag=0',(character_id,)).fetchone()
    if owner is None:raise ValueError('purchase owner unavailable')
-   conn.execute(SCHEMA)
+   mysql=getattr(conn,'dialect',None)=='mysql'
+   if not mysql:conn.execute(SCHEMA)
    updates=[];state.allowed=True
    for rule in rules:
     # The project uses Monday 06:00 for weekly resets, alongside daily 06:00.
@@ -113,11 +114,17 @@ def reservation(repo,character_id,metadata,count,*,now=None):
     if previous+count>rule.count:
      state.allowed=False;state.reason='%s_%s_purchase_limit %d/%d'%(rule.scope,rule.period,previous,rule.count)
      break
-    updates.append(key+(previous+count,))
+    updates.append((key,previous+count,row is not None))
    yield state
    if not state.allowed or not state.committed:raise _AbortPurchase()
-   conn.executemany('INSERT INTO shop_purchase_counts VALUES(?,?,?,?,?,?) ON CONFLICT(scope,owner_id,item_id,period_kind,period_key) '
-                'DO UPDATE SET purchase_count=excluded.purchase_count',updates)
+   # The inventory write gate serializes both the counter read and write.
+   for key,quantity,exists in updates:
+    if exists:
+     conn.execute('UPDATE shop_purchase_counts SET purchase_count=? '
+                  'WHERE scope=? AND owner_id=? AND item_id=? AND period_kind=? AND period_key=?', (quantity,*key))
+    else:
+     conn.execute('INSERT INTO shop_purchase_counts(scope,owner_id,item_id,period_kind,period_key,purchase_count) '
+                  'VALUES(?,?,?,?,?,?)', (*key,quantity))
  except _AbortPurchase:
   pass
 

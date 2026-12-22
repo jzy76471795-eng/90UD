@@ -23,6 +23,7 @@ def _empty_detail() -> dict[str, Any]:
     return {
         "source_rows": [],
         "result_row": None,
+        "bonus_row": None,
         "material_remaining": 0,
     }
 
@@ -39,6 +40,7 @@ def apply_avatar_compound(
     expected_second_avatar_item_id: int,
     result_metadata: ItemMetadata,
     result_option: int = 0,
+    bonus_metadata: ItemMetadata | None = None,
     now_unix: int = 0,
 ) -> tuple[bool, str, dict[str, Any]]:
     cid = int(character_id)
@@ -67,16 +69,15 @@ def apply_avatar_compound(
     ):
         return False, "invalid_result_metadata", empty
 
-    result_extra_json = _avatar_socket.merge_default_avatar_extra(
-        None,
-        result_metadata,
-    )
+    grants = [(first_slot, result_metadata)]
+    if bonus_metadata is not None:
+        if not bonus_metadata.is_avatar or int(bonus_metadata.inventory_list_type()) != 1:
+            return False, "invalid_bonus_metadata", empty
+        grants.append((second_slot, bonus_metadata))
     try:
-        repo._ensure_schema()
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
-                "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
+                "SELECT account_id FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
             ).fetchone()
             if owner is None:
@@ -174,26 +175,43 @@ def apply_avatar_compound(
             if int(updated.rowcount or 0) != 1:
                 raise _AvatarCompoundReject("compounder_item_changed")
 
-            result_slot = first_slot
-            conn.execute(
-                "INSERT INTO character_items "
-                "(owner_scope, owner_id, character_id, list_type, slot_index, "
-                "item_template_id, item_kind, stack_count, instance_value, "
-                "durability, seal_flag, option_value, expire_time, marker_16, "
-                "pet_serial_or_handle, extra_json) "
-                "VALUES ('character', ?, ?, 1, ?, ?, 'avatar', 1, ?, "
-                "0, 0, ?, 0, -1, 0, ?)",
-                (
-                    cid,
-                    cid,
-                    result_slot,
-                    result_item_id,
-                    EQUIP_TOP_QUALITY_SEED,
-                    option,
-                    result_extra_json,
-                ),
-            )
+            granted_rows = []
+            for grant_slot, metadata in grants:
+                grant_item_id = int(metadata.item_id)
+                grant_extra_json = _avatar_socket.merge_default_avatar_extra(None, metadata)
+                conn.execute(
+                    "INSERT INTO character_items "
+                    "(owner_scope, owner_id, character_id, list_type, slot_index, "
+                    "item_template_id, item_kind, stack_count, instance_value, "
+                    "durability, seal_flag, option_value, expire_time, marker_16, "
+                    "pet_serial_or_handle, extra_json) "
+                    "VALUES ('character', ?, ?, 1, ?, ?, 'avatar', 1, ?, "
+                    "0, 0, ?, 0, -1, 0, ?)",
+                    (
+                        cid,
+                        cid,
+                        grant_slot,
+                        grant_item_id,
+                        EQUIP_TOP_QUALITY_SEED,
+                        option,
+                        grant_extra_json,
+                    ),
+                )
+                granted_rows.append({
+                    "list_type": 1,
+                    "slot_index": grant_slot,
+                    "item_template_id": grant_item_id,
+                    "instance_value": EQUIP_TOP_QUALITY_SEED,
+                    # Stage3 passes this field to the avatar instance constructor.
+                    # It is remaining lifetime on list1; zero means permanent.
+                    "wire_value": 0,
+                    "option_value": option,
+                    "extra_json": grant_extra_json,
+                })
 
+            from game.quest.adventure_season1 import record_avatar_action
+
+            record_avatar_action(conn, int(owner[0]), "avatar_combine", source_rows[0]["item_uid"], now)
             response_sources = [
                 {
                     "list_type": int(source["list_type"]),
@@ -211,20 +229,10 @@ def apply_avatar_compound(
                     "remove_count": 1,
                 }
             )
-            result_row = {
-                "list_type": 1,
-                "slot_index": result_slot,
-                "item_template_id": result_item_id,
-                "instance_value": EQUIP_TOP_QUALITY_SEED,
-                # Stage3 passes this field to the avatar instance constructor.
-                # It is remaining lifetime on list1; zero means permanent.
-                "wire_value": 0,
-                "option_value": option,
-                "extra_json": result_extra_json,
-            }
             detail = {
                 "source_rows": response_sources,
-                "result_row": result_row,
+                "result_row": granted_rows[0],
+                "bonus_row": granted_rows[1] if len(granted_rows) > 1 else None,
                 "material_remaining": material_remaining,
             }
             return True, (
@@ -234,7 +242,7 @@ def apply_avatar_compound(
                     binder_slot,
                     binder_item_id,
                     material_remaining,
-                    result_slot,
+                    first_slot,
                     result_item_id,
                 )
             ), detail

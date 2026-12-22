@@ -28,6 +28,7 @@ type accountUI struct {
 	accountPageNumber, characterPageNumber int
 	accountTotal, characterTotal           int
 	accountSequence, characterSequence     int
+	debitAvailable                         bool
 }
 
 func newAccountUI() *accountUI {
@@ -77,7 +78,7 @@ func (a *accountUI) accountPage() decl.TabPage {
 					decl.PushButton{Text: "重置", OnClicked: func() {
 						a.accountSearch.SetText("")
 						a.accountScope.SetCurrentIndex(0)
-						a.queryAccounts()
+						a.queryAccountsFirst()
 					}},
 				},
 			},
@@ -139,7 +140,7 @@ func (a *accountUI) characterPage() decl.TabPage {
 						a.ownerSearch.SetText("")
 						a.characterSearch.SetText("")
 						a.characterScope.SetCurrentIndex(0)
-						a.queryCharacters()
+						a.queryCharactersFirst()
 					}},
 				},
 			},

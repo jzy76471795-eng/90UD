@@ -1,6 +1,7 @@
 """Control-plane commands for character-scoped one-click loadouts."""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Any, Mapping
 
@@ -152,17 +153,29 @@ def _normalize_loadouts(records: object) -> list[dict[str, Any]]:
     ]
 
 
+class _LoadoutSlotRejected(Exception):
+    def __init__(self, reason: str, *, missing: bool = False) -> None:
+        super().__init__(reason)
+        self.missing = missing
+
+
 class GmLoadoutControlCommands:
     def __init__(self, server: Any) -> None:
         self.server = server
 
-    @staticmethod
-    def _character_id(session: Any) -> int:
+    def _character_id(self, session: Any) -> int:
         character_id = int(getattr(session, "selected_character_id", 0) or 0)
-        if character_id <= 0:
+        account_id = int(getattr(session, "account_id", 0) or 0)
+        if character_id <= 0 or account_id <= 0:
             raise ControlApiError(
                 "SESSION_NOT_READY",
                 "current client has no selected character",
+                status=409,
+            )
+        if self.server._repo().get_account_id_for_character(character_id) != account_id:
+            raise ControlApiError(
+                "TARGET_CHANGED",
+                "selected character is unavailable for this account",
                 status=409,
             )
         return character_id
@@ -715,6 +728,81 @@ class GmLoadoutControlCommands:
         )
         return bool(ok), str(note), dict(move)
 
+    def _apply_slot_moves(
+        self,
+        *,
+        repo: Any,
+        character_id: int,
+        item: Mapping[str, Any],
+        spec: Mapping[str, Any],
+        record: Any,
+        equipment_level_reduction: int,
+        operation_notes: list[str],
+    ) -> set[int] | None:
+        """Apply one slot. A cargo hop and its return share the caller's transaction."""
+        wear_slot = int(spec["slot"])
+        target_item_id = _item_id(item.get("item_id"))
+        hinted_uid, _, _, has_hint = self._source_hint(item)
+        worn = repo.get_equipped_at_slot(character_id, wear_slot)
+        if worn is not None and _item_id(worn.get("item_id")) == target_item_id and not has_hint:
+            return None
+        source = self._find_source_item(repo, character_id, item, spec)
+        if source is None:
+            detail = "saved_source_missing"
+            if hinted_uid > 0:
+                detail += " uid=%s" % hinted_uid
+            raise _LoadoutSlotRejected(detail, missing=True)
+
+        changed: set[int] = set()
+
+        def move(src_type, src_slot, item_id, dst_type, dst_slot, *, step=""):
+            ok, note, detail = self._move_one_item(
+                repo=repo,
+                character_id=character_id,
+                job=int(record.job),
+                level=int(record.level),
+                equipment_level_reduction=equipment_level_reduction,
+                source_list_type=src_type,
+                source_slot=src_slot,
+                source_item_id=item_id,
+                destination_list_type=dst_type,
+                destination_slot=dst_slot,
+            )
+            operation_notes.append("%s:%s" % (step, note) if step else note)
+            if not ok:
+                raise _LoadoutSlotRejected("%s:%s" % (step, note) if step else note)
+            changed.update((int(detail["source_list_type"]), int(detail["destination_list_type"])))
+
+        source_type = int(source["list_type"])
+        source_slot = int(source["slot_index"])
+        cargo_type = repo.INVENTORY_LIST_PERSONAL_CARGO
+        main_type = repo.INVENTORY_LIST_MAIN
+        if source_type != cargo_type:
+            move(source_type, source_slot, target_item_id, 3, wear_slot)
+            return changed
+
+        staging_slot = self._find_main_staging_slot(repo, character_id)
+        if staging_slot is None:
+            raise _LoadoutSlotRejected("main_bag_full_for_personal_cargo", missing=True)
+        move(cargo_type, source_slot, target_item_id, main_type, staging_slot)
+        move(main_type, staging_slot, target_item_id, 3, wear_slot)
+
+        returned = repo.get_inventory_item_at(character_id, list_type=main_type, slot_index=staging_slot)
+        if returned is not None:
+            move(
+                main_type, staging_slot, _item_id(returned.get("item_template_id")),
+                cargo_type, source_slot, step="return_to_cargo",
+            )
+        else:
+            # An empty wear slot may leave a displaced main item in the cargo cell.
+            staged = repo.get_inventory_item_at(character_id, list_type=cargo_type, slot_index=source_slot)
+            if staged is not None:
+                move(
+                    cargo_type, source_slot, _item_id(staged.get("item_template_id")),
+                    main_type, staging_slot, step="restore_staging",
+                )
+        return changed
+
     def _append_batch_refresh_packets(
         self,
         *,
@@ -841,199 +929,50 @@ class GmLoadoutControlCommands:
         applied: dict[str, int] = {}
         operation_notes: list[str] = []
 
-        # Intentionally process one slot at a time through the same repository
-        # path as C1/0013. Client state is projected only after every ordered
-        # mutation completes, because a GM shortcut has no matching C1/0013
-        # context for a burst of individual acknowledgements.
+        database_errors = (sqlite3.Error,)
+        if getattr(repo, "mysql_backend", None) is not None:
+            from pymysql import MySQLError
+
+            database_errors += (MySQLError,)
+
+        # A rejected slot rolls back its complete move sequence. Other valid slots
+        # still apply, and only committed changes enter the client refresh.
         for key in LOADOUT_APPLICATION_SLOT_KEYS:
             spec = LOADOUT_SLOT_SPECS[key]
             item = loadout["items"][key]
             target_item_id = _item_id(item.get("item_id"))
-            wear_slot = int(spec["slot"])
             if target_item_id <= 0:
-                # A blank plan cell means "leave the character as-is".
                 skipped_empty_slots.append(key)
                 continue
 
-            hinted_uid, _hinted_list_type, _hinted_slot, has_hint = self._source_hint(
-                item
-            )
-            worn = repo.get_equipped_at_slot(character_id, wear_slot)
-            worn_item_id = _item_id(worn.get("item_id")) if worn is not None else 0
-            if worn_item_id == target_item_id and not has_hint:
-                unchanged_slots.append(key)
-                continue
-
-            source = self._find_source_item(repo, character_id, item, spec)
-            if source is None:
-                missing_slots.append(key)
-                detail = "saved_source_missing"
-                if hinted_uid > 0:
-                    detail += " uid=%s" % hinted_uid
-                failed_slots[key] = detail
-                continue
-
-            source_list_type = int(source["list_type"])
-            source_slot = int(source["slot_index"])
-            original_cargo_slot = source_slot
-            working_source_slot = source_slot
-            if source_list_type == repo.INVENTORY_LIST_PERSONAL_CARGO:
-                temporary_slot = self._find_main_staging_slot(
-                    repo,
-                    character_id,
-                )
-                if temporary_slot is None:
-                    missing_slots.append(key)
-                    failed_slots[key] = "main_bag_full_for_personal_cargo"
-                    continue
-                ok, note, move = self._move_one_item(
-                    repo=repo,
-                    character_id=character_id,
-                    job=int(record.job),
-                    level=int(record.level),
-                    equipment_level_reduction=equipment_level_reduction,
-                    source_list_type=repo.INVENTORY_LIST_PERSONAL_CARGO,
-                    source_slot=source_slot,
-                    source_item_id=target_item_id,
-                    destination_list_type=repo.INVENTORY_LIST_MAIN,
-                    destination_slot=temporary_slot,
-                )
-                operation_notes.append("%s:%s" % (key, note))
-                if not ok:
-                    failed_slots[key] = note
-                    continue
-                changed_list_types.update(
-                    {
-                        int(move["source_list_type"]),
-                        int(move["destination_list_type"]),
-                    }
-                )
-                source_list_type = repo.INVENTORY_LIST_MAIN
-                working_source_slot = temporary_slot
-
-            ok, note, move = self._move_one_item(
-                repo=repo,
-                character_id=character_id,
-                job=int(record.job),
-                level=int(record.level),
-                equipment_level_reduction=equipment_level_reduction,
-                source_list_type=source_list_type,
-                source_slot=working_source_slot,
-                source_item_id=target_item_id,
-                destination_list_type=3,
-                destination_slot=wear_slot,
-            )
-            operation_notes.append("%s:%s" % (key, note))
-            if not ok:
-                failed_slots[key] = note
-                # A failed cargo-origin equip leaves the target in its
-                # temporary bag slot; put it back before continuing.
-                if int(source.get("list_type", -1)) == repo.INVENTORY_LIST_PERSONAL_CARGO:
-                    rollback_item = repo.get_inventory_item_at(
-                        character_id,
-                        list_type=repo.INVENTORY_LIST_MAIN,
-                        slot_index=working_source_slot,
-                    )
-                    if rollback_item is not None:
-                        rollback_ok, rollback_note, rollback_move = self._move_one_item(
-                            repo=repo,
-                            character_id=character_id,
-                            job=int(record.job),
-                            level=int(record.level),
-                            equipment_level_reduction=equipment_level_reduction,
-                            source_list_type=repo.INVENTORY_LIST_MAIN,
-                            source_slot=working_source_slot,
-                            source_item_id=_item_id(
-                                rollback_item.get("item_template_id")
-                            ),
-                            destination_list_type=repo.INVENTORY_LIST_PERSONAL_CARGO,
-                            destination_slot=original_cargo_slot,
-                        )
-                        operation_notes.append("%s rollback:%s" % (key, rollback_note))
-                        if rollback_ok:
-                            changed_list_types.update(
-                                {
-                                    int(rollback_move["source_list_type"]),
-                                    int(rollback_move["destination_list_type"]),
-                                }
-                            )
-                continue
-
-            changed_list_types.update(
-                {
-                    int(move["source_list_type"]),
-                    int(move["destination_list_type"]),
-                }
-            )
-            changed_equipment_slots.add(wear_slot)
-            applied[key] = target_item_id
-
-            # Main -> equipment swaps put the displaced item back into the
-            # temporary slot.  Return it to the original personal-cargo cell
-            # so repeated shortcut swaps retain their saved source identity.
-            if int(source.get("list_type", -1)) == repo.INVENTORY_LIST_PERSONAL_CARGO:
-                returned_item = repo.get_inventory_item_at(
-                    character_id,
-                    list_type=repo.INVENTORY_LIST_MAIN,
-                    slot_index=working_source_slot,
-                )
-                if returned_item is not None:
-                    return_ok, return_note, return_move = self._move_one_item(
+            slot_notes: list[str] = []
+            try:
+                with repo.inventory_transaction_scope():
+                    changed = self._apply_slot_moves(
                         repo=repo,
                         character_id=character_id,
-                        job=int(record.job),
-                        level=int(record.level),
+                        item=item,
+                        spec=spec,
+                        record=record,
                         equipment_level_reduction=equipment_level_reduction,
-                        source_list_type=repo.INVENTORY_LIST_MAIN,
-                        source_slot=working_source_slot,
-                        source_item_id=_item_id(returned_item.get("item_template_id")),
-                        destination_list_type=repo.INVENTORY_LIST_PERSONAL_CARGO,
-                        destination_slot=original_cargo_slot,
+                        operation_notes=slot_notes,
                     )
-                    operation_notes.append("%s return:%s" % (key, return_note))
-                    if return_ok:
-                        changed_list_types.update(
-                            {
-                                int(return_move["source_list_type"]),
-                                int(return_move["destination_list_type"]),
-                            }
-                        )
-                    else:
-                        failed_slots[key] = "return_to_cargo:%s" % return_note
+            except _LoadoutSlotRejected as exc:
+                failed_slots[key] = str(exc)
+                if exc.missing:
+                    missing_slots.append(key)
+                slot_notes.append("rejected:%s" % exc)
+            except database_errors as exc:
+                failed_slots[key] = "slot_transaction_failed:%s" % type(exc).__name__
+                slot_notes.append(failed_slots[key])
+            else:
+                if changed is None:
+                    unchanged_slots.append(key)
                 else:
-                    # The wear slot was empty.  If cargo-to-main used an
-                    # occupied staging cell, restore that displaced main item
-                    # from the cargo source instead of leaving it behind.
-                    staged_item = repo.get_inventory_item_at(
-                        character_id,
-                        list_type=repo.INVENTORY_LIST_PERSONAL_CARGO,
-                        slot_index=original_cargo_slot,
-                    )
-                    if staged_item is not None:
-                        restore_ok, restore_note, restore_move = self._move_one_item(
-                            repo=repo,
-                            character_id=character_id,
-                            job=int(record.job),
-                            level=int(record.level),
-                            equipment_level_reduction=equipment_level_reduction,
-                            source_list_type=repo.INVENTORY_LIST_PERSONAL_CARGO,
-                            source_slot=original_cargo_slot,
-                            source_item_id=_item_id(
-                                staged_item.get("item_template_id")
-                            ),
-                            destination_list_type=repo.INVENTORY_LIST_MAIN,
-                            destination_slot=working_source_slot,
-                        )
-                        operation_notes.append("%s restore:%s" % (key, restore_note))
-                        if restore_ok:
-                            changed_list_types.update(
-                                {
-                                    int(restore_move["source_list_type"]),
-                                    int(restore_move["destination_list_type"]),
-                                }
-                            )
-                        else:
-                            failed_slots[key] = "restore_staging:%s" % restore_note
+                    changed_list_types.update(changed)
+                    changed_equipment_slots.add(int(spec["slot"]))
+                    applied[key] = target_item_id
+            operation_notes.extend("%s:%s" % (key, note) for note in slot_notes)
 
         appearance_note, equipment_note = self._append_batch_refresh_packets(
             repo=repo,

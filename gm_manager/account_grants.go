@@ -17,7 +17,7 @@ type grantForm struct {
 	amount                *walk.NumberEdit
 	rewards               *rewardEditor
 	hint                  *walk.Label
-	send                  *walk.PushButton
+	send, debit           *walk.PushButton
 }
 
 func (f *grantForm) scopeNames() []string {
@@ -72,7 +72,7 @@ func (f *grantForm) page() decl.TabPage {
 			Children: []decl.Widget{
 				decl.Label{Text: "增加数量：", MinSize: decl.Size{Width: 80}},
 				decl.NumberEdit{AssignTo: &f.amount, MinValue: 1, MaxValue: 2147483647, Value: 1.0, MinSize: decl.Size{Width: 200}, OnValueChanged: f.inputsChanged},
-				decl.Label{Text: "每个目标分别增加该数量"}, decl.HSpacer{},
+				decl.Label{Text: "批量发放时对每个目标分别增加该数量。"}, decl.HSpacer{},
 			},
 		})
 	}
@@ -81,6 +81,7 @@ func (f *grantForm) page() decl.TabPage {
 			Layout: decl.HBox{MarginsZero: true, Spacing: 8},
 			Children: []decl.Widget{
 				decl.PushButton{AssignTo: &f.send, Text: "确认并提交", OnClicked: f.execute},
+				decl.PushButton{AssignTo: &f.debit, Visible: f == f.owner.points, Enabled: false, Text: "扣减指定账号点券", OnClicked: f.executeDebit},
 				decl.PushButton{Text: "查询原回执", OnClicked: f.queryReceipt},
 				decl.PushButton{Text: "清空结果", OnClicked: func() { f.output.SetText("") }},
 				decl.HSpacer{},
@@ -94,11 +95,19 @@ func (f *grantForm) page() decl.TabPage {
 	return decl.TabPage{Title: f.title, Layout: decl.VBox{Margins: decl.Margins{12, 12, 12, 12}, Spacing: 10}, Children: children}
 }
 
+func (f *grantForm) refreshDebit() {
+	if f.debit != nil && f.scope != nil && f.send != nil {
+		f.debit.SetEnabled(f == f.owner.points && f.owner.debitAvailable && currentManager() != nil &&
+			f.scope.CurrentIndex() == 0 && f.send.Enabled())
+	}
+}
+
 func (f *grantForm) inputsChanged() {
 	if f.scope == nil || f.target == nil || f.hint == nil {
 		return
 	}
 	f.target.SetEnabled(f.scope.CurrentIndex() == 0)
+	f.refreshDebit()
 	if f.output != nil {
 		f.output.SetText("填写目标和奖励后，点击“确认并提交”执行发放。")
 	}

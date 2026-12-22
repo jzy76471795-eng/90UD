@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from uuid import uuid4
 from typing import Any
 
 from game.character.enchant_by_bead import merge_enchant_state, parse_enchant_state
@@ -33,6 +34,9 @@ def apply_enchant_by_bead(
     expected_target_extra_json: Any,
     card_item_id: int,
     upgrade_count: int,
+    random_title: dict[str, Any] | None = None,
+    expected_bead_uid: int | None = None,
+    expected_target_uid: int | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Consume one bead and replace the target's complete enchant object."""
     cid = int(character_id)
@@ -67,17 +71,19 @@ def apply_enchant_by_bead(
         target_list == bead_list and target_slot_i == bead_slot_i
     ):
         return False, "invalid_slot_identity", empty
-    if bead_item_id <= 0 or target_item_id <= 0 or card_id <= 0:
+    if bead_item_id <= 0 or target_item_id <= 0 or (card_id <= 0 and random_title is None):
         return False, "invalid_item_identity", empty
     if not 0 <= upgrade <= 0xFF:
         return False, "invalid_upgrade_count", empty
 
-    repo._ensure_schema()
+    database_errors = (sqlite3.Error,)
+    if getattr(repo, "mysql_backend", None) is not None:
+        from pymysql import MySQLError
+        database_errors += (MySQLError,)
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
-                "SELECT 1 FROM characters "
+                "SELECT account_id FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
             ).fetchone()
@@ -95,6 +101,7 @@ def apply_enchant_by_bead(
             if (
                 (int(bead_row[1]) & 0xFFFFFFFF) != bead_item_id
                 or str(bead_row[2] or "") in {"equipment", "avatar", "pet"}
+                or (expected_bead_uid is not None and int(bead_row[0]) != expected_bead_uid)
             ):
                 raise _TransactionReject("bead_item_mismatch")
             bead_before = max(0, int(bead_row[3] or 0))
@@ -105,7 +112,7 @@ def apply_enchant_by_bead(
 
             if target_list in {MAIN_LIST_TYPE, PET_LIST_TYPE}:
                 target_row = conn.execute(
-                    "SELECT item_uid, item_template_id, item_kind, extra_json "
+                    "SELECT item_uid, item_template_id, item_kind, extra_json, seal_flag "
                     "FROM character_items WHERE character_id = ? AND list_type = ? "
                     "AND slot_index = ?",
                     (cid, target_list, target_slot_i),
@@ -121,8 +128,11 @@ def apply_enchant_by_bead(
                 if (
                     (int(target_row[1]) & 0xFFFFFFFF) != target_item_id
                     or not valid_kind
+                    or (expected_target_uid is not None and int(target_row[0]) != expected_target_uid)
                 ):
                     raise _TransactionReject("target_item_mismatch")
+                if random_title is not None and int(target_row[4] or 0):
+                    raise _TransactionReject("target_title_sealed")
                 target_extra = str(target_row[3] or "{}")
                 if target_extra != expected_target_extra:
                     raise _TransactionReject("target_state_changed")
@@ -149,6 +159,7 @@ def apply_enchant_by_bead(
                 target_extra,
                 card_id,
                 upgrade,
+                random_title=random_title,
             )
             if target_table == "character_items":
                 conn.execute(
@@ -176,6 +187,9 @@ def apply_enchant_by_bead(
                     (bead_remaining, bead_remaining, int(bead_row[0])),
                 )
 
+            from game.quest.adventure_season1 import record_game_actions
+
+            record_game_actions(conn, int(owner[0]), "enchant_equipment", (uuid4().hex,))
             detail = {
                 "bead_remaining": bead_remaining,
                 "old_card_item_id": old_card_id,
@@ -207,7 +221,7 @@ def apply_enchant_by_bead(
         detail = dict(empty)
         detail.update(exc.detail)
         return False, exc.reason, detail
-    except sqlite3.Error as exc:
+    except database_errors as exc:
         return False, "enchant_transaction_error:%s:%s" % (
             type(exc).__name__,
             exc,

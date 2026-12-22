@@ -236,7 +236,6 @@ def _preferred_wish_items(session: Any) -> tuple[int, ...]:
 def _premium_independent_bonus(
     server: Any,
     session: Any,
-    difficulty: int,
 ) -> int:
     try:
         effects = get_active_premium_effects(
@@ -244,7 +243,8 @@ def _premium_independent_bonus(
             int(getattr(server, "account_id", 1) or 1),
             session=session,
         )
-        return max(0, int(effects.independent_drop_bonus_for_difficulty(difficulty)))
+        # The CN room roll reads the single local actor's entitlement bucket.
+        return max(0, int(effects.independent_drop_bonus_for_difficulty(0)))
     except Exception:
         return 0
 
@@ -374,7 +374,7 @@ def preload_visible_room_drops(
         for actor in actors
     )
     independent_bonus = (
-        _premium_independent_bonus(server, session, difficulty)
+        _premium_independent_bonus(server, session)
         if eligible_non_passive
         else 0
     )

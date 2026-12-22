@@ -21,6 +21,7 @@ CONTRIBUTION = 0x0329
 ATTENDANCE_DETAIL = 0x02E9
 BUY_CONTENT = 0x02F8
 CHANGE_MARK = 0x0312
+SET_RECOMMENDED_CHANNEL = 0x033D
 GRADE_PERMISSIONS = 0x02EB
 GRADE_NAME = 0x02EC
 ASSIGN_GRADE = 0x007E
@@ -125,6 +126,9 @@ def route(server, opcode, raw, session):
         repo = panel._repository()
         guild_id = repo.get_active_guild_id(account_id, character_id)
         body = bytes(raw)
+        if opcode == SET_RECOMMENDED_CHANNEL:
+            _end(body, 0)
+            raise ValueError("guild recommended channel unavailable")
         if opcode == LEAVE:
             if not any(body[:4]) and len(body) >= 4:
                 _end(body, 4)
@@ -136,7 +140,7 @@ def route(server, opcode, raw, session):
             name, guild_name = left
             ack = b"\1\1" + dstring(guild_name.encode("utf-8")) + dstring(name)
             packets = [packet(1, LEAVE, ack), packet(0, 0x97, b"")]
-            packets.extend(payload for payload, _ in pack_guild_membership_status_rows(server, False))
+            packets.extend(payload for payload, _ in pack_guild_membership_status_rows(server, False, session=session))
             return packets, "guild membership removed"
         if opcode == NOTICE:
             message = _text(body, limit=100, allow_empty=True)
@@ -243,6 +247,9 @@ def route(server, opcode, raw, session):
             }.get(str(exc), "公会金币捐赠未完成。")
             notification = b"\0\0" + dstring("系统".encode("utf-8")) + b"\0" + dstring(message.encode("utf-8"))
             failure.append(packet(0, 0x0041, notification))
+        if opcode == SET_RECOMMENDED_CHANNEL:
+            error_code = {"guild recommendation requires the guild leader": 0x13,
+                          "guild recommended channel unavailable": 7}.get(str(exc), error_code)
         if opcode == BUY_CONTENT:
             error_code = {
                 "insufficient guild mileage": 0x16,

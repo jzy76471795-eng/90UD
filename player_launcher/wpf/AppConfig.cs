@@ -22,7 +22,7 @@ namespace DNFLogin
     /// </summary>
     public enum LoginMode
     {
-        /// <summary>本地模式：直连 MySQL 验证，启动后 PID 绑定账号</summary>
+        /// <summary>本地模式：直连 MySQL 验证，固定 GameOuterToken，启动后 PID 绑定账号</summary>
         Local,
 
         /// <summary>远程模式：S4 走 7002 认证直连；90 走 HTTPS 取 ticket + LANA env 注入直连，顶号由服务端踢包</summary>
@@ -34,6 +34,8 @@ namespace DNFLogin
     /// </summary>
     public static class GameTokens
     {
+        /// <summary>第 5 段 GameOuterToken：instance.json 固定值，所有账号共用（本地不卡连接的关键）</summary>
+        public const string GameOuterToken = "de509f65e9ccaae621cb7278fc2b8e6c";
 
         /// <summary>第 13 段 tcls 固定值</summary>
         public const string Tcls = "9n2b1c8r3w7y";
@@ -41,6 +43,8 @@ namespace DNFLogin
         /// <summary>末段固定值</summary>
         public const string Tail = "19847";
 
+        /// <summary>多账号转发总部控制端口门禁令牌（转发器 --control-token 需同值），暂时写死内置，玩家不可见</summary>
+        public const string DefaultControlToken = "dnf90-hq-2026";
     }
 
     /// <summary>
@@ -160,12 +164,16 @@ namespace DNFLogin
                 new()
                 {
                     Id = "S4A21",
-                    Name = "S4A21"
+                    Name = "S4A21",
+                    // 本地游戏S4.bat（S4A21_CN 客户端）原样内容
+                    LaunchArgs = "9?127.0.0.1?7001?10038?de509f65e9ccaae621cb7278fc2b8e6c?1?0?6?0?2?1???0?0?0?9n2b1c8r3w7y?0?0?0?0?0?2?0?0?0?0?0?0?0?0?0?0?0?4D87"
                 },
                 new()
                 {
                     Id = "S4A12",
-                    Name = "S4A12"
+                    Name = "S4A12",
+                    // 本地游戏S4.bat（夜空魅影 客户端）原样内容
+                    LaunchArgs = "99?127.0.0.1?7001?10038?de509f65e9ccaae621cb7278fc2b8e6c?01?1?0?0?0?0?1?9n2b1c8r3w7y?0?0?19847"
                 }
             };
         }
@@ -188,7 +196,6 @@ namespace DNFLogin
     /// </summary>
     public sealed class GameAssistSettings
     {
-        public bool InstantDoor { get; set; }
         public bool Pickup { get; set; }
         public bool AutoFire { get; set; }
         public bool Sell { get; set; }
@@ -269,6 +276,11 @@ namespace DNFLogin
 
         // GM 事件游标持久化：避免登录器重启后回放历史 kick / cera_granted 事件（泡点到账重复弹公告）
         public long LastGmEventId { get; set; } = 0;
+        public string PartyPeerMode { get; set; } = "local";
+        // null denotes an older profile whose Local default cannot prove a choice.
+        public bool? PartyPeerChoiceConfirmed { get; set; }
+        // A legacy IPv4 choice must never grant permission to disclose IPv6.
+        public bool PartyPeerIPv6Confirmed { get; set; }
         public bool ExitGamePopup { get; set; } = true;
 
         // 游戏
@@ -286,8 +298,7 @@ namespace DNFLogin
         // 游戏助手：按键连发配置列表
         public List<AutoFireKeyConfig> AutoFireKeys { get; set; } = new();
 
-        // 游戏助手-顺图/拾取：内嵌 Helper DLL 功能开关（共享内存门控，默认关闭）
-        public bool HelperPassEnabled { get; set; } = false;
+        // 游戏助手-拾取：内嵌 Helper DLL 功能开关（共享内存门控，默认关闭）
         public bool HelperPickupEnabled { get; set; } = false;
 
         // 背景：自定义图片目录（空=默认轮换打包进 exe 的背景图）
@@ -480,9 +491,27 @@ namespace DNFLogin
                 }
 
                 var json = File.ReadAllText(ConfigPath);
-                var loaded = JsonSerializer.Deserialize<AppSettings>(json);
+                using var document = JsonDocument.Parse(json);
+                var loaded = document.RootElement.Deserialize<AppSettings>();
                 if (loaded is not null)
                 {
+                    // Preserve supported legacy choices when confirmation is absent.
+                    // A duplicate or mis-cased choice can mask an explicit refusal.
+                    var expected = new HashSet<string>(StringComparer.Ordinal)
+                    {
+                        nameof(AppSettings.PartyPeerMode),
+                        nameof(AppSettings.PartyPeerChoiceConfirmed),
+                        nameof(AppSettings.PartyPeerIPv6Confirmed)
+                    };
+                    var consentNames = new HashSet<string>(expected, StringComparer.OrdinalIgnoreCase);
+                    foreach (var field in document.RootElement.EnumerateObject())
+                    {
+                        if (!consentNames.Contains(field.Name) || expected.Remove(field.Name)) continue;
+                        loaded.PartyPeerMode = "local";
+                        loaded.PartyPeerChoiceConfirmed = null;
+                        loaded.PartyPeerIPv6Confirmed = false;
+                        break;
+                    }
                     Settings = loaded;
                     Settings.Dlls ??= new List<DllEntry>();
                     Settings.AutoFireKeys ??= new List<AutoFireKeyConfig>();
@@ -510,6 +539,10 @@ namespace DNFLogin
                         Save();
                     }
 #endif
+                }
+                else
+                {
+                    Settings = new AppSettings();
                 }
             }
             catch
@@ -550,11 +583,13 @@ namespace DNFLogin
         /// <summary>
         /// 写入 JSON（保存设置同步写并重读）
         /// </summary>
-        public static void Save()
+        public static void Save() => TrySave();
+
+        internal static bool TrySave()
         {
             if (ConfigCleared)
             {
-                return;
+                return false;
             }
 
             try
@@ -565,10 +600,12 @@ namespace DNFLogin
                 Directory.CreateDirectory(ConfigDirectory);
                 var json = JsonSerializer.Serialize(Settings, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(ConfigPath, json);
+                return true;
             }
             catch
             {
                 // 写入失败不阻塞登录
+                return false;
             }
         }
 

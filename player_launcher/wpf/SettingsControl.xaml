@@ -16,7 +16,8 @@
             <RadioButton x:Name="NavAbout" Content="关于" GroupName="SettingsSubNav" Style="{StaticResource SubNavRadioStyle}" Margin="24,0,0,0" />
         </StackPanel>
         <Grid Grid.Row="1">
-            <Grid x:Name="PageSettings" Margin="40,28,40,20">
+            <ScrollViewer x:Name="PageSettings" Margin="40,28,36,20" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <Grid Margin="0,0,4,0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -47,6 +48,20 @@
                         <RadioButton x:Name="RadioExit" Grid.Row="2" Content="退出启动器" GroupName="CloseBehavior" Style="{StaticResource RadioStyle}" Checked="CloseBehavior_Checked" Margin="0,10,0,0" />
                     </Grid>
                 </Border>
+                <Border Grid.Row="3" Background="#222329" CornerRadius="16" Margin="0,20,0,0">
+                    <StackPanel Margin="18,14">
+                        <TextBlock Foreground="White" FontSize="14" FontWeight="SemiBold" Text="组队仅限玩家直连（下次启动游戏生效）" />
+                        <TextBlock TextWrapping="Wrap" Foreground="#FFDFAC" FontSize="13" Margin="0,6,0,0" Text="正式服处理组队信令。组队同步数据只通过玩家间的 UDP 或 WSS 直传，直连失败时服务器不会代转。" />
+                        <TextBlock TextWrapping="Wrap" Foreground="#E6FFFFFF" FontSize="13" Margin="0,6,0,0" Text="跨设备直连会向获授权的队友共享 IPv4 地址和端口，可能包含公网地址。自动模式可能临时监听公网端口。只有选择“自动 IPv4+IPv6”才同意额外共享可用的 IPv6 地址和端口。" />
+                        <WrapPanel Margin="0,5,0,10">
+                            <RadioButton x:Name="PeerLocal" Content="仅同机" GroupName="PartyMode" Style="{StaticResource RadioStyle}" Margin="0,7,24,0"/>
+                            <RadioButton x:Name="PeerAuto" Content="自动 IPv4" GroupName="PartyMode" Style="{StaticResource RadioStyle}" Margin="0,7,24,0"/>
+                            <RadioButton x:Name="PeerDual" Content="自动 IPv4+IPv6" GroupName="PartyMode" Style="{StaticResource RadioStyle}" Margin="0,7,24,0"/>
+                            <RadioButton x:Name="PeerPublic" Content="同机和跨网 UDP" GroupName="PartyMode" Style="{StaticResource RadioStyle}" Margin="0,7,24,0"/>
+                            <RadioButton x:Name="PeerLan" Content="指定局域网 UDP / WSS" GroupName="PartyMode" Style="{StaticResource RadioStyle}" Margin="0,7,0,0"/>
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
                 <Button x:Name="ClearAllConfigButton" Grid.Row="4" Content="清除所有配置" Height="36" FontSize="13" Foreground="White" Cursor="Hand" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,14,0,0" Click="ClearAllConfigButton_Click">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
@@ -65,6 +80,7 @@
                     </Button.Template>
                 </Button>
             </Grid>
+            </ScrollViewer>
             <Grid x:Name="PageAbout" Visibility="Collapsed">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                     <TextBlock x:Name="AboutVersionText" Text="YH登录器" Foreground="White" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" />

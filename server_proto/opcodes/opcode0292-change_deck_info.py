@@ -13,6 +13,7 @@ Stage3 live 2026-07-22：
 """
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from game.chain_loader import load_chain
@@ -66,12 +67,22 @@ class ChangeDeckInfo0292Service:
             return [], base + "; reject=no_character"
 
         repo = self.server._repo()
-        ok, note, result = repo.try_save_knight_shield_deck(
-            int(cid),
-            parsed,
-            job=int(job),
-        )
-        deck = repo.load_knight_shield_deck(int(cid))
+        database_errors = (sqlite3.Error,)
+        if getattr(repo, "mysql_backend", None) is not None:
+            from pymysql import MySQLError
+            database_errors += (MySQLError,)
+        try:
+            ok, note, result = repo.try_save_knight_shield_deck(
+                int(cid),
+                parsed,
+                job=int(job),
+            )
+        except database_errors as exc:
+            ok, note, result = False, "knight_shield_storage_error:%s" % type(exc).__name__, {}
+        try:
+            deck = repo.load_knight_shield_deck(int(cid))
+        except database_errors as exc:
+            return [], "%s; deck_read_failed:%s" % (base, type(exc).__name__)
         packets = [
             self.server._codec_response(
                 1,

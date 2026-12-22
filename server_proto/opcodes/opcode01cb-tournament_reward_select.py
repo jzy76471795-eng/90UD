@@ -93,32 +93,33 @@ class TournamentRewardSelect01CBService:
                         )
                     )
             elif int(reward.item_id) > 0 and int(reward.amount) > 0:
-                ok, grant_note, slot = repo.grant_inventory_item(
-                    character_id,
-                    int(reward.item_id),
-                    int(reward.amount),
-                )
-                if ok and int(slot) >= 0:
-                    row = repo.get_inventory_item_at(
+                with repo.inventory_transaction_scope():
+                    ok, grant_note, slot = repo.grant_inventory_item(
                         character_id,
-                        list_type=0,
-                        slot_index=int(slot),
+                        int(reward.item_id),
+                        int(reward.amount),
                     )
-                    projected_item_id = int(
-                        (row or {}).get("item_template_id", reward.item_id)
-                        or reward.item_id
-                    )
-                    projected_count = int(
-                        (row or {}).get("stack_count", reward.amount)
-                        or reward.amount
-                    )
-                    update_entries.append(
-                        (
-                            int(slot) & 0xFFFF,
-                            projected_item_id & 0xFFFFFFFF,
-                            projected_count & 0xFFFFFFFF,
+                    if ok and int(slot) >= 0:
+                        row = repo.get_inventory_item_at(
+                            character_id,
+                            list_type=0,
+                            slot_index=int(slot),
                         )
-                    )
+                        projected_item_id = int(
+                            (row or {}).get("item_template_id", reward.item_id)
+                            or reward.item_id
+                        )
+                        projected_count = int(
+                            (row or {}).get("stack_count", reward.amount)
+                            or reward.amount
+                        )
+                        update_entries.append(
+                            (
+                                int(slot) & 0xFFFF,
+                                projected_item_id & 0xFFFFFFFF,
+                                projected_count & 0xFFFFFFFF,
+                            )
+                        )
             else:
                 ok = True
                 grant_note = "empty_reward"

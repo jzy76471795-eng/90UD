@@ -109,6 +109,7 @@ def handle_claim_adventure_dispatch_reward_057d(
         expected_area_index=area.area_index,
         required_character_level=area.required_character_level,
         rewards=rewards_with_metadata,
+        expected_state=state,
     )
     if not ok:
         return _failure(server, detail)

@@ -153,6 +153,9 @@ class Teleport00EDService:
         if character_id is None:
             return [], base + "; reject=no_selected_character"
 
+        from game.character.pvp_landing import is_duel_landing_session
+        if is_duel_landing_session(session):
+            return [], base + "; reject=duel_town"
         from game.raid.landing import is_raid_waiting_position
         if is_raid_waiting_position(session, character_id):
             return [], base + "; reject=anton_waiting_position"

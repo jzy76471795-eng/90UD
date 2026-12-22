@@ -52,7 +52,8 @@ class MonsterHit0026Service:
                         body_e = (payloads.build_item_list_update_000e([(slot, 3037, amount, 0)], list_type=0)
                                   if amount > 0 else payloads.build_item_list_clear_slot_000e(slot, list_type=0))
                         packet = self.server._codec_response(0, 0x000E, body_e)
-                        return [packet], "C1/0026 COLORLESS_SKILL skill=%d spent=%d" % (skill_id, stock["removed"])
+                        return [packet], "C1/0026 COLORLESS_SKILL skill=%d spent=%d prepaid=%d accepted=%d" % (
+                            skill_id, stock["removed"], stock.get("prepaid", 0), consumed)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 return [], "C1/0026 quest skill rejected=%s" % type(exc).__name__
         note = (

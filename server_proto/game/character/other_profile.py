@@ -78,7 +78,7 @@ def handle(server, session, target):
         from game.character.adventure_group import calculate_adventure_group_for_character
         from game.guild.guild_repository import GuildRepository
         from game.character.payloads import build_userinfo_subtype0_min
-        guild = GuildRepository(repo.db_path).get_guild_for_character(target)
+        guild = GuildRepository.for_character_repository(repo).get_guild_for_character(target)
         adventure = calculate_adventure_group_for_character(repo, record)
         appearance = build_userinfo_subtype0_min(record, equipment,
             guild_id=int(guild.guild_id) if guild else 0, guild_name=guild.display_name if guild else '')

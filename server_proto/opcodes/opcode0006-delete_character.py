@@ -107,7 +107,15 @@ class CharDeleteCharacterService:
         # 可被重新创建,不再触发 characters.name UNIQUE 冲突导致创建卡住。
         # physical_delete 内会把剩余槽位收口为 0..n-1。
         deleted_slot = int(target.slot_index)
-        repo.physical_delete(target.character_id)
+        from game.character.deletion_history import UnsettledCharacterAssets
+        from game.native_chat import dstring
+
+        try:
+            repo.physical_delete(target.character_id)
+        except UnsettledCharacterAssets as exc:
+            failure = self.server._codec_response(1, 0x0006, b"\x00\x15")
+            message = self.server._codec_response(0, 0x0041, b"\x00\x00" + dstring("系统".encode()) + b"\x00" + dstring(str(exc).encode()))
+            return [failure, message], "DELETE_CHARACTER pending assets: " + str(exc)
         # 回显客户端请求的 slot（客户端本地选中索引），不是 densify 后的新映射。
         success_body = b"\x01\x00" + (slot_index & 0xFFFF).to_bytes(2, "little")
         packets = [self.server._codec_response(1, 0x0006, success_body)]

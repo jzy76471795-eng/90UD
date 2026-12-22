@@ -21,7 +21,7 @@ Stage3 直播（2026-07-19 11:43 商店买 战吼水晶）::
   - 不可买：S1/0015 失败 ACK（解锁商店 UI，不入库）
 """
 from __future__ import annotations
-from contextlib import nullcontext
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.shop.purchase_limits import reservation,notice,rule_for
 
 import struct
@@ -36,7 +36,7 @@ from game.character.character_db import (
     is_virtual_inventory_grant,
     parse_virtual_premium_grant,
 )
-from game.character.item_metadata import GOLD_CUBE_FRAGMENT_ID, resolve_item_metadata
+from game.character.item_metadata import resolve_item_metadata
 from game.character.revive_coin import is_revive_coin_grant_item_id
 from game.character.payloads import (
     build_avatar_item_list_mode0,
@@ -62,6 +62,10 @@ BUY_ITEM_ERROR_MATERIAL_NOT_ENOUGH = 0x11
 JONATHAN_NPC_ID = 476
 REFINED_TERRANIUM_ID = 10158964
 RAID_FATE_MATERIAL = 10304529
+EINCRAD_STRATEGY_BOOK = 10007345
+EINCRAD_STRATEGY_BOOK_BOX = 10004416
+ASUNA_CHRONICLE_BOXES = range(10004362, 10004380)
+RETIRED_SERIA_GOODS = frozenset((1038, 1204, 1232, 10151463, 10157166, 10157168, 10157169, 10157835, 10157836, 10158900, 202690001))
 
 
 @lru_cache(maxsize=1)
@@ -150,6 +154,12 @@ class SimpleInventoryItem:
         self.instance_value = max(0, int(instance_value or 0)) & 0xFFFFFFFF
         self.item_kind = str(item_kind or "")
         self.seal_flag = max(0, int(seal_flag or 0)) & 0xFF
+
+
+class _BuySettlementRejected(Exception):
+    def __init__(self, reason: str, error_code: int = BUY_ITEM_ERROR_INVENTORY_FULL):
+        super().__init__(reason)
+        self.error_code = error_code
 
 
 def parse_buy_item_body(plain: bytes) -> dict[str, Any] | None:
@@ -337,17 +347,37 @@ class BuyItem0015Service:
 
         if item_id in EXCLUSIVE_ITEMS and (raid_shop_enabled() or item_id != 10304528):
             return _fail("reject=adventure_raid_exchange_only")
+        if item_id == 10098032:
+            from game.npc_gift import _area_npcs
+
+            try:
+                nearby = _area_npcs(getattr(session, "cur_town_id", None), getattr(session, "cur_area_id", None))
+            except KeyError:
+                return _fail("reject=retired_seria_fatigue_area_unavailable", err=0x13)
+            if not nearby.intersection({3030, 3031}):
+                return _fail("reject=retired_seria_fatigue", err=0x13)
+        if item_id in RETIRED_SERIA_GOODS:
+            return _fail("reject=retired_seria_goods", err=0x13)
         meta = resolve_item_metadata(item_id)
+        if item_id == EINCRAD_STRATEGY_BOOK:
+            # The old Simona exchange used event dungeon data that expired in 2015.
+            return _fail("reject=eincrad_dungeon_exchange_expired")
+        if item_id == EINCRAD_STRATEGY_BOOK_BOX:
+            return _fail("reject=eincrad_book_box_package_reward")
         kind = str(meta.item_kind or "")
         # S4: special/unknown 拒买
         if kind in {"special", "unknown", ""}:
             return _fail("reject=kind=%s note=%s" % (kind, meta.note))
 
+        effective_count = buy_count if meta.is_stackable or kind == "stackable" else 1
         unit_gold = max(0, int(meta.buy_gold))
-        total_gold = unit_gold * buy_count
+        total_gold = unit_gold * effective_count
         mat_id = int(meta.need_material_id or 0) if meta.is_material_exchange else 0
         mat_unit = int(meta.need_material_count or 0) if meta.is_material_exchange else 0
-        total_mat = mat_unit * buy_count
+        total_mat = mat_unit * effective_count
+        asuna_purchase = item_id in ASUNA_CHRONICLE_BOXES
+        if asuna_purchase and (mat_id != EINCRAD_STRATEGY_BOOK or total_mat <= 0 or total_gold):
+            return _fail("reject=asuna_exchange_terms")
         try:
             purchase_rules = rule_for(meta)
         except (ValueError, KeyError) as exc:
@@ -363,17 +393,6 @@ class BuyItem0015Service:
             mat_id == RAID_FATE_MATERIAL and total_mat > 0 and item_id in raid_fate_exchange_offers()
         )
         repo = self.server._repo()
-        have_gold = _wallet_gold(repo, int(cid))
-        if have_gold < total_gold:
-            return _fail(
-                "reject=gold have=%s need=%s" % (have_gold, total_gold), err=0x04
-            )
-
-        # Both sides of a cube exchange use the account inventory ledger.
-        scope = repo.inventory_transaction_scope() if (
-            jonathan_purchase or fate_purchase or (item_id == GOLD_CUBE_FRAGMENT_ID and total_mat)
-        ) else nullcontext()
-        effective_count = buy_count if meta.is_stackable or kind == 'stackable' else 1
         extra_costs = ()
         extra_updates = []
         if item_id in (10162064, 10162065):
@@ -384,90 +403,48 @@ class BuyItem0015Service:
                 extra_costs = costs[1:]
             except (ValueError, KeyError) as exc:
                 return _fail("reject=raid_ticket_terms " + str(exc), err=0x13)
-        with reservation(repo,int(cid),meta,effective_count) as quota, scope as transaction:
-            if not quota.allowed:
-                packets,note=_fail('reject='+quota.reason,err=0x13)
-                return [notice(self.server)]+packets,note
-            if jonathan_purchase or fate_purchase:
-                account_id = getattr(session, "account_id", None)
-                owner = transaction.execute(
-                    "SELECT account_id FROM characters WHERE character_id=? AND delete_flag=0",
-                    (cid,),
-                ).fetchone()
-                if owner is None or int(owner[0]) != account_id:
-                    return _fail("reject=exchange_owner_mismatch")
-            cost_primary_slot = -1
-            cost_remaining = 0
-            if total_mat > 0 and mat_id > 0:
-                counts = repo.count_inventory_items_by_template(
-                    int(cid), list_type=0, item_ids=[mat_id]
-                )
-                have_mat = int(counts.get(mat_id, 0) or 0)
-                if have_mat < total_mat:
-                    return _fail(
-                        "reject=material id=%s have=%s need=%s"
-                        % (mat_id, have_mat, total_mat),
-                        err=BUY_ITEM_ERROR_MATERIAL_NOT_ENOUGH,
-                    )
-
-            for material, unit in extra_costs:
-                ok, note, detail = repo.consume_inventory_by_template(
-                    int(cid), material, unit * buy_count, list_type=0
-                )
-                if not ok:
-                    return _fail("reject=raid_material " + note, err=BUY_ITEM_ERROR_MATERIAL_NOT_ENOUGH)
-                extra_updates.append((material, detail))
-
-            # 1) 先扣材料（不足已在上面拦截）
-            if total_mat > 0 and mat_id > 0:
-                mok, mnote, mdetail = repo.consume_inventory_by_template(
-                    int(cid), mat_id, total_mat, list_type=0
-                )
-                if not mok:
-                    return _fail(
-                        "consume_mat_fail %s" % mnote,
-                        err=BUY_ITEM_ERROR_MATERIAL_NOT_ENOUGH,
-                    )
-                cost_primary_slot = int(mdetail.get("primary_slot") or -1)
-                cost_remaining = int(mdetail.get("remaining_at_primary") or 0)
-                base_mat_note = mnote
-            else:
-                base_mat_note = "no_material"
-
-            # 2) 扣金币
-            updated_gold = have_gold
-            if total_gold > 0:
-                gok, gnote, updated_gold = repo.spend_wallet_gold(int(cid), total_gold)
-                if not gok:
-                    # 尽力回滚材料
+        try:
+            with repo.inventory_transaction_scope() as transaction:
+                account_id = getattr(session, "account_id", None) or self.server.account_id
+                if repo.get_account_id_for_character(cid) != account_id:
+                    raise _BuySettlementRejected("reject=exchange_owner_mismatch")
+                with reservation(repo, cid, meta, effective_count) as quota:
+                    if not quota.allowed:
+                        packets, note = _fail('reject=' + quota.reason, err=0x13)
+                        return [notice(self.server)] + packets, note
+                    cost_primary_slot = -1
+                    cost_remaining = 0
+                    base_mat_note = "no_material"
+                    for material, unit in extra_costs:
+                        ok, note, detail = repo.consume_inventory_by_template(cid, material, unit * effective_count, list_type=0)
+                        if not ok:
+                            raise _BuySettlementRejected("reject=raid_material " + note, BUY_ITEM_ERROR_MATERIAL_NOT_ENOUGH)
+                        extra_updates.append((material, detail))
                     if total_mat > 0 and mat_id > 0:
-                        repo.grant_inventory_item(int(cid), mat_id, total_mat)
-                    return _fail("spend_gold_fail %s" % gnote)
-            else:
-                updated_gold = _wallet_gold(repo, int(cid))
-                gnote = "gold0"
+                        ok, base_mat_note, detail = repo.consume_inventory_by_template(cid, mat_id, total_mat, list_type=0)
+                        if not ok:
+                            raise _BuySettlementRejected("consume_mat_fail " + base_mat_note, BUY_ITEM_ERROR_MATERIAL_NOT_ENOUGH)
+                        cost_primary_slot = int(detail.get("primary_slot") or -1)
+                        cost_remaining = int(detail.get("remaining_at_primary") or 0)
+                    if total_gold > 0:
+                        ok, gnote, updated_gold = repo.spend_wallet_gold(cid, total_gold)
+                        if not ok:
+                            raise _BuySettlementRejected("spend_gold_fail " + gnote)
+                    else:
+                        updated_gold, gnote = _wallet_gold(repo, cid), "gold0"
 
-            # 3) 入库
-            effective_count = buy_count if meta.is_stackable or kind == "stackable" else 1
-            ok, grant_note, slot = repo.grant_inventory_item(
-                int(cid), int(item_id), int(effective_count)
-            )
-            virtual_grant = bool(ok and is_virtual_inventory_grant(grant_note))
-            if not ok or (int(slot) < 0 and not virtual_grant):
-                # 回滚金币与材料
-                if total_gold > 0:
-                    repo.grant_wallet_gold(int(cid), total_gold)
-                if total_mat > 0 and mat_id > 0:
-                    repo.grant_inventory_item(int(cid), mat_id, total_mat)
-                return _fail("grant_fail %s" % grant_note)
+                    ok, grant_note, slot = repo.grant_inventory_item(cid, item_id, effective_count, require_full_capacity=True)
+                    virtual_grant = bool(ok and is_virtual_inventory_grant(grant_note))
+                    if not ok or (int(slot) < 0 and (asuna_purchase or not virtual_grant)):
+                        raise _BuySettlementRejected("grant_fail " + grant_note)
 
-            if jonathan_purchase:
-                record_game_actions(
-                    transaction, account_id, "jonathan_refined_terranium_spent", (uuid4().hex,),
-                )
-            if fate_purchase:
-                record_game_actions(transaction, account_id, "raid_fate_spent", (uuid4().hex,))
-            quota.commit()
+                    if jonathan_purchase:
+                        record_game_actions(transaction, account_id, "jonathan_refined_terranium_spent", (uuid4().hex,))
+                    if fate_purchase:
+                        record_game_actions(transaction, account_id, "raid_fate_spent", (uuid4().hex,))
+                    quota.commit()
+        except _BuySettlementRejected as exc:
+            return _fail(str(exc), err=exc.error_code)
         delivery_list_type = int(meta.inventory_list_type())
         row = repo.get_inventory_item_at(
             int(cid),
@@ -718,6 +695,9 @@ class BuyItem0015Service:
                     )
                 pkt_d, mode_d = self._emit(0, 0x000D, body_d)
                 packets.append(pkt_d)
+                append_inventory_refresh_locks(
+                    self.server, repo, cid, delivery_list_type, packets, notes,
+                )
                 notes.append(
                     "000D/%s list=%s n=%s"
                     % (mode_d, delivery_list_type, len(items))

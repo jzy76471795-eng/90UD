@@ -11,6 +11,16 @@ from game.player_assist import _town_target
 REQUEST = Struct("<HBHII")
 
 
+def _rejection_errors(server):
+    errors = (KeyError, ValueError, sqlite3.Error)
+    if getattr(server._repo(), "mysql_backend", None) is not None:
+        from mysql_backend import MySQLWriteGateUnavailable
+        from pymysql import MySQLError
+
+        errors += (MySQLError, MySQLWriteGateUnavailable)
+    return errors
+
+
 def handle_npc_gift(server, session, body, sequence):
     if not _town_target(session) or sequence is None or len(body) != REQUEST.size:
         return [server._codec_response(1, 0x00DE, b"\x00\x13")], "C1/00DE rejected invalid context"
@@ -23,7 +33,7 @@ def handle_npc_gift(server, session, body, sequence):
         if inventory != 0:
             raise ValueError("请从背包赠送道具")
         remaining, favor = settle_gift(server, session, npc, slot, item, quantity, uuid4().hex)
-    except (KeyError, ValueError, sqlite3.Error) as exc:
+    except _rejection_errors(server) as exc:
         return [server._codec_response(1, 0x00DE, b"\x00\x13")], f"C1/00DE rejected {exc}"
 
     # Stage3's normal-gift reader consumes these scalars; no bonus-reward tail.

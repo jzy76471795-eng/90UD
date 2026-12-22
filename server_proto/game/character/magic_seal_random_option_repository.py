@@ -69,7 +69,7 @@ def apply_magic_seal_option_change(
     updated_option: Any,
     gold_cost: int,
 ) -> tuple[bool, str, MagicSealOptionChangeSettlement | None]:
-    """Replace one option and deduct account gold in one ``BEGIN IMMEDIATE``."""
+    """Replace one option and deduct gold in one inventory transaction."""
     cid = int(character_id)
     slot = int(target_slot)
     expected_uid = int(expected_item_uid)
@@ -97,10 +97,12 @@ def apply_magic_seal_option_change(
     if int(replacement["type"]) in other_types:
         return False, "random_option_duplicate", None
 
-    repo._ensure_schema()
+    database_errors = (sqlite3.Error, TypeError, ValueError)
+    if getattr(repo, "mysql_backend", None) is not None:
+        from pymysql import MySQLError
+        database_errors += (MySQLError,)
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             character = conn.execute(
                 "SELECT account_id FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -188,7 +190,9 @@ def apply_magic_seal_option_change(
                     raw_extra_json,
                 ),
             )
-            if int(changed.rowcount or 0) != 1:
+            # MySQL can count an identical option rolled within the same second as zero changed rows.
+            unchanged_option = merged_extra_json == raw_extra_json and int(target[4] or 0) == 0
+            if int(changed.rowcount or 0) != 1 and not unchanged_option:
                 raise _MagicSealOptionChangeReject(
                     "target_item_changed_during_commit"
                 )
@@ -217,7 +221,7 @@ def apply_magic_seal_option_change(
         ), settlement
     except _MagicSealOptionChangeReject as exc:
         return False, str(exc), None
-    except (sqlite3.Error, TypeError, ValueError) as exc:
+    except database_errors as exc:
         return False, "magic_seal_option_change_transaction_error:%s:%s" % (
             type(exc).__name__,
             exc,

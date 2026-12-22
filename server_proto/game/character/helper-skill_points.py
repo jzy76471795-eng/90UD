@@ -160,7 +160,7 @@ def total_tp_for_level(level: int, bonus_tp: int = 0) -> int:
     return max(0, base + max(0, int(bonus_tp or 0)))
 
 
-def _bonus_from_repo(repo: Any, character_id: int) -> tuple[int, int]:
+def _bonus_from_repo(repo: Any, character_id: int, *, strict: bool = False) -> tuple[int, int]:
     if repo is None or int(character_id) <= 0:
         return 0, 0
     try:
@@ -174,6 +174,8 @@ def _bonus_from_repo(repo: Any, character_id: int) -> tuple[int, int]:
                 return 0, 0
             return int(row["bonus_sp"] or 0), int(row["bonus_tp"] or 0)
     except Exception:
+        if strict:
+            raise
         return 0, 0
 
 
@@ -186,17 +188,18 @@ def resolve_skill_point_protocol_state(
     bonus_tp: int | None = None,
     session: Any = None,
     job: int | None = None,
+    strict: bool = False,
 ) -> SkillPointProtocolState:
     """绝对 SP/TP 快照（0025 / skillinfo / 学技能 ACK）。
 
     优先读 character_skill_points 持久化 remaining；
     无账本时按等级 total 派生并（有 repo 时）ensure 落库。
-    Page1 镜像 page0 池（本服尚未独立 PVP 树扣点）。
+    决斗频道在角色独立存档中读取两页各自的余额。
     """
     lv = max(1, min(255, int(level or 1)))
     cid = int(character_id or 0)
     if bonus_sp is None or bonus_tp is None:
-        b_sp, b_tp = _bonus_from_repo(repo, cid)
+        b_sp, b_tp = _bonus_from_repo(repo, cid, strict=strict)
         if bonus_sp is None:
             bonus_sp = b_sp
         if bonus_tp is None:
@@ -228,11 +231,18 @@ def resolve_skill_point_protocol_state(
                 level=lv,
                 bonus_sp=int(bonus_sp or 0),
                 bonus_tp=int(bonus_tp or 0),
+                strict=strict,
             )
             page0_sp = int(ledger["remaining_sp"]) & 0xFFFF
-            page1_sp = page0_sp
+            other = {"remaining_sp": 0, "remaining_tp": 0}
+            if repo.skill_page_state(cid)[0]:
+                from game.character.skill_styles import ensure_second
+                ensure_second(repo, cid)
+                other = ensure_skill_points_ledger(repo, character_id=cid, job=job_i, level=lv,
+                                                   bonus_sp=bonus_sp, bonus_tp=bonus_tp, page=1, strict=strict)
+            page1_sp = int(other["remaining_sp"]) & 0xFFFF
             page0_tp = int(ledger["remaining_tp"]) & 0xFFFF
-            page1_tp = page0_tp
+            page1_tp = int(other["remaining_tp"]) & 0xFFFF
             return SkillPointProtocolState(
                 page0_sp=page0_sp,
                 page1_sp=page1_sp,
@@ -240,7 +250,8 @@ def resolve_skill_point_protocol_state(
                 page1_tp=page1_tp,
             )
         except Exception:
-            pass
+            if strict:
+                raise
 
     page0_sp = total_sp_for_level(lv, int(bonus_sp or 0))
     page1_sp = page0_sp
@@ -258,10 +269,12 @@ def ensure_skill_points_ledger(
     repo: Any,
     *,
     character_id: int,
+    page: int = 0,
     job: int,
     level: int,
     bonus_sp: Optional[int] = None,
     bonus_tp: Optional[int] = None,
+    strict: bool = False,
 ) -> dict[str, int]:
     """确保 character_skill_points 与等级同步，返回账本 dict。
 
@@ -276,7 +289,7 @@ def ensure_skill_points_ledger(
     lv = max(1, min(255, int(level or 1)))
     job_i = int(job) & 0xFF
     if bonus_sp is None or bonus_tp is None:
-        persisted_sp, persisted_tp = _bonus_from_repo(repo, cid)
+        persisted_sp, persisted_tp = _bonus_from_repo(repo, cid, strict=strict)
         if bonus_sp is None:
             bonus_sp = persisted_sp
         if bonus_tp is None:
@@ -284,18 +297,25 @@ def ensure_skill_points_ledger(
     total_sp = total_sp_for_level(lv, int(bonus_sp or 0))
     total_tp = total_tp_for_level(lv, int(bonus_tp or 0))
 
+    from game.character.skill_styles import rebuild_needed, mark_rebuilt
+    page_args = {"page": page}
+    rebuild = page == 0 and not repo.is_pvp_skill_profile and rebuild_needed(repo, cid)
     existing = None
     try:
-        existing = repo.get_character_skill_points(cid)
+        existing = repo.get_character_skill_points(cid, **page_args)
     except Exception:
+        if strict:
+            raise
         existing = None
 
     def _spent() -> tuple[int, int]:
         skill_data = load_chain("helper-skill_data.py")
         rows = []
         try:
-            rows = repo.load_character_skills(cid, page=0) or []
+            rows = repo.load_character_skills(cid, page=page) or []
         except Exception:
+            if strict or rebuild:
+                raise
             rows = []
         pairs = [
             (int(r.get("skill_id", 0) or 0), int(r.get("level", 0) or 0))
@@ -303,35 +323,45 @@ def ensure_skill_points_ledger(
         ]
         # 尽量带 grow_type，使转职送技不计入已消耗 SP
         grow = 0
+        role_job = job_i
         try:
             with repo.open() as conn:
                 row = conn.execute(
-                    "SELECT grow_type FROM characters "
+                    "SELECT grow_type,job FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
                     (cid,),
                 ).fetchone()
                 if row is not None:
                     grow = int(row["grow_type"] or 0) & 0xFF
+                    role_job = int(row["job"] or 0) & 0xFF
         except Exception:
+            if strict:
+                raise
             grow = 0
-        free_floor = skill_data.free_baseline_levels(job_i, grow)
-        return skill_data.compute_spent_points(job_i, pairs, free_floor=free_floor)
+        free_floor = skill_data.free_baseline_levels(role_job, grow)
+        return skill_data.compute_spent_points(role_job, pairs, free_floor=free_floor)
 
-    if existing is None or int(existing.get("synced_level") or 0) <= 0:
+    if rebuild or existing is None or int(existing.get("synced_level") or 0) <= 0:
         spent_sp, spent_tp = _spent()
         remain_sp = max(0, total_sp - spent_sp)
         remain_tp = max(0, total_tp - spent_tp)
         try:
-            repo.upsert_character_skill_points(
+            written = repo.upsert_character_skill_points(
                 cid,
                 total_sp=total_sp,
                 remaining_sp=remain_sp,
                 total_tp=total_tp,
                 remaining_tp=remain_tp,
                 synced_level=lv,
+                **page_args,
             )
+            if written and rebuild:
+                mark_rebuilt(repo, cid)
+            if strict and not written:
+                raise RuntimeError("character skill point write rejected")
         except Exception:
-            pass
+            if strict:
+                raise
         return {
             "total_sp": total_sp,
             "remaining_sp": remain_sp,
@@ -353,16 +383,20 @@ def ensure_skill_points_ledger(
         remain_sp = max(0, min(total_sp, remain_sp))
         remain_tp = max(0, min(total_tp, remain_tp))
         try:
-            repo.upsert_character_skill_points(
+            written = repo.upsert_character_skill_points(
                 cid,
                 total_sp=total_sp,
                 remaining_sp=remain_sp,
                 total_tp=total_tp,
                 remaining_tp=remain_tp,
                 synced_level=lv,
+                **page_args,
             )
+            if strict and not written:
+                raise RuntimeError("character skill point write rejected")
         except Exception:
-            pass
+            if strict:
+                raise
         return {
             "total_sp": total_sp,
             "remaining_sp": remain_sp,

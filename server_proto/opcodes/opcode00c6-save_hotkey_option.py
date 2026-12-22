@@ -575,47 +575,50 @@ class SaveHotkeyOption00C6Service:
                     account_id,
                     getattr(self.server, "account_m_id", "10038"),
                 )
-            current_slots, _current_text, migration_note = (
-                ensure_account_hotkey_profile(
-                    repo,
-                    account_id,
-                    character_id=int(cid),
-                    character_job=character_job,
+            with repo.inventory_transaction_scope():
+                if repo.get_account_id_for_character(int(cid)) != account_id:
+                    return [], "%s; skip=character_owner_mismatch" % base
+                current_slots, _current_text, migration_note = (
+                    ensure_account_hotkey_profile(
+                        repo,
+                        account_id,
+                        character_id=int(cid),
+                        character_job=character_job,
+                    )
                 )
-            )
-            job_defaults = default_hotkey_slots_for_job(character_job)
-            slots, _wire_text_core, parse_note = parse_save_hotkey_00c6(
-                body or b"",
-                default_slots=current_slots,
-            )
-            if slots is None:
-                return [], "%s; parse_fail %s" % (base, parse_note)
-
-            if len(slots) < HOTKEY_SLOT_COUNT:
-                slots = normalize_hotkey_slots(slots, count=HOTKEY_SLOT_COUNT)
-            elif len(slots) > HOTKEY_SLOT_COUNT + 32:
-                slots = list(slots[: HOTKEY_SLOT_COUNT + 32])
-
-            # Persist a complete canonical table. Sparse C2S text means
-            # "unchanged" for omitted lines, so replaying it alone would lose
-            # earlier account edits on another character.
-            text_core = build_stage3_hotkey_text_core(slots)
-            profile_type = hotkey_profile_type_for_job(character_job)
-            ok_acc = bool(
-                repo.save_account_hotkey_profile(
-                    account_id,
-                    profile_type,
-                    slots_to_blob(slots),
-                    text_core,
+                job_defaults = default_hotkey_slots_for_job(character_job)
+                slots, _wire_text_core, parse_note = parse_save_hotkey_00c6(
+                    body or b"",
+                    default_slots=current_slots,
                 )
-            )
-            if not ok_acc:
-                raise RuntimeError("account hotkey profile write returned false")
-            account_key_type = 0
-            if hasattr(repo, "get_account_hotkey_key_type"):
-                account_key_type = int(
-                    repo.get_account_hotkey_key_type(account_id) or 0
-                ) & 0xFF
+                if slots is None:
+                    return [], "%s; parse_fail %s" % (base, parse_note)
+
+                if len(slots) < HOTKEY_SLOT_COUNT:
+                    slots = normalize_hotkey_slots(slots, count=HOTKEY_SLOT_COUNT)
+                elif len(slots) > HOTKEY_SLOT_COUNT + 32:
+                    slots = list(slots[: HOTKEY_SLOT_COUNT + 32])
+
+                # Persist a complete canonical table. Sparse C2S text means
+                # "unchanged" for omitted lines, so replaying it alone would lose
+                # earlier account edits on another character.
+                text_core = build_stage3_hotkey_text_core(slots)
+                profile_type = hotkey_profile_type_for_job(character_job)
+                ok_acc = bool(
+                    repo.save_account_hotkey_profile(
+                        account_id,
+                        profile_type,
+                        slots_to_blob(slots),
+                        text_core,
+                    )
+                )
+                if not ok_acc:
+                    raise RuntimeError("account hotkey profile write returned false")
+                account_key_type = 0
+                if hasattr(repo, "get_account_hotkey_key_type"):
+                    account_key_type = int(
+                        repo.get_account_hotkey_key_type(account_id) or 0
+                    ) & 0xFF
         except Exception as exc:
             return [], "%s; store_fail cid=%s err=%r; %s" % (
                 base,

@@ -82,11 +82,16 @@ func (p *publishingUI) publishPVF() {
 		version = time.Now().In(chinaTime).Format("20060102_150405")
 		p.releaseVersion.SetText(version)
 	}
+	updateURL, clientURL, err := p.readPublishingURLs()
+	if err != nil {
+		p.pvfOutput.SetText(err.Error())
+		return
+	}
 	enabled := p.releaseEnabled.Checked()
 	if !walkConfirm(p.window, "确认发布PVF版本", fmt.Sprintf("版本：%s\r\n文件：%s\r\nSHA256：%s\r\n启用：%t\r\n将写入玩家HTTPS使用的版本与密钥，是否继续？", version, result.OutputPath, result.OutputSHA256, enabled)) {
 		return
 	}
-	value := pvfVersion{Version: version, SHA: result.OutputSHA256, Key: result.NewKeySet, SourceSHA: result.SourceSHA256, URL: p.updateURL.Text(), ClientURL: p.clientURL.Text(), Enabled: enabled, Confirm: true}
+	value := pvfVersion{Version: version, SHA: result.OutputSHA256, Key: result.NewKeySet, SourceSHA: result.SourceSHA256, URL: updateURL, ClientURL: clientURL, Enabled: enabled, Confirm: true}
 	var receipt adminapi.Receipt
 	managerJob("PVF管理", "发布版本", func(c *adminapi.Client) error {
 		sha, err := sha256File(result.OutputPath)
@@ -135,9 +140,6 @@ func (p *publishingUI) disableCurrentPVF() {
 	})
 }
 func (p *publishingUI) fillPlayerDefaults() {
-	if p.loginURL != nil && p.loginURL.Text() == "" {
-		p.loginURL.SetText("https://127.0.0.1:17605")
-	}
 	if p.loginCertificate != nil && p.loginCertificate.Text() == "" {
 		p.loginCertificate.SetText(filepath.Join(localDataDirectory(), "server-cert.pem"))
 	}

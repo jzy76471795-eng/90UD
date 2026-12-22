@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from game.character.clone_appearance import preserve_appearance
 from game.character.character_db import (
     CharacterRepository,
     _userinfo_equipment_raw_entry,
@@ -62,13 +63,7 @@ def _state_tx(
     character_id: int,
 ) -> Optional[tuple[int, int]]:
     cid = int(character_id)
-    conn.execute(
-        "INSERT OR IGNORE INTO character_avatar_closet_state "
-        "(character_id, unlocked_set_count, current_set_index) "
-        "SELECT character_id, 2, 0 FROM characters "
-        "WHERE character_id = ? AND delete_flag = 0",
-        (cid,),
-    )
+    CharacterRepository._seed_avatar_closet_state_tx(conn, cid)
     row = conn.execute(
         "SELECT unlocked_set_count, current_set_index "
         "FROM character_avatar_closet_state WHERE character_id = ?",
@@ -124,7 +119,8 @@ def move_avatar_closet_item(
 
     try:
         with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             state = _state_tx(conn, cid)
             if state is None:
                 return False, "character_missing", result
@@ -302,7 +298,6 @@ def change_avatar_closet_display_set(
     target_set_index: int,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Persist the set shown by the closet UI and Seria-room mannequin."""
-    repo._ensure_schema()
     cid = int(character_id)
     target = int(target_set_index)
     detail: dict[str, Any] = {
@@ -313,8 +308,7 @@ def change_avatar_closet_display_set(
         return False, "invalid_character_or_set", detail
 
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             state = _state_tx(conn, cid)
             if state is None:
                 return False, "character_missing", detail
@@ -410,7 +404,9 @@ def _insert_worn_avatar_in_inventory_tx(
             int(worn["expire_time"] or 0) & 0xFFFFFFFF,
             int(worn["marker_16"] or 0) & 0xFFFF,
             int(worn["equipment_lock_id"] or 0) & 0xFF,
-            _serialize_extra_json_without_closet_source(worn["extra_json"]),
+            _serialize_extra_json_without_closet_source(
+                preserve_appearance(worn["extra_json"], worn["clear_avatar_id"])
+            ),
         ),
     )
 
@@ -453,7 +449,6 @@ def select_avatar_closet_outfit(
     target_set_index: int,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Project one persistent list33 outfit without changing the display set."""
-    repo._ensure_schema()
     cid = int(character_id)
     target = int(target_set_index)
     detail: dict[str, Any] = {
@@ -468,8 +463,7 @@ def select_avatar_closet_outfit(
         return False, "invalid_character_or_set", detail
 
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             state = _state_tx(conn, cid)
             if state is None:
                 return False, "character_missing", detail
@@ -624,6 +618,12 @@ def select_avatar_closet_outfit(
 
                 if worn is not None:
                     if worn_is_closet_projection:
+                        from game.character.collectbox_buff import preserve_closet_registration
+
+                        preserve_closet_registration(
+                            conn, cid, wear_slot, int(worn["item_id"]),
+                            _extra_json_object(worn.get("extra_json")),
+                        )
                         released_closet_projection_slots.append(
                             (wear_slot, worn_source_uid)
                         )

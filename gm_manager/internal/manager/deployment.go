@@ -10,6 +10,9 @@ import (
 
 func (s *Service) runtimeRoot() (string, error) {
 	root := s.config.ManagerDirectory
+	if s.config.MySQLRehearsal != nil {
+		root = filepath.Join(s.config.DataDirectory, "deployment-runtime")
+	}
 	if !filepath.IsAbs(root) {
 		return "", fail(503, "runtime_unconfigured", "未配置独立GM运行目录")
 	}
@@ -57,7 +60,7 @@ func (s *Service) downloadConfig(w http.ResponseWriter, r *http.Request) {
 	serveHashedFile(w, r, filepath.Join(root, "go-manager.json"))
 }
 func (s *Service) downloadPVF(w http.ResponseWriter, r *http.Request) {
-	serveHashedFile(w, r, filepath.Join(s.config.ServerRoot, "Script.pvf"))
+	serveHashedFile(w, r, s.pvfSourcePath())
 }
 func (s *Service) ShutdownRequested() <-chan struct{} { return s.shutdown }
 func (s *Service) retiredUpdater(w http.ResponseWriter, r *http.Request) {

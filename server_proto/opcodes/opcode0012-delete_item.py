@@ -52,6 +52,7 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.chain_loader import load_chain
 from game.character.inventory_item_view import InventoryItemView
 from game.character.payloads import build_item_list_mode0
@@ -211,6 +212,11 @@ def parse_delete_item_body(plain: bytes) -> dict[str, Any]:
                     "item_template_id": int(item_id) & 0xFFFFFFFF,
                     "stack_count": max(1, int(count)),
                     "action": int(action),
+                    "explicit_material": (
+                        action == 2 and slot == 358 and item_id == 3037 and count > 0
+                        and fields == {2: [0], 3: [nested_blob], 4: [0]}
+                        and nested_fields == {1: [2], 2: [slot], 3: [item_id], 4: [count]}
+                    ),
                 }
             )
             return out
@@ -275,13 +281,15 @@ def build_delete_item_ack_0012(
     return bytes([0x00, int(error_code) & 0xFF])
 
 
-def build_delete_item_completion_0012() -> bytes:
+def build_delete_item_completion_0012(*, quiet: bool = False) -> bytes:
     """S0/0x0012 库存动作完成通知：空 ``u16 entry_count``。
 
     Stage3 ``S2C_handler_opcode18_sub_16597B0`` 先读该计数；无条目时仍会
     清空 ``dword_4189AEC`` 的库存等待态。账号小晶体在副本中是虚拟 Main
     槽，S1 ACK 与 S0/000E 只更新提示和格子，不能完成这一动作队列。
     """
+    if quiet:
+        return _payloads.build_quiet_inventory_completion_0012()
     return struct.pack("<H", 0)
 
 
@@ -354,7 +362,8 @@ class DeleteItem0012Service:
             return self.server._raw_response(flag, opcode, body), "raw"
         return self.server._codec_response(flag, opcode, body), "codec"
 
-    def handle_delete_item_0012(self, body: bytes, *, session: Any = None) -> tuple[list[bytes], str]:
+    def handle_delete_item_0012(self, body: bytes, *, session: Any = None,
+                                sequence: int | None = None) -> tuple[list[bytes], str]:
         if not env_bool("USDOF_GAME_HANDLE_DELETE_ITEM_0012", True):
             return [], "C1/0012 DELETE_ITEM gate=OFF"
 
@@ -441,7 +450,7 @@ class DeleteItem0012Service:
             )
             pkt_e, mode_e = self._emit(0, 0x000E, body_e, "codec")
             packets.append(pkt_e)
-            body_done = build_delete_item_completion_0012()
+            body_done = build_delete_item_completion_0012(quiet=True)
             pkt_done, mode_done = self._emit(0, 0x0012, body_done, "codec")
             packets.append(pkt_done)
             return packets, (
@@ -505,6 +514,9 @@ class DeleteItem0012Service:
                     "durability": 0,
                     "seal_flag": 0,
                 }
+            elif (parsed.get("explicit_material") and sequence is not None and _in_dungeon_run(session)):
+                from game.quest.adventure_season1 import debit_reported_skill_material
+                ok, note, detail = debit_reported_skill_material(self.server, session, aid, count, sequence)
             elif is_account_cube:
                 ok, note, detail = repo.consume_cube_fragment(
                     int(aid), expect_tid, count
@@ -607,7 +619,7 @@ class DeleteItem0012Service:
             # Stage3 的 S0/0012 reader 即使 entry_count=0 也会收束库存
             # 动作队列。缺这条完成通知时，扣晶体后立刻离图会把忙状态带到
             # 下一副本，随后普通消耗品在客户端门禁处拦下，C1/002C 不出线。
-            body_done = build_delete_item_completion_0012()
+            body_done = build_delete_item_completion_0012(quiet=True)
             pkt_done, mode_done = self._emit(0, 0x0012, body_done, "codec")
             packets.append(pkt_done)
             notes.append(
@@ -662,6 +674,9 @@ class DeleteItem0012Service:
                 )
                 pkt_d, mode_d = self._emit(0, 0x000D, body_d, "codec")
                 packets.append(pkt_d)
+                append_inventory_refresh_locks(
+                    self.server, repo, cid, 0, packets, notes,
+                )
                 notes.append("000D/%s entries=%d" % (mode_d, len(items)))
             except Exception as exc:
                 notes.append("000D_err=%r" % (exc,))

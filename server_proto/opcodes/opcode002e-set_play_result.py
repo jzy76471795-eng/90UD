@@ -55,7 +55,8 @@ from game.character.adventure_group import (
     calculate_adventure_group_benefits_for_account,
     record_adventure_group_dungeon_clear,
 )
-from game.dungeon.clear_reward import build_clear_reward_plan
+from game.dungeon import hundred_floor_result as tower_result
+from game.dungeon.clear_reward import ClearRewardPlan, build_clear_reward_plan
 
 _payloads = load_chain("helper-dungeon_payloads.py")
 _exp = load_chain("helper-character_exp.py")
@@ -66,7 +67,6 @@ _levelup_userinfo1 = load_chain("helper-dungeon_levelup_userinfo1.py")
 _worldmap = load_chain("helper-dungeon_worldmap.py")
 _ally_companions = load_chain("helper-dungeon_ally_companions.py")
 _room_state = load_chain("helper-dungeon_room_state.py")
-_hundred_floor_progress = load_chain("helper-hundred_floor_tower_progress.py")
 _special_selector = load_chain("helper-special_dungeon_selector.py")
 _mirror_mission = load_chain("helper-another_arad_quest.py")
 _card_auto_flip = load_chain("flow-card_reward_auto_flip.py")
@@ -83,8 +83,6 @@ resolve_skill_point_protocol_state = _sp.resolve_skill_point_protocol_state
 worldmap_id_for_dungeon = _worldmap.worldmap_id_for_dungeon
 companion_progress_codes = _ally_companions.companion_progress_codes
 cleared_cells_snapshot = _room_state.cleared_cells_snapshot
-floor_for_dungeon = _hundred_floor_progress.floor_for_dungeon
-build_grief_progress_050e = _hundred_floor_progress.build_grief_progress_050e
 is_special_dungeon = _special_selector.is_special_dungeon
 build_special_selector_sync_packets = _special_selector.build_selector_sync_packets
 canonical_special_selector_progress_key = (
@@ -306,8 +304,12 @@ class SetPlayResult002EService:
         phase = int(getattr(session, "dungeon_clear_phase", 0) or 0) if session is not None else 0
         if not in_run:
             return [], base + "; reject=not_in_dungeon_run"
-        if phase >= 2:
+        tower = tower_result.is_tower(session)
+        if phase >= 2 and not tower:
             return [], base + "; ignore=already_settled phase=%s" % phase
+        from game.normal_party_run import settlement_ready_for
+        if settlement_ready_for(self.server, session) is False:
+            return [], base + "; reject=ordinary_group_clear_not_ready"
         if (
             session is not None
             and bool(getattr(session, "another_arad_active", False))
@@ -315,6 +317,13 @@ class SetPlayResult002EService:
         ):
             return [], base + "; reject=mirror_clear_phase_%s" % phase
 
+        if tower:
+            return tower_result.settle(
+                self.server, session, phase,
+                lambda run, conn: self._process(body, session, base, phase, run, conn))
+        return self._process(body, session, base, phase)
+
+    def _process(self, body, session, base, phase, tower=None, conn=None):
         cid = _cid(session)
         user_key = cid & 0xFFFF
         if session is not None:
@@ -483,9 +492,11 @@ class SetPlayResult002EService:
         premium_exp_bonus = 0
         growth_contract_exp_bonus = 0
         neo_premium_exp_bonus = 0
+        black_diamond_exp_bonus = 0
+        black_diamond_active = False
         premium_exp_percent = 0
         premium_note = "premium_exp=0@0%"
-        if cid > 0 and clear_base > 0:
+        if cid > 0:
             try:
                 premium_effects = get_active_premium_effects(
                     self.server._repo(),
@@ -501,6 +512,10 @@ class SetPlayResult002EService:
                 )
                 neo_premium_exp_bonus = premium_effects.compute_neo_premium_exp(
                     clear_base
+                )
+                black_diamond_active = premium_effects.has_black_diamond
+                black_diamond_exp_bonus = premium_effects.compute_black_diamond_clear_exp(
+                    clear_core
                 )
                 premium_note = "premium_exp=%d@%d%% growth=%d neo=%d" % (
                     premium_exp_bonus,
@@ -565,6 +580,7 @@ class SetPlayResult002EService:
             int(clear_core)
             + int(consumable_exp_bonus)
             + int(premium_exp_bonus)
+            + int(black_diamond_exp_bonus)
             + int(fatigue_burn_bonus)
             + int(adventure_exp_bonus),
         )
@@ -575,6 +591,7 @@ class SetPlayResult002EService:
             time_note,
             consumable_exp_note,
             premium_note,
+            "black_diamond=%d exp=%d" % (black_diamond_active, black_diamond_exp_bonus),
             fatigue_burn_note,
             adventure_exp_note,
         ]
@@ -610,44 +627,45 @@ class SetPlayResult002EService:
                 context = result_context_for(self.server, session)
                 rank_party_run_id, actor_keys = context if context is not None else (None, frozenset())
             adventure_rank = _adventure_rank_point(body, actor_key, actor_keys)
-        body_0022 = build_play_result_0022(
-            play_time_ms=play_time_ms,
-            best_time_ms=best_time_ms,
-            user_key=user_key,
-            client_rank_point=adventure_rank if adventure_rank is not None else 99,
-        )
-        pkt, mode = self._emit(0, 0x0022, body_0022, "codec")
-        packets.append(pkt)
-        notes.append(
-            "0022/%s/len=%d play_time_ms=%d best_time_ms=%d "
-            "settlement_exp_total=%d clear_base=%d score_bonus=%d "
-            "consumable_bonus=%d premium_bonus=%d fatigue_burn_bonus=%d "
-            "adventure_bonus=%d kill_exp=%d "
-            "kill_growth=%d kill_neo=%d kill_fatigue=%d "
-            "basic_lv=%d weight=%.3f diff=%d rank=%d rank_idx=%s"
-            % (
-                mode,
-                len(body_0022),
-                play_time_ms,
-                best_time_ms,
-                settlement_exp_total,
-                clear_base,
-                score_bonus,
-                consumable_exp_bonus,
-                premium_exp_bonus,
-                fatigue_burn_bonus,
-                adventure_exp_bonus,
-                kill_exp,
-                kill_growth_contract_exp,
-                kill_neo_premium_exp,
-                kill_fatigue_burning_exp,
-                basic_lv,
-                weight,
-                difficulty,
-                clear_parts["rank_point"],
-                clear_parts["rank_bonus_index"],
+        if not tower:
+            body_0022 = build_play_result_0022(
+                play_time_ms=play_time_ms,
+                best_time_ms=best_time_ms,
+                user_key=user_key,
+                client_rank_point=adventure_rank if adventure_rank is not None else 99,
             )
-        )
+            pkt, mode = self._emit(0, 0x0022, body_0022, "codec")
+            packets.append(pkt)
+            notes.append(
+                "0022/%s/len=%d play_time_ms=%d best_time_ms=%d "
+                "settlement_exp_total=%d clear_base=%d score_bonus=%d "
+                "consumable_bonus=%d premium_bonus=%d fatigue_burn_bonus=%d "
+                "adventure_bonus=%d kill_exp=%d "
+                "kill_growth=%d kill_neo=%d kill_fatigue=%d "
+                "basic_lv=%d weight=%.3f diff=%d rank=%d rank_idx=%s"
+                % (
+                    mode,
+                    len(body_0022),
+                    play_time_ms,
+                    best_time_ms,
+                    settlement_exp_total,
+                    clear_base,
+                    score_bonus,
+                    consumable_exp_bonus,
+                    premium_exp_bonus,
+                    fatigue_burn_bonus,
+                    adventure_exp_bonus,
+                    kill_exp,
+                    kill_growth_contract_exp,
+                    kill_neo_premium_exp,
+                    kill_fatigue_burning_exp,
+                    basic_lv,
+                    weight,
+                    difficulty,
+                    clear_parts["rank_point"],
+                    clear_parts["rank_bonus_index"],
+                )
+            )
 
         # PVF [condition under clear]: the quest module decides whether this
         # settled run satisfies each active quest.  002E only supplies facts
@@ -766,6 +784,7 @@ class SetPlayResult002EService:
             tuple(getattr(session, "dungeon_required_cells", None) or ())
         )
         visited_room_count = len(cleared_cells)
+        skip_card = _env_bool("USDOF_GAME_DUNGEON_SKIP_CARD_FLIP", False)
         if total_room_count <= 0:
             total_room_count = max(1, visited_room_count)
         if visited_room_count <= 0:
@@ -777,13 +796,20 @@ class SetPlayResult002EService:
                 ^ ((int(dungeon_id) * 0x9E3779B1) & 0xFFFFFFFF)
                 ^ ((int(cid) * 0x85EBCA6B) & 0xFFFFFFFF)
             ) & 0xFFFFFFFF
-            card_plan = build_clear_reward_plan(
-                dungeon_level=basic_lv,
-                difficulty=difficulty,
-                visited_room_count=visited_room_count,
-                total_room_count=total_room_count,
-                seed=card_seed or 1,
-            )
+            if tower and tower.kind == "grief":
+                item, quantity = tower_result.grief_reward()
+                card_plan = ClearRewardPlan(free_item_id=item, free_item_count=quantity)
+            else:
+                # Despair has no confirmed per-floor table. Preserve the existing
+                # free reward only. No paid flip, extra gold or special roll.
+                card_plan = build_clear_reward_plan(
+                    dungeon_level=basic_lv,
+                    difficulty=difficulty,
+                    visited_room_count=visited_room_count,
+                    total_room_count=total_room_count,
+                    seed=card_seed or 1,
+                    black_diamond_active=black_diamond_active and not skip_card,
+                )
             notes.append(
                 "card_pvf level=%s diff=%s rooms=%s/%s seed=%08X->%08X "
                 "free=%s+%sx%s paid=%sx%s cost=%s"
@@ -802,10 +828,19 @@ class SetPlayResult002EService:
                     card_plan.paid_cost,
                 )
             )
+            if card_plan.black_diamond_active:
+                notes.append(
+                    "black_diamond_pvf gold=%d item=%dx%d" % (
+                        card_plan.black_diamond_gold,
+                        card_plan.black_diamond_item_id,
+                        card_plan.black_diamond_item_count,
+                    )
+                )
         except Exception as card_plan_exc:
+            if tower:
+                raise
             # Startup warmup is hard-fail.  This guard keeps ad-hoc unit
             # sessions from inventing a non-PVF fallback reward.
-            from game.dungeon.clear_reward import ClearRewardPlan
 
             card_plan = ClearRewardPlan()
             notes.append(
@@ -823,15 +858,31 @@ class SetPlayResult002EService:
         # SKIP_CARD_FLIP=1 grants this frozen free side below.  The legacy
         # gold_delta mode is retained only when there is no PVF item to avoid
         # an immediate gold duplicate followed by C1/0047.
-        skip_card = _env_bool("USDOF_GAME_DUNGEON_SKIP_CARD_FLIP", False)
         gold_delta = 0
         if (
             _env_bool("USDOF_GAME_DUNGEON_PLAY_RESULT_GRANT_GOLD", False)
-            and not skip_card
+            and not skip_card and not tower
             and free_item_id <= 0
         ):
             # 旧兼容：结算走 grant_exp 的 gold_delta；skip 路径改用 grant_wallet_gold+000E
             gold_delta = free_gold
+        if tower:
+            repo = self.server._repo()
+            updates, mail = tower_result.deliver(
+                repo, conn, tower, free_gold, free_item_id, free_item_count)
+            repo.advance_hundred_floor_tower_progress(tower.account_id, tower.kind, tower.floor)
+            record_adventure_group_dungeon_clear(
+                repo, tower.account_id, dungeon_id=dungeon_id,
+                recommended_dungeon=bool(getattr(session, "dungeon_recommended", False)))
+            record_weekly_attendance_clear(self.server, session)
+            record_adventure_season1_clear(
+                self.server, session, despair_floor_cleared=tower.kind == "despair",
+                grief_tower_cleared=tower.kind == "grief", hell_party_cleared=_cleared_hell_party(session),
+                s_rank_cleared=adventure_rank is not None and _exp.clear_rank_bonus_index(adventure_rank) >= 2,
+                s_rank_party_run_id=rank_party_run_id)
+            if updates:
+                update = build_item_list_update_000e(updates, list_type=0)
+                packets.append(self.server._codec_response(0, 0x000E, update))
         level_after = None
         exp_after = None
         expertise_after = None
@@ -850,6 +901,8 @@ class SetPlayResult002EService:
                     gold_delta=gold_delta,
                     session=session,
                 )
+                if tower and not result.get("ok"):
+                    raise RuntimeError("tower experience grant failed")
                 level_after = result.get("new_level")
                 exp_after = result.get("exp")
                 expertise_after = result.get("expertise_exp")
@@ -895,6 +948,9 @@ class SetPlayResult002EService:
                     )
                     notes.append(level_title_note)
             except Exception as exc:
+                if tower:
+                    # Let settle() unwind rewards, progress and this run's receipt.
+                    raise
                 notes.append("db_clear err=%r" % (exc,))
 
         levelup_exp_level = None
@@ -1065,6 +1121,14 @@ class SetPlayResult002EService:
             packets.extend(refresh_packets)
             notes.append(refresh_note)
 
+        if tower:
+            if level_title_grants:
+                title_packets, _ = _level_titles.pack_level_title_grant_packets(
+                    self.server, grants=level_title_grants)
+                packets.extend(title_packets)
+            note = f"{base}; tower_clear phase=1->2 time={play_time_ms} mail={int(bool(mail))}"
+            return packets, note, play_time_ms, free_item_id, free_item_count, free_gold, mail
+
         body_0023 = None
         if _env_bool("USDOF_GAME_DUNGEON_PLAY_RESULT_SEND_0023", True):
             # Stage3 sub_1645DA0 完整体；show_result=1 打开结果窗，否则点回城不发包。
@@ -1074,6 +1138,11 @@ class SetPlayResult002EService:
             body_0023 = build_clear_dungeon_reward_0023_stub(
                 clear_base_exp=clear_base,
                 score_bonus_exp=score_bonus,
+                black_diamond_exp=black_diamond_exp_bonus,
+                black_diamond_active=card_plan.black_diamond_active,
+                black_diamond_gold=card_plan.black_diamond_gold,
+                black_diamond_item_id=card_plan.black_diamond_item_id,
+                black_diamond_item_count=card_plan.black_diamond_item_count,
                 monster_exp=kill_exp,
                 neo_premium_exp=neo_premium_exp_bonus,
                 adventure_exp=adventure_exp_bonus,
@@ -1324,75 +1393,6 @@ class SetPlayResult002EService:
                         % (user_key, cid)
                     )
 
-        grief_floor_cleared = False
-        if cid > 0:
-            grief_floor = floor_for_dungeon("grief", dungeon_id)
-            if grief_floor is not None:
-                try:
-                    repo = self.server._repo()
-                    account_id = repo.get_account_id_for_character(cid)
-                    if account_id is None:
-                        raise ValueError("character account missing")
-                    grief_progress = repo.advance_hundred_floor_tower_progress(
-                        account_id,
-                        "grief",
-                        grief_floor,
-                    )
-                    grief_floor_cleared = grief_progress >= grief_floor
-                    body_050e = build_grief_progress_050e(grief_progress)
-                    packet_050e, mode_050e = self._emit(
-                        0,
-                        0x050E,
-                        body_050e,
-                        "codec",
-                    )
-                    packets.append(packet_050e)
-                    notes.append(
-                        "050E/%s/len=%d grief_floor=%d cleared_floor=%d"
-                        % (
-                            mode_050e,
-                            len(body_050e),
-                            grief_floor,
-                            grief_progress,
-                        )
-                    )
-                except Exception as grief_progress_exc:
-                    notes.append(
-                        "grief_progress err=%s:%s"
-                        % (
-                            type(grief_progress_exc).__name__,
-                            grief_progress_exc,
-                        )
-                    )
-
-        despair_floor_cleared = False
-        if cid > 0:
-            despair_floor = floor_for_dungeon("despair", dungeon_id)
-            if despair_floor is not None:
-                try:
-                    repo = self.server._repo()
-                    account_id = repo.get_account_id_for_character(cid)
-                    if account_id is None:
-                        raise ValueError("character account missing")
-                    despair_progress = repo.advance_hundred_floor_tower_progress(
-                        account_id,
-                        "despair",
-                        despair_floor,
-                    )
-                    despair_floor_cleared = despair_progress >= despair_floor
-                    notes.append(
-                        "despair_progress floor=%d cleared_floor=%d no_0328"
-                        % (despair_floor, despair_progress)
-                    )
-                except Exception as despair_progress_exc:
-                    notes.append(
-                        "despair_progress err=%s:%s"
-                        % (
-                            type(despair_progress_exc).__name__,
-                            despair_progress_exc,
-                        )
-                    )
-
         if cid > 0:
             try:
                 repo = self.server._repo()
@@ -1436,8 +1436,7 @@ class SetPlayResult002EService:
                 notes.append("weekly_attendance_clear_error=%s:%s" % (type(exc).__name__, exc))
             try:
                 if record_adventure_season1_clear(
-                    self.server, session, despair_floor_cleared=despair_floor_cleared,
-                    grief_tower_cleared=grief_floor_cleared,
+                    self.server, session,
                     hell_party_cleared=_cleared_hell_party(session),
                     s_rank_cleared=adventure_rank is not None and _exp.clear_rank_bonus_index(adventure_rank) >= 2,
                     s_rank_party_run_id=rank_party_run_id,

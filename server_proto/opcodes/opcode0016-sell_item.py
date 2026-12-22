@@ -26,10 +26,12 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.character.inventory_item_view import InventoryItemView
 from game.character.item_metadata import resolve_item_metadata
 from game.character.payloads import build_item_list_mode0
 from game.chain_loader import load_chain
+from game.quest.adventure_season1 import record_game_actions
 from game.quest.quest_common import env_bool
 from game.quest.quest_session import resolve_selected_character_detail
 
@@ -41,6 +43,7 @@ is_cube_fragment = _cube_soul.is_cube_fragment
 is_account_soul = _cube_soul.is_account_soul
 is_cube_fragment_slot = _cube_soul.is_cube_fragment_slot
 is_soul_material_slot = _cube_soul.is_soul_material_slot
+MAX_SELL_ACK_COUNT = 0x7FFF
 
 
 class SimpleInventoryItem:
@@ -167,6 +170,10 @@ def _wallet_gold(repo: Any, cid: int) -> int:
     return 0
 
 
+class _SellSettlementRejected(ValueError):
+    pass
+
+
 class SellItem0016Service:
     def __init__(self, server: Any) -> None:
         self.server = server
@@ -223,101 +230,112 @@ class SellItem0016Service:
             return [pkt], base + "; skip=no_cid; ACK_fail/%s" % mode
 
         repo = self.server._repo()
-        peek = repo.get_inventory_item_at(
-            int(cid), list_type=list_type, slot_index=int(slot)
-        )
-        account_shared_material = False
-        if list_type == 0 and (
-            is_cube_fragment_slot(slot) or is_soul_material_slot(slot)
-        ):
-            # Cubes and Souls are account-ledger projections, not physical
-            # character_items rows. Resolve fixed Main slots directly from the
-            # account source so a legacy physical row cannot override it.
-            peek = None
-            aid = repo.get_account_id_for_character(int(cid))
-            projected_rows = []
-            if aid is not None:
-                projected_rows = (
-                    repo.list_cube_fragments(int(aid))
-                    if is_cube_fragment_slot(slot)
-                    else repo.list_account_souls(int(aid))
+        try:
+            with repo.inventory_transaction_scope() as conn:
+                account_id = getattr(session, "account_id", None) or self.server.account_id
+                owner = repo.get_account_id_for_character(cid)
+                if owner is None or int(owner) != account_id:
+                    raise _SellSettlementRejected("character_account_mismatch")
+                peek = repo.get_inventory_item_at(
+                    int(cid), list_type=list_type, slot_index=int(slot)
                 )
-            for row in projected_rows:
-                if int(row.get("slot_index", -1)) != int(slot):
-                    continue
-                projected_item_id = int(row.get("item_template_id") or 0)
-                if is_cube_fragment(projected_item_id) or is_account_soul(
-                    projected_item_id
+                account_shared_material = False
+                if list_type == 0 and (
+                    is_cube_fragment_slot(slot) or is_soul_material_slot(slot)
                 ):
-                    peek = row
-                    account_shared_material = True
-                break
-        if peek is None:
+                    # Cubes and Souls are account-ledger projections, not physical
+                    # character_items rows. Resolve fixed Main slots directly from the
+                    # account source so a legacy physical row cannot override it.
+                    peek = None
+                    aid = repo.get_account_id_for_character(int(cid))
+                    projected_rows = []
+                    if aid is not None:
+                        projected_rows = (
+                            repo.list_cube_fragments(int(aid))
+                            if is_cube_fragment_slot(slot)
+                            else repo.list_account_souls(int(aid))
+                        )
+                    for row in projected_rows:
+                        if int(row.get("slot_index", -1)) != int(slot):
+                            continue
+                        projected_item_id = int(row.get("item_template_id") or 0)
+                        if is_cube_fragment(projected_item_id) or is_account_soul(
+                            projected_item_id
+                        ):
+                            peek = row
+                            account_shared_material = True
+                        break
+                if peek is None:
+                    ack = build_sell_item_ack_error(0x11)
+                    pkt, mode = self._emit(1, 0x0016, ack)
+                    return [pkt], base + "; reject=slot_empty; ACK_fail/%s" % mode
+
+                item_id = int(peek.get("item_template_id") or 0)
+                kind = str(peek.get("item_kind") or "")
+                stack = max(0, int(peek.get("stack_count") or 0))
+                if item_id <= 0 or stack <= 0:
+                    ack = build_sell_item_ack_error(0x11)
+                    pkt, mode = self._emit(1, 0x0016, ack)
+                    return [pkt], base + "; reject=invalid_item; ACK_fail/%s" % mode
+
+                equipment_lock_id = max(0, int(peek.get("equipment_lock_id") or 0)) & 0xFF
+                if equipment_lock_id > 0:
+                    ack = build_sell_item_ack_error(0x11)
+                    pkt, mode = self._emit(1, 0x0016, ack)
+                    return [pkt], (
+                        base
+                        + "; reject=equipment_locked lock_id=%d; ACK_fail/%s"
+                        % (equipment_lock_id, mode)
+                    )
+
+                meta = resolve_item_metadata(item_id)
+                is_stack = bool(meta.is_stackable or kind == "stackable")
+                # 非堆叠（装备）整格出售；堆叠按请求数量，0/超限 = 全卖
+                if not is_stack or kind == "equipment":
+                    applied = stack if stack > 0 else 1
+                elif sell_count <= 0 or sell_count >= stack:
+                    applied = stack
+                else:
+                    applied = sell_count
+                # The native success ACK has a signed 16-bit quantity; the
+                # remaining items stay in the slot for the 000D refresh.
+                applied = min(applied, MAX_SELL_ACK_COUNT)
+
+                unit_gold = max(0, int(meta.sell_gold))
+                gold_delta = int(unit_gold) * int(applied)
+
+                if account_shared_material:
+                    ok, consume_note, detail = repo.consume_inventory_by_template(
+                        int(cid),
+                        int(item_id),
+                        int(applied),
+                        list_type=0,
+                    )
+                else:
+                    ok, consume_note, detail = repo.consume_inventory_item(
+                        int(cid),
+                        list_type=list_type,
+                        slot_index=int(slot),
+                        count=int(applied),
+                        reject_locked=True,
+                    )
+                removed = int(detail.get("removed") or 0)
+                if not ok or removed != applied:
+                    raise _SellSettlementRejected("consume_fail " + str(consume_note))
+
+                if gold_delta > 0:
+                    paid, payment_note, updated_gold = repo.grant_wallet_gold(int(cid), int(gold_delta))
+                    if not paid:
+                        raise _SellSettlementRejected(payment_note)
+                else:
+                    updated_gold = _wallet_gold(repo, int(cid))
+
+                if meta.is_equipment and detail.get("item_kind") == "equipment":
+                    record_game_actions(conn, int(owner), "sell_equipment", (detail["item_uid"],))
+        except _SellSettlementRejected as exc:
             ack = build_sell_item_ack_error(0x11)
             pkt, mode = self._emit(1, 0x0016, ack)
-            return [pkt], base + "; reject=slot_empty; ACK_fail/%s" % mode
-
-        item_id = int(peek.get("item_template_id") or 0)
-        kind = str(peek.get("item_kind") or "")
-        stack = max(0, int(peek.get("stack_count") or 0))
-        if item_id <= 0 or stack <= 0:
-            ack = build_sell_item_ack_error(0x11)
-            pkt, mode = self._emit(1, 0x0016, ack)
-            return [pkt], base + "; reject=invalid_item; ACK_fail/%s" % mode
-
-        equipment_lock_id = max(0, int(peek.get("equipment_lock_id") or 0)) & 0xFF
-        if equipment_lock_id > 0:
-            ack = build_sell_item_ack_error(0x11)
-            pkt, mode = self._emit(1, 0x0016, ack)
-            return [pkt], (
-                base
-                + "; reject=equipment_locked lock_id=%d; ACK_fail/%s"
-                % (equipment_lock_id, mode)
-            )
-
-        meta = resolve_item_metadata(item_id)
-        is_stack = bool(meta.is_stackable or kind == "stackable")
-        # 非堆叠（装备）整格出售；堆叠按请求数量，0/超限 = 全卖
-        if not is_stack or kind == "equipment":
-            applied = stack if stack > 0 else 1
-        elif sell_count <= 0 or sell_count >= stack:
-            applied = stack
-        else:
-            applied = sell_count
-
-        unit_gold = max(0, int(meta.sell_gold))
-        gold_delta = int(unit_gold) * int(applied)
-
-        if account_shared_material:
-            ok, consume_note, detail = repo.consume_inventory_by_template(
-                int(cid),
-                int(item_id),
-                int(applied),
-                list_type=0,
-            )
-        else:
-            ok, consume_note, detail = repo.consume_inventory_item(
-                int(cid),
-                list_type=list_type,
-                slot_index=int(slot),
-                count=int(applied),
-                reject_locked=True,
-            )
-        removed = int(detail.get("removed") or 0)
-        if not ok or removed <= 0:
-            ack = build_sell_item_ack_error(0x11)
-            pkt, mode = self._emit(1, 0x0016, ack)
-            return [
-                pkt
-            ], base + "; consume_fail note=%s; ACK_fail/%s" % (consume_note, mode)
-
-        # 金币入钱包 slot0
-        updated_gold = _wallet_gold(repo, int(cid))
-        if gold_delta > 0:
-            _gok, _gnote, updated_gold = repo.grant_wallet_gold(int(cid), int(gold_delta))
-        else:
-            # 0 价也卖成功（S4 允许 zero-price consumable）
-            updated_gold = _wallet_gold(repo, int(cid))
+            return [pkt], base + "; settlement_fail=%s; ACK_fail/%s" % (exc, mode)
 
         packets: list[bytes] = []
         notes: list[str] = [base]
@@ -358,6 +376,9 @@ class SellItem0016Service:
                 )
                 pkt_d, mode_d = self._emit(0, 0x000D, body_d)
                 packets.append(pkt_d)
+                append_inventory_refresh_locks(
+                    self.server, repo, cid, list_type, packets, notes,
+                )
                 notes.append(
                     "000D/%s list=%s entries=%d" % (mode_d, list_type, len(items))
                 )

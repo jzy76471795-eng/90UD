@@ -68,6 +68,7 @@ from game.character.item_metadata import (
     resolve_item_metadata,
 )
 from game.character.payloads import build_item_list_mode0
+from game.quest.adventure_season1 import record_game_actions
 from game.quest.daily_challenge import handle_daily_challenge_disjoint_item
 from game.quest.quest_common import env_bool
 from game.quest.quest_session import resolve_selected_character_detail
@@ -498,6 +499,10 @@ def _select_disjoint_materials(
     return mats, "mode=full n=%s" % len(mats)
 
 
+class _DisjointSettlementRejected(ValueError):
+    pass
+
+
 class DisjointItem001AService:
     def __init__(self, server: Any) -> None:
         self.server = server
@@ -707,105 +712,116 @@ class DisjointItem001AService:
                 base, extra="reject=no_materials %s" % mat_mode_note
             )
 
-        # 扣源装备（整格）
-        ok, consume_note, detail = repo.consume_inventory_item(
-            int(cid),
-            list_type=0,
-            slot_index=int(target_slot),
-            count=max(1, stack),
-            reject_locked=True,
-        )
-        removed = int(detail.get("removed") or 0)
-        if not ok or removed <= 0:
-            return self._fail(
-                base, extra="consume_fail note=%s" % consume_note
-            )
-
-        # 扣便携机（装备已扣；失败则整单失败 ACK，本地可能不一致——尽量少见）
-        if tool_slot >= 0:
-            tok, tnote, _td = repo.consume_inventory_item(
-                int(cid),
-                list_type=0,
-                slot_index=int(tool_slot),
-                count=1,
-            )
-            if not tok:
-                return self._fail(
-                    base,
-                    extra="tool_consume_fail note=%s after_equip_removed" % tnote,
-                )
-
-        # 发材料：
-        #   小晶体 → 账号固定槽 354..359（叠加 accounts.cube_*）
-        #   六级灵魂 → 账号固定投影 360..365
-        #   其它 → metadata.slot_range() 自动路由 + 叠加
-        # 000D 携带数据库最终状态，故允许 stack merge。
-        granted: list[dict[str, int]] = []
-        grant_notes: list[str] = []
-
-        for mat in materials:
-            mid = int(mat.item_template_id)
-            mcnt = int(mat.count)
-            # 小晶体/六级灵魂均走账号账本；其它分解产物遵从 PVF 正常材料槽。
-            if is_cube_fragment(mid) or is_account_soul(mid):
-                gok, gnote, slot = repo.grant_inventory_item(
-                    int(cid), mid, mcnt, list_type=0
-                )
-                band_note = "cube354-359" if is_cube_fragment(mid) else "account_soul360-365"
-            else:
-                gok, gnote, slot = repo.grant_inventory_item(
+        try:
+            with repo.inventory_transaction_scope() as conn:
+                # 扣源装备（整格）
+                ok, consume_note, detail = repo.consume_inventory_item(
                     int(cid),
-                    mid,
-                    mcnt,
                     list_type=0,
+                    slot_index=int(target_slot),
+                    count=max(1, stack),
+                    reject_locked=True,
+                    expected_item_uid=int(source["item_uid"]),
                 )
-                band_note = "pvf_normal"
-            if not gok or int(slot) < 0:
-                return self._fail(
-                    base,
-                    error=ERROR_INVENTORY_FULL,
-                    extra=(
-                        "inventory_full after_remove item=%s; granted=%s; "
-                        "grant_fail=%s band=%s mid=%s"
-                        % (item_id, granted, gnote, band_note, mid)
-                    ),
-                )
-            # 最终堆叠：cube 从 gnote/accounts；普通从 DB 槽
-            final_count = int(mcnt)
-            try:
-                if is_cube_fragment(mid) or is_account_soul(mid):
-                    # 账号账本通过 Main 虚拟行读取最终绝对数量。
-                    rows = repo.list_inventory_items(int(cid), list_type=0)
-                    for r in rows:
-                        if int(r.get("item_template_id") or 0) == mid and int(
-                            r.get("slot_index") or -1
-                        ) == int(slot):
-                            final_count = max(
-                                1, int(r.get("stack_count") or final_count)
-                            )
-                            break
-                else:
-                    row_after = repo.get_inventory_item_at(
-                        int(cid), list_type=0, slot_index=int(slot)
+                removed = int(detail.get("removed") or 0)
+                if not ok or removed <= 0:
+                    raise _DisjointSettlementRejected(self._fail(
+                        base, extra="consume_fail note=%s" % consume_note
+                    ))
+
+                # 扣便携机。任何一步失败时整笔回滚。
+                if tool_slot >= 0:
+                    tok, tnote, _td = repo.consume_inventory_item(
+                        int(cid),
+                        list_type=0,
+                        slot_index=int(tool_slot),
+                        count=1,
+                        expected_item_uid=int(tool["item_uid"]),
                     )
-                    if row_after is not None:
-                        final_count = max(
-                            1, int(row_after.get("stack_count") or final_count)
+                    if not tok:
+                        raise _DisjointSettlementRejected(self._fail(
+                            base,
+                            extra="tool_consume_fail note=%s" % tnote,
+                        ))
+
+                # 发材料：
+                #   小晶体 → 账号固定槽 354..359（叠加 accounts.cube_*）
+                #   六级灵魂 → 账号固定投影 360..365
+                #   其它 → metadata.slot_range() 自动路由 + 叠加
+                # 000D 携带数据库最终状态，故允许 stack merge。
+                granted: list[dict[str, int]] = []
+                grant_notes: list[str] = []
+
+                for mat in materials:
+                    mid = int(mat.item_template_id)
+                    mcnt = int(mat.count)
+                    # 小晶体/六级灵魂均走账号账本；其它分解产物遵从 PVF 正常材料槽。
+                    if is_cube_fragment(mid) or is_account_soul(mid):
+                        gok, gnote, slot = repo.grant_inventory_item(
+                            int(cid), mid, mcnt, list_type=0, require_full_capacity=True
                         )
-            except Exception:
-                pass
-            granted.append(
-                {
-                    "slot_index": int(slot),
-                    "item_template_id": int(mid),
-                    "count": int(final_count),
-                    "obtained_count": int(mcnt),
-                }
-            )
-            grant_notes.append(
-                "0x%X x%s@%s final=%s obtained=%s %s (%s)"
-                % (mid, mcnt, slot, final_count, mcnt, band_note, gnote)
-            )
+                        band_note = "cube354-359" if is_cube_fragment(mid) else "account_soul360-365"
+                    else:
+                        gok, gnote, slot = repo.grant_inventory_item(
+                            int(cid),
+                            mid,
+                            mcnt,
+                            list_type=0,
+                            require_full_capacity=True,
+                        )
+                        band_note = "pvf_normal"
+                    if not gok or int(slot) < 0:
+                        raise _DisjointSettlementRejected(self._fail(
+                            base,
+                            error=ERROR_INVENTORY_FULL,
+                            extra=(
+                                "inventory_full item=%s; rolled_back=%s; "
+                                "grant_fail=%s band=%s mid=%s"
+                                % (item_id, granted, gnote, band_note, mid)
+                            ),
+                        ))
+                    # 最终堆叠：cube 从 gnote/accounts；普通从 DB 槽
+                    final_count = int(mcnt)
+                    try:
+                        if is_cube_fragment(mid) or is_account_soul(mid):
+                            # 账号账本通过 Main 虚拟行读取最终绝对数量。
+                            rows = repo.list_inventory_items(int(cid), list_type=0)
+                            for r in rows:
+                                if int(r.get("item_template_id") or 0) == mid and int(
+                                    r.get("slot_index") or -1
+                                ) == int(slot):
+                                    final_count = max(
+                                        1, int(r.get("stack_count") or final_count)
+                                    )
+                                    break
+                        else:
+                            row_after = repo.get_inventory_item_at(
+                                int(cid), list_type=0, slot_index=int(slot)
+                            )
+                            if row_after is not None:
+                                final_count = max(
+                                    1, int(row_after.get("stack_count") or final_count)
+                                )
+                    except Exception:
+                        pass
+                    granted.append(
+                        {
+                            "slot_index": int(slot),
+                            "item_template_id": int(mid),
+                            "count": int(final_count),
+                            "obtained_count": int(mcnt),
+                        }
+                    )
+                    grant_notes.append(
+                        "0x%X x%s@%s final=%s obtained=%s %s (%s)"
+                        % (mid, mcnt, slot, final_count, mcnt, band_note, gnote)
+                    )
+
+                aid = repo.get_account_id_for_character(int(cid))
+                if aid is not None:
+                    record_game_actions(conn, aid, "disjoint_equipment", (detail["item_uid"],))
+        except _DisjointSettlementRejected as exc:
+            return exc.args[0]
 
         packets: list[bytes] = []
         notes: list[str] = [base]

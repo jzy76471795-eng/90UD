@@ -12,6 +12,7 @@ import threading
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from game.content_blocking import unavailable_job_equipment_ids
 from game.drop.dnf_lcg import DnfLcg
 from game.drop.pvf_section import extract_section, parse_ints, parse_lst_entries
 from pvf import pvf_runtime
@@ -141,6 +142,7 @@ class HellDropConfig:
         ]
         config.rarity_thresholds = [[int(value) for value in row] for row in thresholds]
         config.grade_ranges = [HellGradeWindow(int(row[0]), int(row[1])) for row in ranges]
+        unavailable = unavailable_job_equipment_ids()
         for row in equipment:
             if not isinstance(row, list) or len(row) != 6:
                 raise ValueError("hell equipment row")
@@ -156,7 +158,8 @@ class HellDropConfig:
                 and 0 <= entry.minimum_level <= 200
             ):
                 raise ValueError("hell equipment value")
-            config._add_equipment_entry(entry)
+            if entry.item_id not in unavailable:
+                config._add_equipment_entry(entry)
         if not config.drop_probs or not config.rarity_thresholds or config.equipment_count <= 0:
             raise ValueError("hell cache empty")
         if any(len(row.difficulty_rates) != 5 for row in config.drop_probs):
@@ -224,7 +227,10 @@ class HellDropConfig:
         self.equipment_by_item_id = {}
         self.equipment_count = 0
         lst_text = pvf_runtime.read_text(HELL_EQUIPMENT_LST_PATH)
+        unavailable = unavailable_job_equipment_ids()
         for item_id, rel in parse_lst_entries(lst_text):
+            if item_id in unavailable:
+                continue
             path = rel.replace('\\', '/').lstrip('/')
             full = path if path.lower().startswith('equipment/') else 'equipment/' + path
             try:

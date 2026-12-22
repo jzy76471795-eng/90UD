@@ -26,7 +26,7 @@ internal sealed class PythonAssistInput : IDisposable
     internal void Refresh()
     {
         var settings = AppConfig.Settings.GameAssist;
-        bool active = (settings.AutoFire || settings.Sell || settings.Disjoint || settings.InstantDoor)
+        bool active = (settings.AutoFire || settings.Sell || settings.Disjoint)
             && Enumerable.Range(0, GameProcessManager.SlotCount).Any(GameProcessManager.IsRunning);
         if (hook == IntPtr.Zero && active)
         {
@@ -64,7 +64,7 @@ internal sealed class PythonAssistInput : IDisposable
     {
         if (code < 0) return CallNextHookEx(hook, code, message, data);
         var key = Marshal.PtrToStructure<KeyboardEvent>(data);
-        if ((key.Flags & Injected) != 0 || (key.VirtualKey is < 'A' or > 'Z' && key.VirtualKey != SellKey && key.VirtualKey != DisjointKey && !PythonDoorShortcut.IsDirection(key.VirtualKey)))
+        if ((key.Flags & Injected) != 0 || (key.VirtualKey is < 'A' or > 'Z' && key.VirtualKey != SellKey && key.VirtualKey != DisjointKey))
             return CallNextHookEx(hook, code, message, data);
         uint kind = unchecked((uint)message.ToInt64());
         if (kind is KeyUp or SysKeyUp)
@@ -77,20 +77,6 @@ internal sealed class PythonAssistInput : IDisposable
         {
             bool firstPress = held.Add(key.VirtualKey);
             if (captured.Contains(key.VirtualKey)) return new IntPtr(1);
-            if (PythonDoorShortcut.IsDirection(key.VirtualKey))
-            {
-                var settings = AppConfig.Settings.GameAssist;
-                IntPtr window = GetForegroundWindow();
-                int slot = ForegroundSlot(window);
-                string? action = PythonDoorShortcut.Action(key.VirtualKey, settings.InstantDoor, firstPress,
-                    IsDown(0x12), IsDown(0x10), IsDown(0x11), IsDown(0x5B) || IsDown(0x5C), false, slot);
-                if (action is not null)
-                {
-                    captured.Add(key.VirtualKey);
-                    timer.Dispatcher.BeginInvoke(() => runBatch(slot, window, action));
-                    return new IntPtr(1);
-                }
-            }
             if (firstPress && !HasModifier())
             {
                 var settings = AppConfig.Settings.GameAssist;

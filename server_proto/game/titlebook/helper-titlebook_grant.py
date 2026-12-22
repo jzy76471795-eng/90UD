@@ -37,6 +37,76 @@ build_achievement_complete_0168 = _payloads.build_achievement_complete_0168
 entries_from_repo_rows = _payloads.entries_from_repo_rows
 
 
+class OrdinaryTitleBookConfigurationError(ValueError):
+    """The ordinary title projection cannot be filled safely."""
+
+
+def fill_ordinary_titlebook(conn: Any, *, character_id: int) -> int:
+    """Fill fixed ordinary achievement title slots in the caller's transaction."""
+    from game.character.character_db import TITLE_SOURCE_TITLEBOOK
+
+    index = get_titlebook_index()
+    category = CATEGORY_NAMES.index("general")
+    candidates: list[tuple[int, int, int]] = []
+    for (cat, position), slot in sorted(index.slots.items()):
+        if cat != category or not slot.is_open:
+            continue
+        if (slot.slot_type != 0 or slot.quest_id <= 0
+                or len(slot.allowed_item_ids) != 1 or slot.allowed_item_ids[0] <= 0):
+            raise OrdinaryTitleBookConfigurationError(f"ordinary achievement slot has no unique title: {position}")
+        candidates.append((position, slot.allowed_item_ids[0], slot.quest_id))
+    if not candidates:
+        raise OrdinaryTitleBookConfigurationError("ordinary achievement title index is empty")
+
+    cid = int(character_id)
+    mysql = getattr(conn, "dialect", None) == "mysql"
+    character = conn.execute(
+        "SELECT character_id FROM characters WHERE character_id=? AND delete_flag=0"
+        + (" FOR UPDATE" if mysql else ""),
+        (cid,),
+    ).fetchone()
+    if character is None:
+        raise OrdinaryTitleBookConfigurationError("ordinary achievement character missing")
+    stored = conn.execute(
+        "SELECT book_index FROM character_titlebook_items "
+        "WHERE character_id=? AND category=? AND item_id>0",
+        (cid, category),
+    ).fetchall()
+    equipped = conn.execute(
+        "SELECT title_book_index FROM character_equipped_entries "
+        "WHERE character_id=? AND slot=13 AND title_source=? AND title_category=? AND item_id>0",
+        (cid, TITLE_SOURCE_TITLEBOOK, category),
+    ).fetchall()
+    occupied = {int(row[0]) for row in (*stored, *equipped)}
+    pending = [
+        (cid, category, position, item, item, quest)
+        for position, item, quest in candidates if position not in occupied
+    ]
+    if not pending:
+        return 0
+    if mysql:
+        # Assign item_id last so the preceding expressions inspect the old row.
+        conflict = (
+            " AS incoming ON DUPLICATE KEY UPDATE "
+            "source_quest_id=IF(character_titlebook_items.item_id<=0,incoming.source_quest_id,character_titlebook_items.source_quest_id), "
+            "value=IF(character_titlebook_items.item_id<=0,incoming.value,character_titlebook_items.value), "
+            "item_id=IF(character_titlebook_items.item_id<=0,incoming.item_id,character_titlebook_items.item_id)"
+        )
+    else:
+        conflict = (
+            " ON CONFLICT(character_id,category,book_index) DO UPDATE SET "
+            "item_id=excluded.item_id,value=excluded.value,source_quest_id=excluded.source_quest_id "
+            "WHERE character_titlebook_items.item_id<=0"
+        )
+    conn.executemany(
+        "INSERT INTO character_titlebook_items "
+        "(character_id,category,book_index,item_id,value,source_quest_id) VALUES (?,?,?,?,?,?)"
+        + conflict,
+        pending,
+    )
+    return len(pending)
+
+
 def grant_title_rewards(
     repo: Any,
     *,

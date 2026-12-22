@@ -2,6 +2,7 @@
 """PVF-backed Neo Premium Plus rental catalog and daily reset rules."""
 from __future__ import annotations
 
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -13,6 +14,14 @@ from game.shop.premium_contract_index import get_premium_contract_index
 
 
 NEO_PREMIUM_PLUS_TYPE = 118
+
+
+def default_neo_premium_plus_end(premium_type: int, now: int) -> int:
+    """Project the realm's ongoing Plus entitlement without shortening paid time."""
+    enabled = os.environ.get('USDOF_GAME_DEFAULT_NEO_PLUS', '1').strip().lower() in ('1', 'true', 'yes', 'on')
+    if enabled and premium_type == NEO_PREMIUM_PLUS_TYPE:
+        return min(now + 30 * 86400, 0xFFFFFFFF)
+    return 0
 # Legacy current-PVF value retained for callers/tests that need to name the
 # historical single reward. C1/04B6 resolves the complete type-118 [items]
 # list through ``neo_premium_daily_reward_items`` instead of using this ID.

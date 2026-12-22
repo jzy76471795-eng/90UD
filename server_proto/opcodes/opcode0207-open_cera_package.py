@@ -5,11 +5,14 @@ from __future__ import annotations
 import struct
 import time
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 from game.chain_loader import load_chain
 from game.character.character_db import InventoryGrantSpec
+from game.shop.daily_gift_policy import daily_gift_level_range, settle_daily_gift
+from game.character.class_change_books import resolve_class_change_book_id, settle_class_change_book
 from game.character.inventory_item_view import InventoryItemView
 from game.character.item_metadata import ItemMetadata, resolve_item_metadata
 from game.character.payloads import build_item_list_update_000e
@@ -159,6 +162,15 @@ def _build_package_grants(
             filtered_invalid += 1
             filtered_reward_counts[item_id] += int(reward.count)
             continue
+        # The original 2016 Dream Noble bundles grant their tradeable choice box
+        # to every listed class. Its separate 00A0 open still checks the box's class.
+        if (
+            490700114 <= definition.package_item_id <= 490700135
+            and item_id == 490700083
+            and metadata.stackable_type.startswith("[booster selection]")
+            and metadata.normalized_attach_type() == "free"
+        ):
+            metadata = replace(metadata, usable_jobs=(), suitable_jobs=())
         deliverable_rewards.append((reward, metadata))
         if bool(metadata.is_avatar):
             expected_avatar_units += int(reward.count)
@@ -295,7 +307,19 @@ class OpenCeraPackage0207Service:
             return self._failure("item=%d notice_error=%s" % (package_item_id, exc))
 
         package_metadata = resolve_item_metadata(package_item_id)
-        ok, settlement_note, detail = repo.open_cera_package(
+        try:
+            book_id = resolve_class_change_book_id(package_item_id, package=definition)
+        except ValueError as exc:
+            return self._failure("item=%d %s" % (package_item_id, exc))
+        settle = repo.open_cera_package
+        if book_id is not None:
+            settle = partial(
+                settle_class_change_book, repo, settle, book_id=book_id,
+                required_job_metadata=package_metadata,
+            )
+        if daily_gift_level_range(package_item_id) is not None:
+            settle = partial(settle_daily_gift, repo, settle, daily_gift_item_id=package_item_id)
+        ok, settlement_note, detail = settle(
             account_id=account_id,
             character_id=cid,
             source_slot=request.source_slot,

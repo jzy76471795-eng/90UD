@@ -77,8 +77,11 @@ def freeze(ledger,instance,family,cid,aid,completed_at,kind,factory,*,durable_ba
         if current!=key:raise LedgerError('daily reward admission policy changed')
         row=_row(conn,key)
         if row is not None:return _decode(row,aid,kind)
-        conn.execute('INSERT INTO raid_phase0_daily_rewards VALUES(?,?,?,?,?,?,?,?,NULL,NULL)',
-            (cid,aid,family,key[2],kind,raw,plan.fingerprint,instance))
+        conn.execute(
+            'INSERT INTO raid_phase0_daily_rewards '
+            '(character_id,account_id,family,day_key,kind,plan_json,plan_sha256,plan_instance_id) VALUES(?,?,?,?,?,?,?,?)',
+            (cid,aid,family,key[2],kind,raw,plan.fingerprint,instance),
+        )
     return plan
 
 def grant_state(ledger,conn,entitlement,plan):

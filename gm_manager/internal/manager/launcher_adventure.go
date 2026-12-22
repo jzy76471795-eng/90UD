@@ -18,13 +18,14 @@ var adventureCollectionFields = map[string][]string{
 }
 
 var adventureOperationFields = map[string][]string{
-	"state":          {"request_id"},
-	"buy":            {"request_id", "character_id", "connection_generation", "item_id", "quantity"},
-	"use_capsule":    {"request_id", "character_id", "connection_generation", "quantity"},
-	"weekly_status":  {"request_id"},
-	"weekly_sign":    {"request_id", "character_id", "connection_generation", "week"},
-	"weekly_make_up": {"request_id", "character_id", "connection_generation", "week"},
-	"weekly_claim":   {"request_id", "character_id", "connection_generation"},
+	"name_decoration": {"request_id"},
+	"state":           {"request_id"},
+	"buy":             {"request_id", "character_id", "connection_generation", "item_id", "quantity"},
+	"use_capsule":     {"request_id", "character_id", "connection_generation", "quantity"},
+	"weekly_status":   {"request_id"},
+	"weekly_sign":     {"request_id", "character_id", "connection_generation", "week"},
+	"weekly_make_up":  {"request_id", "character_id", "connection_generation", "week"},
+	"weekly_claim":    {"request_id", "character_id", "connection_generation"},
 }
 
 func adventureRequest(r *http.Request, fields map[string][]string) (map[string]any, error) {
@@ -75,6 +76,13 @@ func (l *launcherService) adventure(ctx context.Context, path string, r *http.Re
 	body, err := adventureRequest(r, fields)
 	if err != nil {
 		return nil, 400, err
+	}
+	if action == "adventure_operation" && l.manager.config.usesMySQL() {
+		switch body["action"] {
+		case "state", "buy", "use_capsule", "name_decoration", "weekly_status", "weekly_sign", "weekly_make_up", "weekly_claim":
+		default:
+			return nil, 503, fail(503, "MYSQL_REHEARSAL_ENDPOINT_UNAVAILABLE", "adventure operation has not been verified with MySQL")
+		}
 	}
 	body["token"] = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	body["remote_ip"] = ip

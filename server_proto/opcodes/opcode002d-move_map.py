@@ -19,6 +19,7 @@ from game.drop.room_drop_preload import preload_room_drops_before_visibility
 from game.quest.quest_clear import DungeonClearContext, persist_clear_map_progress
 from pvf import pvf_runtime
 from game.raid.local_bindings import local_raid_hooks
+from game.dungeon.imperial_arena_day import ArenaRoundUncommitted, apply_day_map
 
 _payloads = load_chain("helper-dungeon_payloads.py")
 _start_room = load_chain("helper-dungeon_start_room.py")
@@ -331,6 +332,18 @@ class MoveMap002DService:
             session,
             room,
         )
+        settlement_notices = []
+        settlement_note = ""
+        try:
+            try:
+                room = apply_day_map(session, room, int(next_x), int(next_y))
+            except ArenaRoundUncommitted:
+                from game.imperial_arena_settlement import commit_current_room
+
+                settlement_notices, settlement_note = commit_current_room(self.server, session)
+                room = apply_day_map(session, room, int(next_x), int(next_y))
+        except ValueError as exc:
+            return [], f"{base}; reject={exc}"
         map_index = int(room.get("map_index") or 0)
         if map_index <= 0:
             return [], (
@@ -587,6 +600,7 @@ class MoveMap002DService:
             if spo_items and not freeze_mons and not room_was_visited:
                 passive_extra = generate_passive_object_item_entries(
                     session, spo_items, passive_objects=room_passive_objects,
+                    room_cell=(int(next_x), int(next_y)),
                 )
         except Exception:
             passive_extra = None
@@ -678,11 +692,12 @@ class MoveMap002DService:
             except Exception:
                 pass
 
-        preload_note = preload_room_drops_before_visibility(
-            self.server,
-            session,
-            source="move_map_001d",
-        )
+        if getattr(session, "imperial_arena_settlement_cursor", None) is None:
+            preload_note = preload_room_drops_before_visibility(
+                self.server, session, source="move_map_001d",
+            )
+        else:
+            preload_note = "arena_reward_owned; no_room_drops"
         room_mons_for_wire = list(
             getattr(session, "dungeon_room_mons", None) or []
         )
@@ -715,7 +730,7 @@ class MoveMap002DService:
                 )
 
         pkt, mode = self._emit(0, 0x001D, body_001d, "codec")
-        response_packets = [pkt]
+        response_packets = [*settlement_notices, pkt]
         clear_map_note = "clear_map skip=blocking_or_frozen"
         if (
             not layered_scene_active
@@ -789,4 +804,6 @@ class MoveMap002DService:
                 note += " %s" % another_arad_endpoint_note
         if mount_hardt_actor_note:
             note += "; %s" % mount_hardt_actor_note
+        if settlement_note:
+            note += f"; {settlement_note}"
         return response_packets, note

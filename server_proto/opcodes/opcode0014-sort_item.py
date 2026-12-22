@@ -171,7 +171,7 @@ class SortItem0014Service:
         account_id: int,
         character_level: int,
         list_type: int,
-    ) -> tuple[bytes, str]:
+    ) -> tuple[bytes, str, list[dict[str, Any]], int]:
         cid = int(character_id)
         aid = int(account_id)
         lt = int(list_type) & 0xFF
@@ -196,7 +196,7 @@ class SortItem0014Service:
             return body, "S0/000D list12 n=%d key=%d" % (
                 len(rows),
                 selection_key,
-            )
+            ), rows, selection_key
 
         rows = repo.list_inventory_items(cid, list_type=lt)
         items = [InventoryItemView(row) for row in rows]
@@ -216,7 +216,7 @@ class SortItem0014Service:
             lt,
             len(rows),
             list_param16,
-        )
+        ), rows, list_param16
 
     def handle_sort_item_0014(
         self,
@@ -279,9 +279,11 @@ class SortItem0014Service:
                     ack.hex(" "),
                 )
             )
+        if not result.changed and list_type in (int(repo.INVENTORY_LIST_MAIN), int(repo.INVENTORY_LIST_PERSONAL_CARGO)):
+            return [ack_packet], f"{base}; sort_ok=1 changed=0; unchanged inventory; S1/0014 ack={ack.hex(' ')}"
 
         try:
-            refresh_body, refresh_note = self._build_container_refresh(
+            refresh_body, refresh_note, rows, list_param16 = self._build_container_refresh(
                 repo,
                 character_id=int(character_id),
                 account_id=int(account_id),
@@ -316,6 +318,8 @@ class SortItem0014Service:
                         repo,
                         character_id=int(character_id),
                         list_type=list_type,
+                        inventory_rows=rows,
+                        avatar_expansion=list_param16,
                     )
                 )
             except Exception as exc:

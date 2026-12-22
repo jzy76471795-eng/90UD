@@ -9,6 +9,7 @@ session object as well, which avoids SQLite reads on the dungeon hot path.
 from __future__ import annotations
 
 import threading
+from functools import lru_cache
 from typing import Any, Iterable
 
 
@@ -16,6 +17,24 @@ _lock = threading.RLock()
 _active_character_id = 0
 _active_quest_ids = frozenset()
 _active_item_ids = frozenset()
+
+# These rewards caused Stage3 clients to disconnect when the item entered
+# the bag. Keep the stored rows and suppress presentation and new issuance.
+UNSAFE_FESTIVAL_WEAPONS = frozenset({
+    114020119, 114020121, 114020123, 114030111, 114030112, 114030114, 116000141, 116010121, 116020120,
+    116030151,
+})
+
+# The Stage3 roster has neither Gunblader nor the two later Lancer branches.
+UNAVAILABLE_JOB_EQUIPMENT = UNSAFE_FESTIVAL_WEAPONS | frozenset({
+    114020000, 114020116, 114020117, 114030108, 114030109,
+    116000137, 116000138, 116010117, 116010118, 116020116,
+    116020117, 116030146, 116030147, 416500018, 416510018,
+    416520018, 416530018, 416540018, 416550020, 416560019,
+    416570018,
+})
+# Each of these keyed jars pays only a later Lancer weapon on this PVF.
+UNAVAILABLE_JOB_CONTAINERS = frozenset({490701852, 490701853})
 
 
 def _normalized_ids(values: Iterable[int], *, maximum: int) -> frozenset[int]:
@@ -103,11 +122,58 @@ def is_quest_blocked(quest_id: int) -> bool:
         return quest_id in _active_quest_ids
 
 
+# This client exposes Vanguard and Duelist. The two later Lancer weapon
+# families and Gunblader are outside the active roster.
+_UNAVAILABLE_EQUIPMENT_PREFIXES = (
+    "character/gunblader/",
+    "character/demoniclancer/weapon/beamspear/",
+    "character/demoniclancer/weapon/javelin/",
+)
+
+
+@lru_cache(maxsize=1)
+def _unavailable_equipment_from_registry(reader: Any) -> frozenset[int]:
+    from game.character.item_metadata import _load_equipment_map
+
+    return UNAVAILABLE_JOB_EQUIPMENT | frozenset(
+        item_id
+        for item_id, path in _load_equipment_map(reader).items()
+        if path.casefold().removeprefix("equipment/").startswith(
+            _UNAVAILABLE_EQUIPMENT_PREFIXES
+        )
+    )
+
+
+def unavailable_job_equipment_ids() -> frozenset[int]:
+    """Return incompatible equipment IDs for this Stage3 client and PVF."""
+    from pvf.pvf_runtime import get_shared_reader
+
+    reader = get_shared_reader()
+    if reader is None:
+        return UNAVAILABLE_JOB_EQUIPMENT
+    return _unavailable_equipment_from_registry(reader)
+
+
+def is_unavailable_job_equipment(item_id: int) -> bool:
+    return int(item_id) in unavailable_job_equipment_ids()
+
+
+def unavailable_job_reward_ids() -> frozenset[int]:
+    return unavailable_job_equipment_ids() | UNAVAILABLE_JOB_CONTAINERS
+
+
+def is_unavailable_job_reward(item_id: int) -> bool:
+    iid = int(item_id)
+    return iid in UNAVAILABLE_JOB_CONTAINERS or is_unavailable_job_equipment(iid)
+
+
 def is_session_item_drop_blocked(session: Any, item_id: int) -> bool:
     """Return whether an item must be omitted from a ground-drop result."""
     iid = int(item_id) & 0xFFFFFFFF
     if iid <= 0:
         return False
+    if is_unavailable_job_reward(iid):
+        return True
     session_ids = getattr(session, "blocked_drop_item_ids", None)
     if session_ids is not None:
         try:
@@ -125,4 +191,8 @@ __all__ = [
     "install_character_content_blocks",
     "is_quest_blocked",
     "is_session_item_drop_blocked",
+    "is_unavailable_job_equipment",
+    "is_unavailable_job_reward",
+    "unavailable_job_equipment_ids",
+    "unavailable_job_reward_ids",
 ]

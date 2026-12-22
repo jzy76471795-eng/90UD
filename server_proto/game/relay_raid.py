@@ -269,8 +269,8 @@ class RelayedRaidParties(OrdinaryParties):
             except RelayUnavailable as exc:raise NativePublicationPending(str(exc)) from None
         return super().resolve(entry,actors)
 
-    def preparation_error(self,session):
-        error=super().preparation_error(session)
+    def preparation_error(self, session, *, propagate_pending=False):
+        error = super().preparation_error(session, propagate_pending=propagate_pending)
         if error is not None:return error
         if not self.controller.rollout.contains(getattr(session,'account_id',None)):return None
         try:
@@ -278,7 +278,11 @@ class RelayedRaidParties(OrdinaryParties):
             if party is None:return None
             self.controller.group_proof(self._selections(self._actors(party)))
             return None
-        except (RelayUnavailable,RaidError,AttributeError) as exc:
+        except (RelayUnavailable, RaidError, AttributeError) as exc:
+            if propagate_pending and isinstance(exc, RelayUnavailable) and str(exc) == (
+                'current bilateral native relay proof unavailable'
+            ):
+                raise NativePublicationPending(str(exc)) from exc
             return str(exc) or type(exc).__name__
 
     def _publication_proof(self,party,actors):

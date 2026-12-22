@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import struct
 from typing import Optional
 
 from game.character.adventure_group import calculate_adventure_group_benefits_for_account
@@ -58,12 +57,6 @@ def correct_stale_dungeon_request(
     if requested_floor <= progress:
         return dungeon_for_floor(tower_kind, progress + 1)
     return int(dungeon_id)
-
-
-def build_grief_progress_050e(cleared_floor: int) -> bytes:
-    """Stage3 S0/050E reader consumes exactly one little-endian u16."""
-    progress = max(0, min(100, int(cleared_floor)))
-    return struct.pack("<H", progress)
 
 
 def tower_entry_limits(repo, account_id: int) -> dict[str, int]:

@@ -51,8 +51,9 @@ class GuildCreateTarget02E4Service:
         self._guild_repository: Optional[GuildRepository] = None
 
     def _repository(self) -> GuildRepository:
-        if self._guild_repository is None:
-            self._guild_repository = GuildRepository(self.server._repo().db_path)
+        self._guild_repository = GuildRepository.for_character_repository(
+            self.server._repo(), self._guild_repository
+        )
         return self._guild_repository
 
     def _respond(self, passed: bool, status: int) -> tuple[list[bytes], bytes]:
@@ -60,13 +61,17 @@ class GuildCreateTarget02E4Service:
         return [self.server._codec_response(1, GUILD_CREATE_TARGET_OPCODE, response)], response
 
     def _character_record(self, character_id: int) -> Any:
-        """Find the selected creator without adding a second character DB API."""
+        """Read the creator through the character repository's active backend."""
 
         cid = int(character_id)
         if cid <= 0:
             return None
         try:
-            records = self.server._repo().list_all_alive()
+            repo = self.server._repo()
+            account_id = repo.get_account_id_for_character(cid)
+            if account_id is None:
+                return None
+            records = repo.list_by_account(account_id, maintain_inventory=False)
         except Exception:
             return None
         for record in records:
@@ -89,45 +94,50 @@ class GuildCreateTarget02E4Service:
                 "S1/02E4=%s" % response.hex(" ")
             )
 
-        target = self.server._repo().get_by_name(parsed.name)
-        if target is None:
+        repository = self._repository()
+        if repository.mysql_backend is None:
+            target = self.server._repo().get_by_name(parsed.name)
+            target_id = None if target is None else int(target.character_id)
+        else:
+            target_id = repository.find_create_target(parsed.name)
+        if target_id is None:
             packets, response = self._respond(False, GUILD_CREATE_TARGET_INVALID)
             return packets, (
                 "C1/02E4 GUILD_CREATE_TARGET reject=target_missing name=%r source=%s "
                 "S1/02E4=%s" % (parsed.name, parsed.source, response.hex(" "))
             )
 
-        reason = self._repository().set_create_target(
+        reason = repository.set_create_target(
             creator_id,
-            int(target.character_id),
+            target_id,
         )
         if reason != "ok":
             packets, response = self._respond(False, GUILD_CREATE_TARGET_INVALID)
             return packets, (
                 "C1/02E4 GUILD_CREATE_TARGET reject=%s creator=%s target=%s "
                 "S1/02E4=%s"
-                % (reason, creator_id, target.character_id, response.hex(" "))
+                % (reason, creator_id, target_id, response.hex(" "))
             )
 
         # The frozen local client tears down the creator's wait state when a
         # player switches to the helper. Complete the helper's approval here
         # instead of sending S0/02B0 to a role that cannot be selected safely.
-        permit, permit_reason = self._repository().request_create_permit(creator_id)
+        permit, permit_reason = repository.request_create_permit(creator_id)
         if permit is None:
             packets, response = self._respond(False, GUILD_CREATE_TARGET_INVALID)
             return packets, (
                 "C1/02E4 GUILD_CREATE_TARGET reject=%s creator=%s target=%s "
                 "S1/02E4=%s"
-                % (permit_reason, creator_id, target.character_id, response.hex(" "))
+                % (permit_reason, creator_id, target_id, response.hex(" "))
             )
 
         guild, created_permit, create_reason = (
-            self._repository().accept_create_permit_and_create_guild(
-                int(target.character_id)
+            repository.accept_create_permit_and_create_guild(
+                target_id
             )
         )
         if guild is None or created_permit is None:
-            self._repository().cancel_create_permit(permit.permit_id)
+            repository.cancel_create_permit(permit.permit_id)
             packets, response = self._respond(False, GUILD_CREATE_TARGET_INVALID)
             return packets, (
                 "C1/02E4 GUILD_CREATE_TARGET auto_accept_reject=%s creator=%s "
@@ -135,7 +145,7 @@ class GuildCreateTarget02E4Service:
                 % (
                     create_reason,
                     creator_id,
-                    target.character_id,
+                    target_id,
                     response.hex(" "),
                 )
             )
@@ -166,7 +176,7 @@ class GuildCreateTarget02E4Service:
                 int(guild.guild_id).to_bytes(4, "little", signed=False),
             )
         )
-        self._repository().mark_create_notice_delivered(
+        repository.mark_create_notice_delivered(
             created_permit.permit_id,
             creator_id,
         )
@@ -176,7 +186,7 @@ class GuildCreateTarget02E4Service:
             % (
                 created_permit.permit_id,
                 creator_id,
-                target.character_id,
+                target_id,
                 guild.guild_id,
                 parsed.name,
                 parsed.source,

@@ -19,7 +19,7 @@
     <Error Condition="'@(_LauncherProtectionInput)' == ''" Text="Managed launcher assembly is missing from the single-file bundle." />
     <MakeDir Directories="$(LauncherProtectionOutput)" />
     <WriteLinesToFile File="$(LauncherProtectionOutput)\bundle-inputs.txt" Lines="@(FilesToBundle->'%(FullPath)')" Overwrite="true" Encoding="UTF-8" />
-    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)Protection\Protect-Assembly.ps1&quot; -InputAssembly &quot;@(_LauncherProtectionInput->'%(FullPath)')&quot; -OutputDirectory &quot;$(LauncherProtectionOutput)&quot; -DotnetExe &quot;$(LauncherProtectionDotnet)&quot; -ObfuscarDll &quot;$(LauncherProtectionTool)&quot; -RuntimeRoot &quot;$(LauncherProtectionRuntime)&quot; -DependencyList &quot;$(LauncherProtectionOutput)\bundle-inputs.txt&quot;" />
+    <Exec Command="&quot;C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)Protection\Protect-Assembly.ps1&quot; -InputAssembly &quot;@(_LauncherProtectionInput->'%(FullPath)')&quot; -OutputDirectory &quot;$(LauncherProtectionOutput)&quot; -DotnetExe &quot;$(LauncherProtectionDotnet)&quot; -ObfuscarDll &quot;$(LauncherProtectionTool)&quot; -RuntimeRoot &quot;$(LauncherProtectionRuntime)&quot; -DependencyList &quot;$(LauncherProtectionOutput)\bundle-inputs.txt&quot;" />
     <ItemGroup>
       <FilesToBundle Remove="@(_LauncherProtectionInput)" />
       <FilesToBundle Include="$(LauncherProtectionOutput)\$(TargetFileName)" RelativePath="$(TargetFileName)" />

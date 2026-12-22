@@ -73,15 +73,11 @@ def apply_new_character_contract(
     ok_container, container_note = repo.ensure_container_state(
         cid,
         account_id=account_id,
-        main_list_param16=int(repo.MAX_MAIN_LIST_PARAM16),
-        avatar_list_param16=int(repo.MAX_AVATAR_LIST_PARAM16),
-        personal_cargo_list_param16=int(repo.MAX_PERSONAL_CARGO_LIST_PARAM16),
         character_level=level,
     )
     _require(bool(ok_container), "container_init_failed %s" % container_note)
     ok_cargo, cargo_note, _selection_key = repo.ensure_account_cargo_state(
         account_id,
-        selection_key=int(repo.MAX_ACCOUNT_CARGO_SELECTION_KEY),
         character_level=level,
     )
     _require(bool(ok_cargo), "account_cargo_init_failed %s" % cargo_note)
@@ -91,15 +87,11 @@ def apply_new_character_contract(
         1: int(repo.get_container_list_param(cid, repo.INVENTORY_LIST_AVATAR)),
         2: int(repo.get_container_list_param(cid, repo.INVENTORY_LIST_PERSONAL_CARGO)),
     }
-    expected_capacities = {
-        0: int(repo.MAX_MAIN_LIST_PARAM16),
-        1: int(repo.MAX_AVATAR_LIST_PARAM16),
-        2: int(repo.MAX_PERSONAL_CARGO_LIST_PARAM16),
-    }
     _require(
-        capacities == expected_capacities,
-        "container_verify_failed got=%r expected=%r"
-        % (capacities, expected_capacities),
+        0 <= capacities[0] <= int(repo.MAX_MAIN_LIST_PARAM16)
+        and capacities[1] == int(repo.MAX_AVATAR_LIST_PARAM16)
+        and int(repo.DEFAULT_PERSONAL_CARGO_LIST_PARAM16) <= capacities[2] <= int(repo.MAX_PERSONAL_CARGO_LIST_PARAM16),
+        "container_verify_failed got=%r" % capacities,
     )
     account_cargo = repo.get_account_cargo_state(
         account_id,
@@ -107,8 +99,7 @@ def apply_new_character_contract(
         character_level=level,
     )
     _require(
-        int(account_cargo.get("selection_key") or 0)
-        == int(repo.MAX_ACCOUNT_CARGO_SELECTION_KEY),
+        0 <= int(account_cargo.get("selection_key") or 0) <= int(repo.MAX_ACCOUNT_CARGO_SELECTION_KEY),
         "account_cargo_verify_failed got=%r" % account_cargo,
     )
 
@@ -282,11 +273,13 @@ def format_new_character_contract_report(report: Dict[str, Any]) -> str:
 
 
 def backfill_new_character_contracts(repo: Any) -> Dict[str, int]:
-    """Repair every live role before listeners open; fail boot on any error."""
-    records = list(repo.list_all_alive())
+    """Complete missing or older role contracts before listeners open."""
+    versions = repo.list_alive_initialization_contract_versions()
     upgraded = 0
-    for record in records:
-        report = apply_new_character_contract(repo, int(record.character_id))
+    for character_id, version in versions:
+        if version >= NEW_CHARACTER_CONTRACT_VERSION:
+            continue
+        report = apply_new_character_contract(repo, character_id)
         if int(report.get("previous_version") or 0) < NEW_CHARACTER_CONTRACT_VERSION:
             upgraded += 1
-    return {"characters": len(records), "contracts_upgraded": upgraded}
+    return {"characters": len(versions), "contracts_upgraded": upgraded}

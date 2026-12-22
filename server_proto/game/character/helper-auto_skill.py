@@ -151,7 +151,7 @@ def plan_auto_skill(
             if is_tp and not include_tp:
                 continue
             cur = int(levels.get(sid, 0) or 0)
-            grow_max = int(sd.max_level_for_grow(first))
+            grow_max = int(sd.max_level_for_grow(grow_type))
             if grow_max <= 0:
                 continue
             maximum_level = int(sd.maximum_level_for_grow(first))
@@ -234,6 +234,10 @@ def plan_to_buy_entries(plan: Sequence[AutoSkillPlanEntry]) -> list[Any]:
     return out
 
 
+from game.character.pvp_skill_profile import atomic_skill_change
+
+
+@atomic_skill_change
 def execute_auto_skill(
     repo: Any,
     *,
@@ -255,6 +259,12 @@ def execute_auto_skill(
     gate_bonus = max(0, min(255, int(level_gate_bonus or 0)))
     gate_level = min(255, lv + gate_bonus)
     tree = 1 if int(skill_tree) == 1 else 0
+    if repo is not None and cid:
+        from game.character.skill_styles import permitted, ensure_second
+        if not permitted(repo, cid, int(skill_tree)):
+            return AutoSkillResult(success=False, error_code=1, skill_tree=tree, note="skill_style_locked")
+        if tree:
+            ensure_second(repo, cid)
     grow = int(grow_type) & 0xFF
     mode_i = int(mode) & 0xFF
 
@@ -269,8 +279,10 @@ def execute_auto_skill(
         character_id=cid,
         job=job_i,
         level=lv,
+        page=tree,
         bonus_sp=bonus_sp,
         bonus_tp=bonus_tp,
+        strict=True,
     )
     remain_sp0 = int(ledger["remaining_sp"])
     remain_tp0 = int(ledger["remaining_tp"])

@@ -128,6 +128,7 @@ def build_post_settle_equip_refresh_packets(
     character_id: int,
     account_id: int = 1,
     reason: str = "post-settle",
+    session=None,
 ) -> tuple[list[tuple[bytes, str]], str]:
     """构造装备栏补刷包：可选 USERINFO1 + 000E list3。
 
@@ -266,7 +267,7 @@ def build_post_settle_equip_refresh_packets(
         )
         guild_status_rows = pack_guild_membership_status_rows(
             server,
-            guild_membership_active,
+            guild_membership_active, session=session,
         )
 
     # 2) 000E list3 更新装备栏（默认开；槽由主进房 U1 或上面补发 U1 创建）

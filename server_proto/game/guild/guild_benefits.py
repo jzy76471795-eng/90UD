@@ -93,7 +93,7 @@ def build_guild_status_active_set_body(status_ids: Any) -> bytes:
 
 
 def build_guild_membership_status_specs(
-    membership_active: bool,
+    membership_active: bool, *, active_ids=None,
 ) -> tuple[tuple[int, bytes, str], ...]:
     """Build the complete native guild-status update for one character."""
 
@@ -111,7 +111,8 @@ def build_guild_membership_status_specs(
             build_guild_status_remove_body((GUILD_MEMBERSHIP_STATUS.status_id,)),
             "guild status remove id=169",
         )
-    active_ids = tuple(status.status_id for status in active_statuses)
+    if active_ids is None:
+        active_ids = tuple(status.status_id for status in active_statuses)
     active_set = (
         GUILD_STATUS_ACTIVE_SET_OPCODE,
         build_guild_status_active_set_body(active_ids),
@@ -123,14 +124,21 @@ def build_guild_membership_status_specs(
 
 def pack_guild_membership_status_rows(
     server: Any,
-    membership_active: bool,
+    membership_active: bool, *, session=None,
 ) -> tuple[tuple[bytes, str], ...]:
     """Pack membership status specs as normal codec response queue rows."""
 
-    return tuple(
+    from game.character.buff_cast_sync import guild_active_ids, withdraw_duel_before_guild_snapshot
+    from game.shop.name_decoration_stats import pack_name_decoration_status_rows
+    withdrawals = withdraw_duel_before_guild_snapshot(server, session)
+    name_decoration = pack_name_decoration_status_rows(
+        server, session, send_active_set=False,
+    )
+    active_ids = guild_active_ids(session, membership_active)
+    return withdrawals + name_decoration + tuple(
         (server._codec_response(0, opcode, body), note)
         for opcode, body, note in build_guild_membership_status_specs(
-            membership_active
+            membership_active, active_ids=active_ids
         )
     )
 
@@ -145,7 +153,7 @@ def has_active_guild_membership(repo: Any, character: Any) -> bool:
     db_path = getattr(repo, "db_path", None)
     if character_id <= 0 or db_path is None:
         return False
-    return GuildRepository(db_path).is_character_in_guild(character_id)
+    return GuildRepository.for_character_repository(repo).is_character_in_guild(character_id)
 
 
 __all__ = [

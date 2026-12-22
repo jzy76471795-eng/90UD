@@ -165,21 +165,12 @@ class IncreaseStatus001EService:
         exp: int,
         expertise_exp: int,
     ) -> bytes:
-        ledger = repo.get_character_skill_points(int(character_id)) or {}
-        remain_sp = int(ledger.get("remaining_sp") or getattr(session, "skill_remain_sp", 0) or 0)
-        remain_tp = int(ledger.get("remaining_tp") or getattr(session, "skill_remain_tp", 0) or 0)
+        state = load_chain("helper-skill_points.py").resolve_skill_point_protocol_state(
+            level=level, character_id=character_id, repo=repo, session=session)
         return build_exp_notification_0025(
-            int(level),
-            int(exp),
-            expertise_exp=int(expertise_exp),
-            remain_sp=remain_sp,
-            remain_tp=remain_tp,
-            page0_sp=remain_sp,
-            page1_sp=remain_sp,
-            page0_tp=remain_tp,
-            page1_tp=0,
-            gain_exp=0,
-        )
+            level, exp, expertise_exp=expertise_exp,
+            page0_sp=state.page0_sp, page1_sp=state.page1_sp,
+            page0_tp=state.page0_tp, page1_tp=state.page1_tp)
 
     def _experience_refresh_packets(
         self,
@@ -303,6 +294,7 @@ class IncreaseStatus001EService:
             ]
             if session is not None:
                 try:
+                    session.ordinary_skill_point_snapshot = None
                     session.skill_remain_sp = int(detail.get("remaining_sp") or 0)
                     session.skill_remain_tp = int(detail.get("remaining_tp") or 0)
                 except Exception:

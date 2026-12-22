@@ -609,6 +609,11 @@ def warmup_all_runtime_indexes(
 
         return warmup_account_cargo_gold_caps()
 
+    def _warm_pet_progression() -> dict[str, Any]:
+        from game.character.pet_progression import warmup
+
+        return warmup()
+
     domains = [
         ("account_cargo_gold_caps", _warm_account_cargo_gold_caps),
         ("quest_index", _warm_quest_index),
@@ -619,6 +624,7 @@ def warmup_all_runtime_indexes(
         ("hell_party_index", _warm_hell_party_index),
         ("quest_rewards", _warm_quest_rewards),
         ("item_metadata", _warm_item_metadata),
+        ("pet_progression", _warm_pet_progression),
         ("magic_seal_random_option_index", _warm_magic_seal_random_option_index),
         ("damage_font_index", _warm_damage_font_index),
         ("customability_index", _warm_customability_index),

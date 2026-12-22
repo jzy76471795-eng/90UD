@@ -7,6 +7,7 @@ import os
 import sqlite3
 import tempfile
 import time
+from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -26,6 +27,7 @@ CATALOG_SQLITE_MAGIC = "USDOF_GM_ITEM_CATALOG"
 CATALOG_SQLITE_SCHEMA_VERSION = 1
 CATALOG_BUILDER_VERSION = 1
 CATALOG_INSERT_BATCH_SIZE = 1000
+_READONLY_CATALOG_URI: ContextVar[str | None] = ContextVar("readonly_gm_catalog_uri", default=None)
 
 _PUBLIC_CATEGORIES = tuple(sorted(CATALOG_CATEGORIES - {"all"}))
 _ROW_SELECT = (
@@ -117,12 +119,22 @@ def catalog_file_sha256(path: Path) -> tuple[str, int]:
 
 
 def _readonly_connection(path: Path) -> sqlite3.Connection:
-    uri = path.expanduser().resolve().as_uri() + "?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+    database = path.expanduser().resolve()
+    uri = database.as_uri() + "?mode=ro"
+    permission = _READONLY_CATALOG_URI.set(uri if database.name == CATALOG_ARTIFACT_NAME else None)
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+    finally:
+        _READONLY_CATALOG_URI.reset(permission)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only=ON")
     connection.execute("PRAGMA case_sensitive_like=ON")
     return connection
+
+
+def is_readonly_catalog_connection(database: object) -> bool:
+    """Recognize the SQLite connection opened by the PVF catalog reader."""
+    return isinstance(database, str) and database == _READONLY_CATALOG_URI.get()
 
 
 def _update_row_digest(digest: Any, row: Iterable[Any]) -> None:

@@ -246,27 +246,8 @@ private async void LoginButton_Click(object sender, RoutedEventArgs e)
 private void Window_Loaded(object sender,RoutedEventArgs e) {
  if(GetTemplateChild("PART_BorderTop") is FrameworkElement borderTop)borderTop.IsHitTestVisible=false;
  ApplyPythonUi();LoginVersionText.Text="90US";
- _=CheckOnlineAsync();StartOnlineTimer();
+ _=CheckPythonStartupAsync();
 }
-
-private async Task CheckOnlineAsync()
-{
-    await CheckPythonOnlineAsync();
-    return;
-}
-
-/// <summary>每 10 秒轮询服务器状态，刷新在线/离线与人数；切页另有即时刷新兜底</summary>
-private void StartOnlineTimer()
-{
-    _onlineTimer = new DispatcherTimer
-    {
-        Interval = TimeSpan.FromSeconds(10)
-    };
-    _onlineTimer.Tick += async (_, _) => await CheckOnlineAsync();
-    _onlineTimer.Start();
-}
-
-private DispatcherTimer? _onlineTimer;
 
 
 private void MinimizeButton_Click(object sender, RoutedEventArgs e)
@@ -328,7 +309,7 @@ private void LoginInput_KeyDown(object sender, KeyEventArgs e)
     e.Handled = true;
     if (ReferenceEquals(sender, AccountTextBox) || ReferenceEquals(sender, PasswordBox))
     {
-        if (!_isLoggingIn && !_mainLoggedIn)
+        if (LoginButton.IsEnabled)
         {
             LoginButton_Click(sender, e);
         }
@@ -336,11 +317,12 @@ private void LoginInput_KeyDown(object sender, KeyEventArgs e)
 }
 
 
-private bool _mainLoggedIn;
+private bool _releasingLoginSlot;
+private bool HasFreeLoginSlot => !_releasingLoginSlot && pythonSessions.Count == 0
+    && GameProcessManager.GetProcess(GameProcessManager.MainSlot) is null;
 
 private void OnGameExited(int slot) {
  RemovePythonSession(slot);
- if(slot==GameProcessManager.MainSlot){_mainLoggedIn=false;MainLoggedInText.Visibility=Visibility.Collapsed;}
  RefreshLoginButtons();
 }
 
@@ -350,7 +332,7 @@ private void RefreshLoginButtons()
     if (pythonUpdating || !pythonInitialCheckDone)
     {
         LoginButton.IsEnabled = false;
-        if (!_mainLoggedIn)
+        if (HasFreeLoginSlot)
             LoginButton.Content = pythonUpdating ? "正在更新…" : "正在检查更新…";
     }
 
@@ -359,8 +341,13 @@ private void RefreshLoginButtons()
 
 private void RefreshLoginButtonsCore()
 {
-    LoginButton.IsEnabled = !_isLoggingIn && !_mainLoggedIn;
-    LoginButton.Content = _mainLoggedIn ? "游戏运行中" : (_isOnline ? "登 录" : "重试连接");
+    LoginButton.IsEnabled = !_isLoggingIn && HasFreeLoginSlot;
+    LoginButton.Content = _releasingLoginSlot ? "正在退出…"
+        : !HasFreeLoginSlot ? "游戏运行中" : _isLoggingIn ? "正在登录…"
+        : _isOnline ? "登 录" : "重试连接";
+    MainLoggedInText.Text = "已登录：" + string.Join("、", pythonSessions.OrderBy(row => row.Key).Select(row => row.Value.Account));
+    MainLoggedInText.Visibility = pythonSessions.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+    RememberCheckBox.IsEnabled = HasFreeLoginSlot && !_isLoggingIn;
 }
 
 private bool _isOnline;
@@ -491,7 +478,7 @@ protected override void OnClosing(CancelEventArgs e) {
  if(pythonUpdating&&!pythonRestarting){e.Cancel=true;ShowStatus("客户端正在更新，请等待更新完成。",Brushes.OrangeRed);return;}
  if(!pythonRestarting&&!_forceClose&&(GameProcessManager.AnyRunning||_isLoggingIn)){e.Cancel=true;HideToTray();return;}
  if(!_forceClose&&AppConfig.CloseAction==CloseAction.MinimizeToTray){e.Cancel=true;HideToTray();return;}
- _bgTimer?.Stop();_onlineTimer?.Stop();pythonNotifications?.Cancel();
+ _bgTimer?.Stop();pythonNotifications?.Cancel();
  SettingsPage.SaveState();
  GameProcessManager.GameExited-=OnGameExited;GameProcessManager.AllGamesExited-=OnAllGamesExited;
  GameProcessManager.KillAll();
@@ -603,7 +590,12 @@ private void ApplyNoticesToPanel(IReadOnlyList<Services.PlayerNotice> notices)
     RefreshNoticeList();
 }
 
-private void NoticeTab_Click(object sender, RoutedEventArgs e) => RefreshNoticeList();
+private async void NoticeTab_Click(object sender, RoutedEventArgs e)
+{
+    RefreshNoticeList();
+    if (_serverNotices is null && pythonNotifications is not null)
+        await LoadPythonNoticesAsync(pythonNotifications.Token);
+}
 
 private void RefreshNoticeList()
 {

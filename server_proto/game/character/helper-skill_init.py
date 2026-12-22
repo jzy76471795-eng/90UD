@@ -260,7 +260,7 @@ def skill_init_buy_guard_window_sec() -> float:
         return 3.0
 
 
-def arm_skill_init_buy_guard(session: Any, *, character_id: int) -> float:
+def arm_skill_init_buy_guard(session: Any, *, character_id: int, page: int | None = None) -> float:
     """在 session 上 arm 买技能护栏；返回 until（monotonic）。"""
     window = skill_init_buy_guard_window_sec()
     until = time.monotonic() + window if window > 0 else 0.0
@@ -268,12 +268,13 @@ def arm_skill_init_buy_guard(session: Any, *, character_id: int) -> float:
         try:
             session.skill_init_buy_guard_until = until
             session.skill_init_buy_guard_cid = int(character_id)
+            session.skill_init_buy_guard_page = page
         except Exception:
             pass
     return until
 
 
-def skill_init_buy_guard_active(session: Any, *, character_id: int) -> bool:
+def skill_init_buy_guard_active(session: Any, *, character_id: int, page: int | None = None) -> bool:
     """当前角色是否仍在 01EC 后买技能护栏内。"""
     if session is None:
         return False
@@ -288,7 +289,8 @@ def skill_init_buy_guard_active(session: Any, *, character_id: int) -> bool:
     except Exception:
         cid_g = 0
     cid = int(character_id)
-    return cid_g == 0 or cid_g == cid
+    guard_page = getattr(session, "skill_init_buy_guard_page", None)
+    return (cid_g == 0 or cid_g == cid) and (guard_page is None or guard_page == page)
 
 
 def should_suppress_post_init_rebuy(
@@ -501,6 +503,10 @@ def build_skill_init_snapshot(
     return skills, "job_change_baseline"
 
 
+from game.character.pvp_skill_profile import atomic_skill_change
+
+
+@atomic_skill_change
 def execute_skill_init(
     repo: Any,
     *,
@@ -526,6 +532,12 @@ def execute_skill_init(
     job_i = int(job) & 0xFF
     lv = max(1, min(255, int(level or 1)))
     tree = 1 if int(skill_tree) == 1 else 0
+    if repo is not None and cid:
+        from game.character.skill_styles import permitted, ensure_second
+        if not permitted(repo, cid, int(skill_tree)):
+            return SkillInitResult(success=False, error_code=1, skill_tree=tree, note="skill_style_locked")
+        if tree:
+            ensure_second(repo, cid)
     grow = int(grow_type) & 0xFF
     mode_i = int(mode) & 0xFF
 
@@ -581,9 +593,9 @@ def execute_skill_init(
     remain_tp = max(0, min(0xFFFF, total_tp))
 
     try:
-        # tree0 清两页，避免 page1 残留
+        # Reset only the requested tree.
         # preserve_commands=True：按 skill_id 保留 C1/014B 释放命令（extra_values）
-        clear_all = tree == 0
+        clear_all = False
         replaced = int(
             repo.replace_character_skills(
                 cid,
@@ -606,14 +618,16 @@ def execute_skill_init(
         )
 
     try:
-        repo.upsert_character_skill_points(
+        if not repo.upsert_character_skill_points(
             cid,
             total_sp=total_sp,
             remaining_sp=remain_sp,
             total_tp=total_tp,
             remaining_tp=remain_tp,
             synced_level=lv,
-        )
+            page=tree,
+        ):
+            raise RuntimeError("character skill point write rejected")
     except Exception as exc:
         return SkillInitResult(
             success=False,
@@ -629,28 +643,23 @@ def execute_skill_init(
             note="sp_upsert_fail=%r skills_n=%s" % (exc, replaced),
         )
 
-    try:
-        repo.update_character_skills_page_header(
-            cid, page=tree, page_header=int(remain_sp) & 0xFFFF
-        )
-    except Exception:
-        pass
+    repo.update_character_skills_page_header(
+        cid, page=tree, page_header=int(remain_sp) & 0xFFFF
+    )
 
     # 把 DB 里保留的释放命令挂回 result.skills，供 0013 field4 / 001D 即时回写
-    skills_out = _reattach_skill_commands(repo, cid, skills)
+    skills_out = _reattach_skill_commands(repo, cid, skills, page=tree)
     combo_note = ""
     if job_i == 9:
-        try:
-            combo_helper = load_chain("helper-dark_knight_combo_skill.py")
-            _combo_changed, combo_note = combo_helper.ensure_dark_knight_combo_skill_pages(
-                repo,
-                cid,
-                job_i,
-                skills_out,
-                force_reset=True,
-            )
-        except Exception as exc:
-            combo_note = "dark_knight_combo_reset_fail:%s" % type(exc).__name__
+        combo_helper = load_chain("helper-dark_knight_combo_skill.py")
+        _combo_changed, combo_note = combo_helper.ensure_dark_knight_combo_skill_pages(
+            repo,
+            cid,
+            job_i,
+            skills_out,
+            force_reset=True,
+            only_page=tree,
+        )
 
     qb_actives = sum(1 for s in skills_out if (int(s.slot) & 0xFF) in _QUICK_BAR_SET)
     cmd_n = sum(1 for s in skills_out if getattr(s, "command_bytes", b""))
@@ -706,6 +715,7 @@ def _reattach_skill_commands(
     repo: Any,
     character_id: int,
     skills: Sequence[InitialSkill],
+    *, page: int = 0,
 ) -> list[InitialSkill]:
     """replace 后按 skill_id 挂回释放命令到 InitialSkill.command_bytes。
 
@@ -730,7 +740,10 @@ def _reattach_skill_commands(
         pass
     # 2) 当前 skills 行（load 已融合 store；作兜底）
     try:
-        rows = repo.load_character_skills(cid) or []
+        if getattr(repo, "is_pvp_skill_profile", False) is True:
+            rows = repo.load_character_skills(cid, page=page) or []
+        else:
+            rows = repo.load_character_skills(cid) or []
     except Exception:
         rows = []
     for row in rows:

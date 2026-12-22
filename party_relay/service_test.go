@@ -17,13 +17,14 @@ import (
 )
 
 type serviceHarness struct {
-	t      *testing.T
-	s      *service
-	http   *httptest.Server
-	key    []byte
-	client *http.Client
-	dial   websocket.Dialer
-	seq    uint64
+	pSource bool
+	t       *testing.T
+	s       *service
+	http    *httptest.Server
+	key     []byte
+	client  *http.Client
+	dial    websocket.Dialer
+	seq     uint64
 }
 
 func harness(t *testing.T) *serviceHarness {
@@ -89,10 +90,41 @@ func (h *serviceHarness) edge(g sessionGrant) *testEdge {
 	return &testEdge{g: g, c: conn, up: newCodec(secret, label+"/to-relay", g.Session, 1, g.MTU, &Budget{limit: 8 * 1024 * 1024}), down: newCodec(secret, label+"/from-relay", g.Session, 1, g.MTU, &Budget{limit: 8 * 1024 * 1024})}
 }
 func (h *serviceHarness) routes(members, pending []Member) (int, map[string]any) {
+	return h.routesWithBudget(members, pending, false)
+}
+
+func (h *serviceHarness) routesWithBudget(members, pending []Member, budget bool) (int, map[string]any) {
+	return h.routesWithTown(members, pending, budget, nil)
+}
+func (h *serviceHarness) routesWithTown(members, pending []Member, budget bool, town []uint32) (int, map[string]any) {
+	return h.routesWithGate(members, pending, budget, town, nil, nil)
+}
+func (h *serviceHarness) routesWithGate(members, pending []Member, budget bool, town []uint32, rooms []peerRoomMember, batch []uint32, combat ...[]peerRoomMember) (int, map[string]any) {
 	h.seq++
 	s := Snapshot{Boot: h.s.registry.boot, Version: h.seq, Issued: time.Now().UnixMilli(), Lease: 5000, Members: members, Pending: pending}
 	s.sign(h.key)
-	code, raw := h.control("PUT", "/v1/control/routes", s)
+	route := "/v1/control/routes"
+	var body any = s
+	if budget {
+		route = udpBudgetRoute
+		body = map[string]any{"snapshot": s, "warm_probe_members": []uint32{}}
+		if h.pSource {
+			body.(map[string]any)["peer_udp_source"] = true
+		}
+		if town != nil {
+			body.(map[string]any)["peer_town_members"] = town
+		}
+		if len(combat) == 1 && combat[0] != nil {
+			body.(map[string]any)["peer_wss_members"] = combat[0]
+		}
+		if rooms != nil {
+			body.(map[string]any)["peer_room_members"] = rooms
+		}
+		if batch != nil {
+			body.(map[string]any)["peer_batch_members"] = batch
+		}
+	}
+	code, raw := h.control("PUT", route, body)
 	var status map[string]any
 	json.Unmarshal(raw, &status)
 	return code, status
@@ -330,7 +362,8 @@ func TestAuthorityTimeoutAndUnauthenticatedResourceBounds(t *testing.T) {
 	if h.s.registry.authority.permits(Header{Source: a.Member, Target: b.Member, Scope: 1, Epoch: 1}, time.Now()) {
 		t.Fatal("expired trusted heartbeat allowed")
 	}
-	if h.s.edgeState(h.s.registry.lookup(a.Member))["active"] != false {
+	state, _, _, _, _ := h.s.edgeState(h.s.registry.lookup(a.Member))
+	if state["active"] != false {
 		t.Fatal("expired edge view")
 	}
 	budget := &Budget{limit: 100}

@@ -41,7 +41,7 @@ def pump(server, session, client):
     else:
         refresh = load_chain('helper-enter_seria_equip_refresh.py')
         tagged, _ = refresh.build_post_settle_equip_refresh_packets(
-            server, character_id=cid, account_id=aid, reason='collectbox')
+            server, character_id=cid, account_id=aid, reason='collectbox', session=session)
         packets = [packet for packet, _ in tagged]
     if not packets:
         session.collectbox_expiry_retry_at = now + 2

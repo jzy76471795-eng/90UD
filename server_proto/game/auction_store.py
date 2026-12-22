@@ -5,8 +5,10 @@ Expired rows are ineligible immediately; opening auction/mail materializes settl
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
+from pathlib import Path
 import time
 import uuid
 
@@ -20,6 +22,41 @@ class AuctionError(ValueError):
     def __init__(self, message, code=0x99):
         super().__init__(message)
         self.code = code
+
+
+@dataclass(frozen=True)
+class AuctionDatabase:
+    repository: object
+    mailbox: object
+
+    def __post_init__(self):
+        if self.repository.mysql_backend is not self.mailbox.mysql_backend:
+            raise AuctionError('拍卖和邮件的数据库后端不一致。')
+        if self.repository.mysql_backend is None and Path(self.repository.db_path).resolve() != self.mailbox.database:
+            raise AuctionError('拍卖和邮件的 SQLite 路径不一致。')
+
+
+def database_for(server):
+    from game.native_mailbox import store_for
+
+    repo = server._repo()
+    return AuctionDatabase(repo, store_for(server, repository=repo))
+
+
+def inventory_packets(server, session, database):
+    repo = database.repository
+    cid = session.selected_character_id
+    if repo.mysql_backend is None:
+        packets, _ = server.gm_item_commands._full_container_packets(
+            repo, cid, 0, selected_character_slot=int(getattr(session, 'selected_slot', 0) or 0))
+        return packets
+
+    from game.character.inventory_item_view import InventoryItemView
+    from game.character.payloads import build_item_list_mode0
+
+    rows, capacity = repo.load_main_inventory_snapshot(cid)
+    body = build_item_list_mode0([InventoryItemView(row) for row in rows], list_type=0, list_param16=capacity)
+    return [server._codec_response(0, 0x000D, body)]
 
 
 def ensure_schema(conn):
@@ -111,12 +148,13 @@ def sale(store, conn, row, buyer, count, price, now):
         conn.execute("UPDATE character_auction_listings SET state='sold',revision=revision+1,bid=0,bidder_id=NULL WHERE auction_id=?", (row['auction_id'],))
 
 
-def settle_due(server, cid=None):
+def settle_due(server, cid=None, *, database=None):
     """Bounded global sweep plus all of the opening character's due rows (max 100)."""
-    from game.native_mailbox import store_for
-    store = store_for(server)
-    with server._repo().inventory_transaction_scope() as conn:
-        ensure_schema(conn)
+    database = database if database is not None else database_for(server)
+    repo, store = database.repository, database.mailbox
+    with repo.inventory_transaction_scope() as conn:
+        if repo.mysql_backend is None:
+            ensure_schema(conn)
         now = int(time.time())
         rows = conn.execute("SELECT * FROM character_auction_listings WHERE state='active' AND expires_at<=? AND (seller_id=? OR bidder_id=?) ORDER BY auction_id", (now, cid, cid)).fetchall() if cid else []
         ids = {r['auction_id'] for r in rows}
@@ -132,11 +170,12 @@ def settle_due(server, cid=None):
         return len(rows)
 
 
-def quote(server, session, iid, variant):
-    from game.native_mailbox import store_for, identity
+def quote(server, session, iid, variant, *, database=None):
+    from game.native_mailbox import identity
+    database = database if database is not None else database_for(server)
     state = context(session)
     state.update(quote=None, last_list=None)
-    with store_for(server).connect() as conn:
+    with database.mailbox.connect() as conn:
         cid = identity(server, session, conn)
         rows = conn.execute("SELECT * FROM character_items WHERE owner_scope='character' AND owner_id=? AND character_id=? AND list_type=0 AND item_template_id=?", (cid, cid, iid)).fetchall()
         state['quote'] = dict(iid=iid, rows={r['item_uid']: fingerprint(r) for r in rows}, at=time.monotonic(), nonce=uuid.uuid4().hex)
@@ -145,26 +184,30 @@ def quote(server, session, iid, variant):
 
 def history(conn, variant):
     now = int(time.time())
-    rows = conn.execute('SELECT quantity,gold,created_at FROM character_auction_sales WHERE variant=? AND created_at>=?', (variant, now - 6 * 86400)).fetchall()
+    rows = conn.execute('SELECT quantity,gold,created_at FROM character_auction_sales WHERE variant=? AND created_at BETWEEN ? AND ?', (variant, now - 6 * 86400, now)).fetchall()
     qty = sum(r['quantity'] for r in rows)
     average = sum(r['gold'] for r in rows) // qty if qty else 0
     prices, counts = [], []
     for day in range(5, -1, -1):
-        dayrows = [r for r in rows if now - (day + 1) * 86400 <= r['created_at'] < now - day * 86400]
+        end = now - day * 86400
+        start = end - 86400
+        dayrows = [r for r in rows if start <= r['created_at'] < end + int(day == 0)]
         n = sum(r['quantity'] for r in dayrows)
         prices.append(sum(r['gold'] for r in dayrows) // n if n else 0)
         counts.append(min(n, 0xffffffff))
     return [average, 0] + prices + counts
 
 
-def mutate(server, session, opcode, body, values):
-    from game.native_mailbox import store_for, identity
-    from game.player_mail import validate_item, inventory_packets
+def mutate(server, session, opcode, body, values, *, database=None):
+    from game.native_mailbox import identity
+    from game.player_mail import validate_item
     from game.native_auction import fixed_name, item_projection, search_metadata
-    repo, store, state = server._repo(), store_for(server), context(session)
+    database = database if database is not None else database_for(server)
+    repo, store, state = database.repository, database.mailbox, context(session)
     now = int(time.time())
     with repo.inventory_transaction_scope() as conn:
-        ensure_schema(conn)
+        if repo.mysql_backend is None:
+            ensure_schema(conn)
         cid = identity(server, session, conn)
         if opcode == 0xb7:
             previous = state['last_list']
@@ -177,7 +220,7 @@ def mutate(server, session, opcode, body, values):
         key = request_key(nonce, cid, opcode, body)
         receipt = conn.execute('SELECT * FROM character_auction_receipts WHERE request_key=?', (key,)).fetchone()
         if receipt:
-            packets = [server._codec_response(1, opcode, b'\1')] + inventory_packets(server, session)
+            packets = [server._codec_response(1, opcode, b'\1')] + inventory_packets(server, session, database)
             return packets, f'auction replay id={receipt["auction_id"]}'
         if opcode == 0xb7:
             lt, slot, iid, count, start, buyout, unit = values
@@ -259,7 +302,7 @@ def mutate(server, session, opcode, body, values):
         conn.execute('INSERT INTO character_auction_receipts VALUES(?,?,?,?,?,?)', (key, cid, opcode, aid, action, now))
         store.audit('auction.' + action, f'角色#{cid} 拍卖#{aid} {action}', str(cid), conn=conn)
         # Native successful B7/B9/14E handlers subtract locally. Refresh AFTER ACK.
-        packets = [server._codec_response(1, opcode, b'\1')] + inventory_packets(server, session)
+        packets = [server._codec_response(1, opcode, b'\1')] + inventory_packets(server, session, database)
     if opcode == 0xb7:
         state.update(last_list=(bytes(body), nonce), quote=None)
     return packets, f'auction {action} id={aid}'

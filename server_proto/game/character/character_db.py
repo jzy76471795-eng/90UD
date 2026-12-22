@@ -7,16 +7,20 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from config import BASE_DIR
+from database_backend import open_player_database
+from game.content_blocking import is_unavailable_job_reward
+from game.character import adventure_shop_week
 from game.character.character_wallet_migration import (
     MIGRATION_KEY, POLICY, U32_MAX, migrate_character_wallet_database,
 )
+from game.character.clone_appearance import appearance_is_owned, owned_appearance_sql, preserve_appearance
 from game.character.customability_index import create_initial_customability_extra_json
 from game.character.guild_medal_upgrade import (
     GUILD_MEDAL_CONTRIBUTION_ITEM_ID,
@@ -36,9 +40,11 @@ from game.character.item_metadata import (
     SLOT_RANGE_PET_CREATURE,
     SLOT_RANGE_QUEST,
     SLOT_RANGE_QUICK,
+    SLOT_RANGE_AVATAR_EMBLEM,
     resolve_item_expire_time,
     resolve_item_metadata,
 )
+from game.character.buff_skill_levels import shared_pants_skill_option_job_allowed
 from game.chain_loader import load_chain
 from game.character.revive_coin import (
     REVIVE_COIN_WALLET_ITEM_ID,
@@ -46,7 +52,7 @@ from game.character.revive_coin import (
     project_revive_coin_grant_item_id,
 )
 from game.shop.mileage import CERA_PER_MILEAGE_POINT, MAX_MILEAGE_POINTS
-from game.shop.neo_premium_benefits import neo_premium_daily_period
+from game.shop.neo_premium_benefits import NEO_PREMIUM_PLUS_TYPE, default_neo_premium_plus_end, neo_premium_daily_period
 from game.shop.system_reward_activation import (
     SYSTEM_REWARD_ACCOUNT_SAFE,
     SYSTEM_REWARD_AVATAR_EXPANSION,
@@ -223,6 +229,7 @@ class EquippedEntry:
     creature_alive_state: int = 0
     # USERINFO0/type2 sub_18CC430 town/roster appearance state.
     flag: int = 0
+    durability: int | None = None
 
 
 @dataclass(frozen=True)
@@ -263,7 +270,7 @@ class _UpgradeTransactionReject(Exception):
 
 
 class _CompoundTransactionReject(Exception):
-    """Abort one recipe transaction without committing a partial inventory plan."""
+    """Abort a compound inventory operation without committing a partial plan."""
 
     def __init__(self, reason: str, detail: dict[str, Any] | None = None) -> None:
         super().__init__(reason)
@@ -478,6 +485,12 @@ def _userinfo_equipment_raw_entry(slot: int, item_id: int, expire_time: int = 0)
     )
 
 
+def current_equipment_durability(stored: int | None, maximum: int) -> int:
+    """Read legacy missing durability as full while retaining a real zero."""
+    limit = max(0, min(0xFFFF, int(maximum or 0)))
+    return limit if stored is None else max(0, min(limit, int(stored)))
+
+
 def _retarget_userinfo_equipment_raw_entry(
     raw_entry: Any,
     *,
@@ -501,6 +514,7 @@ def _normalize_equipped_entries(entries: Any) -> tuple[EquippedEntry, ...]:
         return ()
     normalized: list[EquippedEntry] = []
     for entry in entries:
+        durability = None
         if isinstance(entry, EquippedEntry):
             slot = entry.slot
             item_id = entry.item_id
@@ -508,6 +522,7 @@ def _normalize_equipped_entries(entries: Any) -> tuple[EquippedEntry, ...]:
             raw_entry = entry.raw_entry
             clear_avatar_id = entry.clear_avatar_id
             marker_16 = entry.marker_16
+            durability = entry.durability
         elif isinstance(entry, dict):
             slot = entry.get("slot", 0)
             item_id = entry.get("item_id", 0)
@@ -515,6 +530,7 @@ def _normalize_equipped_entries(entries: Any) -> tuple[EquippedEntry, ...]:
             raw_entry = entry.get("raw_entry", b"")
             clear_avatar_id = entry.get("clear_avatar_id", 0)
             marker_16 = entry.get("marker_16", 0)
+            durability = entry.get("durability")
         else:
             slot = getattr(entry, "slot", None)
             item_id = getattr(entry, "item_id", None)
@@ -522,6 +538,7 @@ def _normalize_equipped_entries(entries: Any) -> tuple[EquippedEntry, ...]:
             raw_entry = getattr(entry, "raw_entry", b"")
             clear_avatar_id = getattr(entry, "clear_avatar_id", 0)
             marker_16 = getattr(entry, "marker_16", 0)
+            durability = getattr(entry, "durability", None)
             if slot is None or item_id is None:
                 slot, item_id, *rest = entry
                 expire_time = rest[0] if rest else 0
@@ -540,6 +557,7 @@ def _normalize_equipped_entries(entries: Any) -> tuple[EquippedEntry, ...]:
                 raw_entry=raw_blob,
                 clear_avatar_id=int(clear_avatar_id) & 0xFFFFFFFF,
                 marker_16=max(0, int(marker_16 or 0)) & 0xFFFFFFFF,
+                durability=None if durability is None else max(0, min(0xFFFF, int(durability))),
             )
         )
     return tuple(normalized)
@@ -794,11 +812,16 @@ class _ReusableConnectionContext:
 
 
 class CharacterRepository:
-    """Small SQLite repository mirroring ServerS4A12 character basics."""
+    """ServerS4A12 character storage with a separately exercised MySQL candidate."""
 
-    def __init__(self, db_path: str | os.PathLike[str] | None = None, *, bootstrap_from_reference: bool = True) -> None:
+    def __init__(
+        self, db_path: str | os.PathLike[str] | None = None, *,
+        bootstrap_from_reference: bool = True, mysql_backend=None,
+    ) -> None:
         self.db_path = resolve_database_path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._mysql_backend = mysql_backend
+        if mysql_backend is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._schema_lock = threading.Lock()
         self._schema_ready = False
         self._timed_item_repair_lock = threading.Lock()
@@ -809,9 +832,14 @@ class CharacterRepository:
         # Keep the historical opt-out name for tests/tools.  Its enabled path
         # now creates the exact Win10 sharing template rather than cloning the
         # old reference-server inventory database.
-        if bootstrap_from_reference and not self.db_path.exists():
+        if mysql_backend is None and bootstrap_from_reference and not self.db_path.exists():
             bootstrap_missing_database_from_win10_share_template(self.db_path)
         self._ensure_schema()
+
+    @property
+    def mysql_backend(self):
+        """Return the explicitly selected backend used for this repository's transactions."""
+        return self._mysql_backend
 
     @staticmethod
     def _sqlite_journal_mode() -> str:
@@ -860,28 +888,44 @@ class CharacterRepository:
             )
 
     def _open_reusable_connection(self) -> _ReusableConnectionState:
-        conn = sqlite3.connect(self.db_path)
+        conn = open_player_database(self.db_path)
         self._configure_connection(conn)
         return _ReusableConnectionState(conn)
 
     def open(
         self,
-    ) -> sqlite3.Connection | _BorrowedConnectionContext | _ReusableConnectionContext:
+        *,
+        read_snapshot: bool = False,
+    ) -> Any:
         borrowed = getattr(self._borrowed_connection, "connection", None)
         if borrowed is not None:
             return _BorrowedConnectionContext(borrowed)
+        if self._mysql_backend is not None:
+            from mysql_backend import TransactionMode
+            from mysql_dbapi import statement_scope
+
+            mode = TransactionMode.READ_SNAPSHOT if read_snapshot else TransactionMode.IMMEDIATE
+            return statement_scope(self._mysql_backend.transaction(mode))
 
         game_state = getattr(self._game_connection, "state", None)
         if game_state is not None:
             return _ReusableConnectionContext(game_state)
 
-        conn = sqlite3.connect(self.db_path, factory=_ClosingConnection)
+        conn = open_player_database(self.db_path, factory=_ClosingConnection)
         self._configure_connection(conn)
         return conn
 
+    def _open_single_read(self) -> Any:
+        """Read one statement without leasing the shared MySQL write gate."""
+        if self._mysql_backend is not None and getattr(self._borrowed_connection, "connection", None) is None:
+            from mysql_dbapi import statement_scope
+
+            return statement_scope(self._mysql_backend.session())
+        return self.open()
+
     def _open_progression_transaction(
         self,
-    ) -> sqlite3.Connection | _BorrowedConnectionContext | _ReusableConnectionContext:
+    ) -> Any:
         borrowed = getattr(self._borrowed_connection, "connection", None)
         if borrowed is not None:
             return _BorrowedConnectionContext(borrowed)
@@ -898,6 +942,10 @@ class CharacterRepository:
     @contextmanager
     def _begin_progression_write(self):
         with self._open_progression_transaction() as conn:
+            if self._mysql_backend is not None:
+                with conn.savepoint("character_progression"):
+                    yield conn
+                return
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
@@ -914,6 +962,9 @@ class CharacterRepository:
     @contextmanager
     def game_connection_scope(self):
         """Reuse one SQLite connection for all repository calls on a Game thread."""
+        if self._mysql_backend is not None:
+            yield
+            return
         existing = getattr(self._game_connection, "state", None)
         if existing is not None:
             yield
@@ -934,6 +985,9 @@ class CharacterRepository:
     @contextmanager
     def progression_connection_scope(self):
         """Reuse one SQLite connection for progression commits on this thread."""
+        if self._mysql_backend is not None:
+            yield
+            return
         if getattr(self._game_connection, "state", None) is not None:
             yield
             return
@@ -970,6 +1024,19 @@ class CharacterRepository:
         """Keep nested repository operations on the same write transaction."""
         self._ensure_schema()
         with self.open() as conn:
+            if self._mysql_backend is not None:
+                borrowed_scope = self._borrowed_connection
+                previous_connection = getattr(borrowed_scope, "connection", None)
+                borrowed_scope.connection = conn
+                try:
+                    with conn.savepoint("usdof_repository_transaction"):
+                        yield conn
+                finally:
+                    if previous_connection is None:
+                        del borrowed_scope.connection
+                    else:
+                        borrowed_scope.connection = previous_connection
+                return
             owns_transaction = not conn.in_transaction
             savepoint = "usdof_repository_transaction"
             if owns_transaction:
@@ -1225,6 +1292,18 @@ class CharacterRepository:
     def ensure_account(self, account_id: int = DEFAULT_ACCOUNT_ID, m_id: str | None = None) -> None:
         resolved_m_id = DEFAULT_ACCOUNT_M_ID if m_id is None else m_id
         with self.open() as conn:
+            if getattr(conn, "dialect", None) == "mysql":
+                aid = int(account_id)
+                owner = conn.execute("SELECT account_id FROM accounts WHERE m_id=?", (resolved_m_id,)).fetchone()
+                exists = conn.execute("SELECT 1 FROM accounts WHERE account_id=?", (aid,)).fetchone()
+                if owner is None:
+                    if exists is None:
+                        conn.execute("INSERT INTO accounts (account_id,m_id,password_hash) VALUES (?,?,'')",
+                                     (aid, resolved_m_id))
+                    elif m_id is not None:
+                        conn.execute("UPDATE accounts SET m_id=? WHERE account_id=?", (m_id, aid))
+                self._ensure_account_content_block_defaults_tx(conn, aid)
+                return
             conn.execute(
                 """
                 INSERT OR IGNORE INTO accounts (account_id, m_id, password_hash)
@@ -1256,7 +1335,7 @@ class CharacterRepository:
 
     def get_account_cera(self, account_id: int = DEFAULT_ACCOUNT_ID) -> int:
         """Return the persisted account Cera balance, normalized to non-negative."""
-        with self.open() as conn:
+        with self._open_single_read() as conn:
             row = conn.execute(
                 "SELECT cera FROM accounts WHERE account_id = ?",
                 (int(account_id),),
@@ -1269,7 +1348,7 @@ class CharacterRepository:
             return 0
 
     def get_account_mileage(self, account_id: int) -> int:
-        with self.open() as conn:
+        with self._open_single_read() as conn:
             row = conn.execute(
                 "SELECT cera_mileage_units FROM accounts WHERE account_id = ?",
                 (int(account_id),),
@@ -1317,19 +1396,23 @@ class CharacterRepository:
         now = int(time.time()) if now_unix is None else max(0, int(now_unix))
         if aid <= 0:
             return []
+        from game.shop.premium_contract_index import PREMIUM_TYPE_NEO_BASIC
+
         with self.open() as conn:
             rows = conn.execute(
                 "SELECT premium_type, end_time FROM account_premiums "
                 "WHERE account_id = ? AND end_time > ? ORDER BY premium_type",
                 (aid, now),
             ).fetchall()
+            default_end = default_neo_premium_plus_end(NEO_PREMIUM_PLUS_TYPE, now)
+            account_exists = default_end > now and conn.execute("SELECT 1 FROM accounts WHERE account_id=?", (aid,)).fetchone() is not None
+        endings = {int(row[0]) & 0xFF: int(row[1]) for row in rows}
+        if account_exists:
+            endings[NEO_PREMIUM_PLUS_TYPE] = max(default_end, endings.get(NEO_PREMIUM_PLUS_TYPE, 0))
+            endings.pop(PREMIUM_TYPE_NEO_BASIC, None)
         return [
-            {
-                "premium_type": int(row[0]) & 0xFF,
-                "end_time": max(0, int(row[1] or 0)),
-                "remaining_seconds": max(0, int(row[1] or 0) - now),
-            }
-            for row in rows
+            {"premium_type": kind, "end_time": end, "remaining_seconds": end - now}
+            for kind, end in sorted(endings.items())
         ]
 
     @staticmethod
@@ -1390,11 +1473,15 @@ class CharacterRepository:
             ).fetchone()
             if owner is None:
                 return False
+            save_activity = (
+                "AS incoming ON DUPLICATE KEY UPDATE enabled = incoming.enabled, "
+                if getattr(conn, "dialect", None) == "mysql"
+                else "ON CONFLICT(character_id, activity_key) DO UPDATE SET enabled = excluded.enabled, "
+            )
             conn.execute(
                 "INSERT INTO character_activity_states "
                 "(character_id, activity_key, enabled) VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id, activity_key) DO UPDATE SET "
-                "enabled = excluded.enabled, updated_at = CURRENT_TIMESTAMP",
+                + save_activity + "updated_at = CURRENT_TIMESTAMP",
                 (cid, key, 1 if enabled else 0),
             )
         return True
@@ -1428,7 +1515,7 @@ class CharacterRepository:
         premium_type: int,
         now_unix: int | None = None,
     ) -> tuple[bool, str, dict[str, int]]:
-        """Persist a selection only while the owning account's contract is active."""
+        """Persist an available crystal choice or cancel the current choice."""
         self._ensure_schema()
         cid = int(character_id)
         selected = int(selection)
@@ -1440,8 +1527,7 @@ class CharacterRepository:
             return False, "invalid_selection=%d" % selected, {}
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT account_id FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
@@ -1455,16 +1541,30 @@ class CharacterRepository:
                     "WHERE account_id = ? AND premium_type = ? AND end_time > ?",
                     (aid, ptype, now),
                 ).fetchone()
-                if premium is None:
+                if selected != 0xFF and premium is None:
                     return False, "cube_contract_inactive", {"account_id": aid}
-                end_time = max(0, int(premium[0] or 0))
-                conn.execute(
-                    "INSERT INTO character_cube_contract_settings "
-                    "(character_id, selection) VALUES (?, ?) "
-                    "ON CONFLICT(character_id) DO UPDATE SET "
-                    "selection = excluded.selection, updated_at = CURRENT_TIMESTAMP",
-                    (cid, selected),
-                )
+                if selected != 0xFF:
+                    from game.shop.cube_contract import CUBE_CONTRACT_ITEM_IDS
+                    column = cube_fragment_column(CUBE_CONTRACT_ITEM_IDS[selected])
+                    balance = conn.execute(
+                        f"SELECT {column} FROM accounts WHERE account_id = ?", (aid,),
+                    ).fetchone()
+                    if balance is None or int(balance[0] or 0) <= 0:
+                        return False, "cube_contract_cube_unavailable", {"account_id": aid}
+                end_time = max(0, int(premium[0] or 0)) if premium else 0
+                exists = conn.execute(
+                    "SELECT 1 FROM character_cube_contract_settings WHERE character_id=?", (cid,),
+                ).fetchone()
+                if exists is None:
+                    conn.execute(
+                        "INSERT INTO character_cube_contract_settings(character_id,selection) VALUES(?,?)",
+                        (cid, selected),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE character_cube_contract_settings SET selection=?,updated_at=CURRENT_TIMESTAMP "
+                        "WHERE character_id=?", (selected, cid),
+                    )
                 return True, "saved", {
                     "account_id": aid,
                     "character_id": cid,
@@ -1477,6 +1577,21 @@ class CharacterRepository:
                 type(exc).__name__,
                 exc,
             ), {}
+
+    @staticmethod
+    def _store_account_premium_end_tx(conn, aid: int, premium_type: int, end_time: int) -> None:
+        insert = "INSERT INTO account_premiums (account_id, premium_type, end_time) VALUES (?, ?, ?) "
+        if getattr(conn, "dialect", None) == "mysql":
+            conn.execute(
+                insert + "ON DUPLICATE KEY UPDATE end_time=?, updated_at=CURRENT_TIMESTAMP",
+                (aid, premium_type, end_time, end_time),
+            )
+        else:
+            conn.execute(
+                insert + "ON CONFLICT(account_id, premium_type) DO UPDATE SET "
+                "end_time=excluded.end_time, updated_at=CURRENT_TIMESTAMP",
+                (aid, premium_type, end_time),
+            )
 
     @staticmethod
     def _extend_account_premium_tx(
@@ -1518,13 +1633,7 @@ class CharacterRepository:
         new_end = base_end + duration
         if new_end > 0x7FFFFFFFFFFFFFFF:
             raise OverflowError("premium end_time overflow")
-        conn.execute(
-            "INSERT INTO account_premiums "
-            "(account_id, premium_type, end_time) VALUES (?, ?, ?) "
-            "ON CONFLICT(account_id, premium_type) DO UPDATE SET "
-            "end_time = excluded.end_time, updated_at = CURRENT_TIMESTAMP",
-            (aid, ptype, new_end),
-        )
+        CharacterRepository._store_account_premium_end_tx(conn, aid, ptype, new_end)
 
         # The Stage3 0042 reader performs the same local adjustment when Plus
         # activates. Persist it as well so Basic resumes correctly after relog.
@@ -1583,25 +1692,19 @@ class CharacterRepository:
         return points_before, units_after // CERA_PER_MILEAGE_POINT
 
     def _settle_cerashop_gold_tx(self, conn, *, account_id, character_id, cost):
-        """Settle the catalog gold price inside the caller's purchase transaction."""
+        """Debit the selected character's gold inside the shop transaction."""
         amount = int(cost)
-        if amount < 0 or amount > ACCOUNT_WALLET_STORAGE_MAX:
+        if amount < 0 or amount > CHARACTER_WALLET_STORAGE_MAX:
             raise ValueError("invalid_gold_cost=%d" % amount)
         if not amount:
             return
-        wallet = self._account_wallet_tx(conn, account_id)
-        before = int(wallet["gold"])
-        if before < amount:
-            raise ValueError("gold_insufficient have=%d need=%d" % (before, amount))
-        result = conn.execute(
-            "UPDATE account_wallets SET gold = gold - ?, updated_at = CURRENT_TIMESTAMP "
-            "WHERE account_id = ? AND gold >= ?",
-            (amount, account_id, amount),
-        )
-        if int(result.rowcount or 0) != 1:
-            raise RuntimeError("conditional gold deduction lost")
-        wallet["gold"] = before - amount
-        self._project_account_wallet_tx(conn, character_id, wallet)
+        owner = conn.execute("SELECT account_id FROM characters WHERE character_id=? AND delete_flag=0",
+                             (character_id,)).fetchone()
+        if owner is None or int(owner[0]) != int(account_id):
+            raise ValueError("gold_owner_mismatch")
+        ok, note, _ = self.spend_wallet_gold(int(character_id), amount)
+        if not ok:
+            raise ValueError("gold_" + note)
 
     def purchase_adventure_certificate(
         self, *, account_id: int, character_id: int, cera_cost: int, now_unix: int, item_id: int,
@@ -1671,8 +1774,7 @@ class CharacterRepository:
             return False, "invalid_mileage_cost=%d" % mileage_cost, {}
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT a.cera FROM characters c "
                     "JOIN accounts a ON a.account_id = c.account_id "
@@ -1724,14 +1826,18 @@ class CharacterRepository:
                 purchase_count_after = purchase_count_before
                 if limit:
                     purchase_count_after += 1
-                    conn.execute(
-                        "INSERT INTO account_cerashop_purchases "
-                        "(account_id, commodity_id, purchase_count) VALUES (?, ?, ?) "
-                        "ON CONFLICT(account_id, commodity_id) DO UPDATE SET "
-                        "purchase_count = excluded.purchase_count, "
-                        "updated_at = CURRENT_TIMESTAMP",
-                        (aid, commodity, purchase_count_after),
-                    )
+                    if purchase_row is None:
+                        conn.execute(
+                            "INSERT INTO account_cerashop_purchases "
+                            "(account_id, commodity_id, purchase_count) VALUES (?, ?, ?)",
+                            (aid, commodity, purchase_count_after),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE account_cerashop_purchases SET purchase_count = ?, updated_at = CURRENT_TIMESTAMP "
+                            "WHERE account_id = ? AND commodity_id = ?",
+                            (purchase_count_after, aid, commodity),
+                        )
                 detail: dict[str, Any] = {
                     "account_id": aid,
                     "character_id": cid,
@@ -1758,6 +1864,24 @@ class CharacterRepository:
                 exc,
             ), {}
 
+    @staticmethod
+    def _seed_avatar_closet_state_tx(conn, character_id: int) -> None:
+        if getattr(conn, "dialect", None) == "mysql":
+            conn.execute(
+                "INSERT INTO character_avatar_closet_state(character_id,unlocked_set_count,current_set_index) "
+                "SELECT c.character_id,2,0 FROM characters c "
+                "LEFT JOIN character_avatar_closet_state current_state ON current_state.character_id=c.character_id "
+                "WHERE c.character_id=? AND c.delete_flag=0 AND current_state.character_id IS NULL",
+                (character_id,),
+            )
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO character_avatar_closet_state "
+                "(character_id, unlocked_set_count, current_set_index) "
+                "SELECT character_id, 2, 0 FROM characters WHERE character_id = ? AND delete_flag = 0",
+                (character_id,),
+            )
+
     def get_avatar_closet_state(self, character_id: int) -> dict[str, int]:
         """Return one character's durable closet capacity and active set."""
         self._ensure_schema()
@@ -1765,13 +1889,7 @@ class CharacterRepository:
         if cid <= 0:
             return {"unlocked_set_count": 2, "current_set_index": 0}
         with self.open() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO character_avatar_closet_state "
-                "(character_id, unlocked_set_count, current_set_index) "
-                "SELECT character_id, 2, 0 FROM characters "
-                "WHERE character_id = ? AND delete_flag = 0",
-                (cid,),
-            )
+            self._seed_avatar_closet_state_tx(conn, cid)
             row = conn.execute(
                 "SELECT unlocked_set_count, current_set_index "
                 "FROM character_avatar_closet_state WHERE character_id = ?",
@@ -1805,7 +1923,8 @@ class CharacterRepository:
 
         placeholders = ",".join("?" for _ in targets)
         with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             owner = conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
@@ -1838,20 +1957,27 @@ class CharacterRepository:
                 migrated_count += max(1, int(item[2] or 1))
                 removed_slots.append((int(item[3]), int(item[4])))
             current = min(current, unlocked_after - 1)
-            conn.execute(
+            insert = (
                 "INSERT INTO character_avatar_closet_state "
                 "(character_id, unlocked_set_count, current_set_index) VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id) DO UPDATE SET "
-                "unlocked_set_count = MAX(unlocked_set_count, excluded.unlocked_set_count), "
-                "current_set_index = MIN(current_set_index, excluded.unlocked_set_count - 1), "
-                "updated_at = CURRENT_TIMESTAMP",
-                (cid, unlocked_after, current),
             )
-            if rows:
-                conn.executemany(
-                    "DELETE FROM character_items WHERE item_uid = ?",
-                    [(int(item[0]),) for item in rows],
+            if getattr(conn, "dialect", None) == "mysql":
+                conn.execute(
+                    insert + "ON DUPLICATE KEY UPDATE "
+                    "unlocked_set_count=GREATEST(unlocked_set_count, ?), "
+                    "current_set_index=LEAST(current_set_index, ?), updated_at=CURRENT_TIMESTAMP",
+                    (cid, unlocked_after, current, unlocked_after, unlocked_after - 1),
                 )
+            else:
+                conn.execute(
+                    insert + "ON CONFLICT(character_id) DO UPDATE SET "
+                    "unlocked_set_count = MAX(unlocked_set_count, excluded.unlocked_set_count), "
+                    "current_set_index = MIN(current_set_index, excluded.unlocked_set_count - 1), "
+                    "updated_at = CURRENT_TIMESTAMP",
+                    (cid, unlocked_after, current),
+                )
+            for item in rows:
+                conn.execute("DELETE FROM character_items WHERE item_uid = ?", (int(item[0]),))
         detail = {
             "unlocked_set_count": unlocked_after,
             "current_set_index": current,
@@ -1899,7 +2025,8 @@ class CharacterRepository:
 
         try:
             with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 owner = conn.execute(
                     "SELECT a.cera FROM characters c "
                     "JOIN accounts a ON a.account_id = c.account_id "
@@ -1949,26 +2076,29 @@ class CharacterRepository:
                 mileage_change = self._settle_cerashop_cera_and_mileage_tx(
                     conn, aid, cera_cost, mileage_cost,
                 )
-                conn.execute(
-                    "INSERT INTO character_avatar_closet_state "
-                    "(character_id, unlocked_set_count, current_set_index) VALUES (?, ?, ?) "
-                    "ON CONFLICT(character_id) DO UPDATE SET "
-                    "unlocked_set_count = MAX(unlocked_set_count, excluded.unlocked_set_count), "
-                    "current_set_index = MIN(current_set_index, excluded.unlocked_set_count - 1), "
-                    "updated_at = CURRENT_TIMESTAMP",
-                    (cid, unlocked_after, current),
-                )
+                if state is None:
+                    conn.execute(
+                        "INSERT INTO character_avatar_closet_state (character_id,unlocked_set_count,current_set_index) "
+                        "VALUES (?,?,?)", (cid, unlocked_after, current),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE character_avatar_closet_state SET unlocked_set_count=?,current_set_index=?, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE character_id=?", (unlocked_after, current, cid),
+                    )
                 purchase_count_after = purchase_count_before
                 if limit:
                     purchase_count_after += 1
-                    conn.execute(
-                        "INSERT INTO account_cerashop_purchases "
-                        "(account_id, commodity_id, purchase_count) VALUES (?, ?, ?) "
-                        "ON CONFLICT(account_id, commodity_id) DO UPDATE SET "
-                        "purchase_count = excluded.purchase_count, "
-                        "updated_at = CURRENT_TIMESTAMP",
-                        (aid, commodity, purchase_count_after),
-                    )
+                    if purchase_row is None:
+                        conn.execute(
+                            "INSERT INTO account_cerashop_purchases (account_id,commodity_id,purchase_count) VALUES (?,?,?)",
+                            (aid, commodity, purchase_count_after),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE account_cerashop_purchases SET purchase_count=?,updated_at=CURRENT_TIMESTAMP "
+                            "WHERE account_id=? AND commodity_id=?", (purchase_count_after, aid, commodity),
+                        )
                 cera_after = cera_before - cera_cost
                 detail = {
                     "account_id": aid,
@@ -2127,8 +2257,7 @@ class CharacterRepository:
             return False, "rental_catalog_mismatch", {}
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT c.job FROM characters c "
                     "WHERE c.character_id = ? AND c.account_id = ? "
@@ -2142,9 +2271,9 @@ class CharacterRepository:
                     "WHERE account_id = ? AND premium_type = ? AND end_time > ?",
                     (aid, ptype, now),
                 ).fetchone()
-                if premium is None:
+                premium_end = max(int(premium[0] if premium else 0), default_neo_premium_plus_end(ptype, now))
+                if not premium_end:
                     return False, "neo_premium_plus_inactive", {}
-                premium_end = int(premium[0] or 0)
                 if premium_end <= now or premium_end > 0xFFFFFFFF:
                     return False, "neo_premium_plus_expiry_invalid", {}
                 _period_start, rental_expire = neo_premium_daily_period(now)
@@ -2232,7 +2361,7 @@ class CharacterRepository:
                         "item_id = ?, expire_time = ?, equipment_lock_id = 0, "
                         "raw_entry = ?, title_source = 0, title_category = -1, "
                         "title_book_index = -1, extra_json = ?, option_value = 0, "
-                        "marker_16 = -1, clear_avatar_id = 0 "
+                        "marker_16 = -1, clear_avatar_id = 0, durability = NULL "
                         "WHERE character_id = ? AND slot = ?",
                         (
                             replacement_id,
@@ -2454,8 +2583,7 @@ class CharacterRepository:
             return snapshot
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT c.job FROM characters c "
                     "WHERE c.character_id = ? AND c.account_id = ? "
@@ -2469,7 +2597,7 @@ class CharacterRepository:
                     "WHERE account_id = ? AND premium_type = ? AND end_time > ?",
                     (aid, ptype, now),
                 ).fetchone()
-                if premium is None:
+                if premium is None and default_neo_premium_plus_end(ptype, now) <= now:
                     raise _DailyGiftTransactionReject("neo_premium_plus_inactive")
                 previous = conn.execute(
                     "SELECT period_start FROM account_premium_daily_claims "
@@ -2535,15 +2663,14 @@ class CharacterRepository:
                     else:
                         del borrowed_scope.connection
 
-                conn.execute(
-                    "INSERT INTO account_premium_daily_claims "
-                    "(account_id, premium_type, period_start, claimed_at) "
-                    "VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(account_id, premium_type) DO UPDATE SET "
-                    "period_start = excluded.period_start, "
-                    "claimed_at = excluded.claimed_at",
-                    (aid, ptype, period, now),
-                )
+                claim_insert = ("INSERT INTO account_premium_daily_claims "
+                                "(account_id, premium_type, period_start, claimed_at) VALUES (?, ?, ?, ?)")
+                if getattr(conn, 'dialect', None) == 'mysql':
+                    conflict = " AS incoming ON DUPLICATE KEY UPDATE period_start=incoming.period_start, claimed_at=incoming.claimed_at"
+                else:
+                    conflict = (" ON CONFLICT(account_id, premium_type) DO UPDATE SET "
+                                "period_start=excluded.period_start, claimed_at=excluded.claimed_at")
+                conn.execute(claim_insert + conflict, (aid, ptype, period, now))
                 changed_sets: dict[int, set[int]] = {
                     list_type: set() for list_type in tracked_list_types
                 }
@@ -2617,19 +2744,33 @@ class CharacterRepository:
         placeholders = ",".join("?" for _item_id in normalized)
         try:
             with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                mysql = getattr(conn, "dialect", None) == "mysql"
+                created_value = "i.created_at" if mysql else "COALESCE(CAST(strftime('%s', i.created_at) AS INTEGER), ?)"
                 rows = conn.execute(
                     "SELECT i.item_uid, i.item_template_id, i.stack_count, "
-                    "i.character_id, i.slot_index, "
-                    "COALESCE(CAST(strftime('%%s', i.created_at) AS INTEGER), ?) "
+                    f"i.character_id, i.slot_index, {created_value} "
                     "FROM character_items i "
                     "JOIN characters c ON c.character_id = i.character_id "
                     "WHERE c.account_id = ? AND c.delete_flag = 0 "
                     "AND i.owner_scope = 'character' AND i.list_type = 0 "
-                    "AND i.item_template_id IN (%s) "
-                    "ORDER BY 6, i.item_uid" % placeholders,
-                    (now, aid, *normalized.keys()),
+                    f"AND i.item_template_id IN ({placeholders}) "
+                    "ORDER BY 6, i.item_uid",
+                    (aid, *normalized) if mysql else (now, aid, *normalized),
                 ).fetchall()
+                if mysql:
+                    dated_rows = []
+                    for row in rows:
+                        try:
+                            created_at = datetime.fromisoformat(str(row[5]).strip())
+                            if created_at.tzinfo is None:
+                                created_at = created_at.replace(tzinfo=timezone.utc)
+                            created_unix = int(created_at.timestamp())
+                        except (ValueError, OverflowError, OSError):
+                            created_unix = now
+                        dated_rows.append((*row[:5], created_unix))
+                    rows = sorted(dated_rows, key=lambda row: (row[5], row[0]))
                 legacy_ends: dict[int, int] = {}
                 renewal_durations: dict[int, int] = {}
                 consumed_items = 0
@@ -2683,11 +2824,8 @@ class CharacterRepository:
                             "created_unix": created_unix,
                         }
                     )
-                if consumed:
-                    conn.executemany(
-                        "DELETE FROM character_items WHERE item_uid = ?",
-                        [(row["item_uid"],) for row in consumed],
-                    )
+                for row in consumed:
+                    conn.execute("DELETE FROM character_items WHERE item_uid = ?", (row["item_uid"],))
                 timers_by_type: dict[int, dict[str, int]] = {}
                 for premium_type in sorted(legacy_ends):
                     legacy_end = max(0, int(legacy_ends[premium_type]))
@@ -2699,14 +2837,7 @@ class CharacterRepository:
                     old_end = max(0, int(row[0] or 0)) if row else 0
                     merged_end = max(old_end, legacy_end)
                     if merged_end > old_end:
-                        conn.execute(
-                            "INSERT INTO account_premiums "
-                            "(account_id, premium_type, end_time) VALUES (?, ?, ?) "
-                            "ON CONFLICT(account_id, premium_type) DO UPDATE SET "
-                            "end_time = excluded.end_time, "
-                            "updated_at = CURRENT_TIMESTAMP",
-                            (aid, premium_type, merged_end),
-                        )
+                        self._store_account_premium_end_tx(conn, aid, premium_type, merged_end)
                     if merged_end > now:
                         timers_by_type[premium_type] = {
                             "premium_type": premium_type,
@@ -2781,8 +2912,7 @@ class CharacterRepository:
                 return dict(empty)
 
             placeholders = ",".join("?" for _item_id in activation_by_item)
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self._begin_progression_write() as conn:
                 rows = conn.execute(
                     "SELECT i.item_uid, i.item_template_id, i.stack_count, "
                     "i.character_id, i.slot_index FROM character_items i "
@@ -2872,13 +3002,7 @@ class CharacterRepository:
                             int(maximum_value),
                             max(0, before_value + max(0, requested_delta)),
                         )
-                        conn.execute(
-                            "INSERT INTO character_container_state "
-                            "(character_id, list_type, list_param16) VALUES (?, ?, ?) "
-                            "ON CONFLICT(character_id, list_type) DO UPDATE SET "
-                            "list_param16 = excluded.list_param16",
-                            (cid, list_type, after_value),
-                        )
+                        self._write_container_param_tx(conn, cid, list_type, after_value)
                         detail.update(
                             {
                                 "list_type": list_type,
@@ -2895,8 +3019,9 @@ class CharacterRepository:
                             (aid,),
                         ).fetchone()
                         before_value = max(0, int(state[0] or 0)) if state else 0
-                        ok_cargo, cargo_note, after_value = (
-                            self._ensure_account_cargo_state_tx(conn, aid)
+                        ok_cargo, cargo_note, after_value = self._ensure_account_cargo_state_tx(
+                            conn, aid, selection_key=min(self.MAX_ACCOUNT_CARGO_SELECTION_KEY,
+                                                         before_value + quantity * 8),
                         )
                         if not ok_cargo:
                             raise RuntimeError(
@@ -3083,6 +3208,7 @@ class CharacterRepository:
                 ),
             )
             if new_character:
+                conn.execute("INSERT INTO character_skill_styles(character_id,ledger_ready) VALUES(?,1)", (character_id,))
                 conn.execute(
                     "INSERT INTO character_wallets(character_id,gold) VALUES(?,0)",
                     (character_id,),
@@ -3309,7 +3435,8 @@ class CharacterRepository:
         finish = now + duration
         try:
             with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 if conn.execute(
                     "SELECT 1 FROM accounts WHERE account_id = ?", (aid,)
                 ).fetchone() is None:
@@ -3353,7 +3480,8 @@ class CharacterRepository:
         now = int(time.time()) if now_unix is None else max(0, int(now_unix))
         try:
             with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT account_id, area_index, committed_points, start_unix, finish_unix "
                     "FROM account_adventure_dispatch WHERE account_id = ?",
@@ -3407,7 +3535,8 @@ class CharacterRepository:
         ):
             raise ValueError("invalid adventure shop settlement input")
         with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             if conn.execute(
                 "SELECT 1 FROM accounts WHERE account_id = ?", (aid,)
             ).fetchone() is None:
@@ -3447,13 +3576,7 @@ class CharacterRepository:
             from game.quest.adventure_season1 import record_brave_crystals
 
             record_brave_crystals(conn, aid, checkpoint, earned, now=now)
-            purchase_rows = conn.execute(
-                "SELECT content_id, purchase_count "
-                "FROM account_adventure_shop_purchases "
-                "WHERE account_id = ? AND period_yyyymm = ? "
-                "ORDER BY content_id",
-                (aid, period),
-            ).fetchall()
+            purchase_counts = adventure_shop_week.counts(conn, aid, "native", now)
         return {
             "account_id": aid,
             "shop_points": new_points,
@@ -3462,10 +3585,7 @@ class CharacterRepository:
             "point_exp_remainder": remainder,
             "character_exp_checkpoint": checkpoint,
             "period_yyyymm": period,
-            "purchase_counts": {
-                int(entry[0]) & 0xFFFFFFFF: max(0, int(entry[1] or 0))
-                for entry in purchase_rows
-            },
+            "purchase_counts": purchase_counts,
         }
 
     def _grant_adventure_feature_item_tx(
@@ -3676,7 +3796,8 @@ class CharacterRepository:
             return False, "invalid_shop_purchase", {}
         try:
             with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 owner = conn.execute(
                     "SELECT 1 FROM characters WHERE character_id = ? "
                     "AND account_id = ? AND delete_flag = 0",
@@ -3699,16 +3820,7 @@ class CharacterRepository:
                         "adventure_level_low have=%d need=%d"
                         % (current_level, required_level)
                     )
-                purchase_row = conn.execute(
-                    "SELECT purchase_count FROM account_adventure_shop_purchases "
-                    "WHERE account_id = ? AND content_id = ? AND period_yyyymm = ?",
-                    (aid, content, period),
-                ).fetchone()
-                purchase_before = (
-                    max(0, int(purchase_row[0] or 0))
-                    if purchase_row is not None
-                    else 0
-                )
+                purchase_before = adventure_shop_week.counts(conn, aid, "native", now).get(content, 0)
                 if purchase_before >= limit:
                     raise _AdventureFeatureTransactionReject(
                         "purchase_limit_reached count=%d limit=%d"
@@ -3734,15 +3846,7 @@ class CharacterRepository:
                     "updated_at = CURRENT_TIMESTAMP WHERE account_id = ?",
                     (balance_after, aid),
                 )
-                conn.execute(
-                    "INSERT INTO account_adventure_shop_purchases "
-                    "(account_id, content_id, period_yyyymm, purchase_count) "
-                    "VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(account_id, content_id, period_yyyymm) DO UPDATE SET "
-                    "purchase_count = excluded.purchase_count, "
-                    "updated_at = CURRENT_TIMESTAMP",
-                    (aid, content, period, purchase_after),
-                )
+                adventure_shop_week.record(conn, aid, "native", content, purchase_after, now)
                 return True, "shop_purchase_ok", {
                     "account_id": aid,
                     "character_id": cid,
@@ -3770,6 +3874,7 @@ class CharacterRepository:
         expected_area_index: int,
         required_character_level: int,
         rewards: Sequence[tuple[int, int, ItemMetadata]],
+        expected_state: dict[str, int] | None = None,
         now_unix: int | None = None,
     ) -> tuple[bool, str, dict[str, Any]]:
         aid = int(account_id)
@@ -3781,7 +3886,8 @@ class CharacterRepository:
             return False, "invalid_dispatch_claim", {}
         try:
             with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 dispatch = conn.execute(
                     "SELECT account_id, area_index, committed_points, start_unix, finish_unix "
                     "FROM account_adventure_dispatch WHERE account_id = ?",
@@ -3796,6 +3902,8 @@ class CharacterRepository:
                     raise _AdventureFeatureTransactionReject(
                         "dispatch_area_changed"
                     )
+                if expected_state is not None and state != expected_state:
+                    raise _AdventureFeatureTransactionReject("dispatch_generation_changed")
                 character = conn.execute(
                     "SELECT level FROM characters WHERE character_id = ? "
                     "AND account_id = ? AND delete_flag = 0",
@@ -3870,11 +3978,14 @@ class CharacterRepository:
         if aid <= 0:
             return None
         with self.open() as conn:
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            date_expression = "DATE_FORMAT" if mysql else "strftime"
+            first_created = "(SELECT MIN(c.created_at) FROM characters c WHERE c.account_id=a.account_id)"
+            converted = (f"{date_expression}({first_created}, '%Y%m%d')" if mysql
+                         else f"{date_expression}('%Y%m%d', {first_created})")
+            date_type = "UNSIGNED" if mysql else "INTEGER"
             account = conn.execute(
-                "SELECT COALESCE(CAST(strftime('%Y%m%d', ("
-                "SELECT MIN(c.created_at) FROM characters AS c "
-                "WHERE c.account_id = a.account_id"
-                ")) AS INTEGER), 0) AS created_date_yyyymmdd "
+                f"SELECT COALESCE(CAST({converted} AS {date_type}), 0) AS created_date_yyyymmdd "
                 "FROM accounts AS a WHERE a.account_id = ?",
                 (aid,),
             ).fetchone()
@@ -3887,8 +3998,9 @@ class CharacterRepository:
                 "FROM account_adventure_group_stats WHERE account_id = ?",
                 (aid,),
             ).fetchone()
+            name_type = "CHAR CHARACTER SET utf8mb4" if mysql else "TEXT"
             character_rows = conn.execute(
-                "SELECT character_id, CAST(name AS TEXT) AS name, job, grow_type, "
+                f"SELECT character_id, CAST(name AS {name_type}) AS name, job, grow_type, "
                 "level, exp, expertise_exp "
                 "FROM characters WHERE account_id = ? AND delete_flag = 0 "
                 "ORDER BY character_id",
@@ -3927,7 +4039,8 @@ class CharacterRepository:
             raise ValueError("invalid adventure-group login date: %r" % date_yyyymmdd)
         previous_day = int((parsed_day - timedelta(days=1)).strftime("%Y%m%d"))
         with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             if conn.execute(
                 "SELECT 1 FROM accounts WHERE account_id = ?",
                 (aid,),
@@ -3997,24 +4110,31 @@ class CharacterRepository:
             deltas[name] = value
 
         with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             if conn.execute(
                 "SELECT 1 FROM accounts WHERE account_id = ?",
                 (aid,),
             ).fetchone() is None:
                 raise ValueError("adventure-group account missing: %d" % aid)
-            conn.execute(
-                "INSERT OR IGNORE INTO account_adventure_group_stats(account_id) VALUES (?)",
-                (aid,),
-            )
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            if mysql:
+                conn.execute(
+                    "INSERT INTO account_adventure_group_stats(account_id) VALUES (?) "
+                    "ON DUPLICATE KEY UPDATE account_id=account_adventure_group_stats.account_id",
+                    (aid,),
+                )
+            else:
+                conn.execute("INSERT OR IGNORE INTO account_adventure_group_stats(account_id) VALUES (?)", (aid,))
+            cap = "LEAST" if mysql else "MIN"
             conn.execute(
                 "UPDATE account_adventure_group_stats SET "
-                "optimal_dungeon_clears = MIN(?, optimal_dungeon_clears + ?), "
-                "anton_phase2_clears = MIN(?, anton_phase2_clears + ?), "
-                "luke_phase2_clears = MIN(?, luke_phase2_clears + ?), "
-                "rank_arena_wins = MIN(?, rank_arena_wins + ?), "
-                "tower_despair_clears = MIN(?, tower_despair_clears + ?), "
-                "tower_grief_clears = MIN(?, tower_grief_clears + ?), "
+                f"optimal_dungeon_clears = {cap}(?, optimal_dungeon_clears + ?), "
+                f"anton_phase2_clears = {cap}(?, anton_phase2_clears + ?), "
+                f"luke_phase2_clears = {cap}(?, luke_phase2_clears + ?), "
+                f"rank_arena_wins = {cap}(?, rank_arena_wins + ?), "
+                f"tower_despair_clears = {cap}(?, tower_despair_clears + ?), "
+                f"tower_grief_clears = {cap}(?, tower_grief_clears + ?), "
                 "updated_at = CURRENT_TIMESTAMP WHERE account_id = ?",
                 (
                     ADVENTURE_GROUP_COUNTER_MAX,
@@ -4078,19 +4198,27 @@ class CharacterRepository:
         floor = int(cleared_floor)
         if not 0 <= floor <= 100:
             raise ValueError("invalid hundred-floor tower progress: %r" % cleared_floor)
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._begin_progression_write() as conn:
             if conn.execute(
                 "SELECT 1 FROM accounts WHERE account_id = ?",
                 (aid,),
             ).fetchone() is None:
                 raise ValueError("hundred-floor tower account missing: %d" % aid)
+            if self._mysql_backend is not None:
+                upsert = (
+                    "AS incoming ON DUPLICATE KEY UPDATE cleared_floor = "
+                    "GREATEST(account_hundred_floor_tower_progress.cleared_floor, incoming.cleared_floor), "
+                    "updated_at = CURRENT_TIMESTAMP"
+                )
+            else:
+                upsert = (
+                    "ON CONFLICT(account_id, tower_kind) DO UPDATE SET "
+                    "cleared_floor = MAX(cleared_floor, excluded.cleared_floor), "
+                    "updated_at = CURRENT_TIMESTAMP"
+                )
             conn.execute(
                 "INSERT INTO account_hundred_floor_tower_progress "
-                "(account_id, tower_kind, cleared_floor) VALUES (?, ?, ?) "
-                "ON CONFLICT(account_id, tower_kind) DO UPDATE SET "
-                "cleared_floor = MAX(cleared_floor, excluded.cleared_floor), "
-                "updated_at = CURRENT_TIMESTAMP",
+                "(account_id, tower_kind, cleared_floor) VALUES (?, ?, ?) " + upsert,
                 (aid, kind, floor),
             )
             row = conn.execute(
@@ -4115,15 +4243,41 @@ class CharacterRepository:
         kind = self._normalize_hundred_floor_tower_kind(tower_kind)
         if limit is not None and limit <= 0:
             return False
+        key = (int(account_id), kind, entry_day)
+        with self._begin_progression_write() as conn:
+            row = conn.execute(
+                "SELECT entries FROM account_hundred_floor_tower_entry_day "
+                "WHERE account_id = ? AND tower_kind = ? AND entry_day = ?",
+                key,
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO account_hundred_floor_tower_entry_day "
+                    "(account_id, tower_kind, entry_day, entries) VALUES (?, ?, ?, 1)",
+                    key,
+                )
+            else:
+                if limit is not None and row[0] >= limit:
+                    return False
+                conn.execute(
+                    "UPDATE account_hundred_floor_tower_entry_day SET entries = entries + 1 "
+                    "WHERE account_id = ? AND tower_kind = ? AND entry_day = ?",
+                    key,
+                )
+        return True
+
+    def get_license_dungeon_remaining_entries(
+        self, character_id: int, day_number: int, *, limit: int
+    ) -> int:
         with self.open() as conn:
-            updated = conn.execute(
-                "INSERT INTO account_hundred_floor_tower_entry_day "
-                "(account_id, tower_kind, entry_day, entries) VALUES (?, ?, ?, 1) "
-                "ON CONFLICT(account_id, tower_kind, entry_day) "
-                "DO UPDATE SET entries = entries + 1 WHERE (? IS NULL OR entries < ?)",
-                (int(account_id), kind, entry_day, limit, limit),
-            )
-            return updated.rowcount == 1
+            row = conn.execute(
+                "SELECT day_number, entries FROM character_license_dungeon_entries "
+                "WHERE character_id = ?",
+                (character_id,),
+            ).fetchone()
+        if row is None or row[0] < day_number:
+            return limit
+        return max(0, limit - row[1]) if row[0] == day_number else 0
 
     def record_license_dungeon_entries(
         self, character_ids: tuple[int, ...], day_number: int, *, limit: int
@@ -4142,11 +4296,21 @@ class CharacterRepository:
                     row[0] > day_number or (row[0] == day_number and row[1] >= limit)
                 ):
                     return False
+            if self._mysql_backend is not None:
+                upsert = (
+                    "AS incoming ON DUPLICATE KEY UPDATE entries = CASE "
+                    "WHEN character_license_dungeon_entries.day_number = incoming.day_number "
+                    "THEN character_license_dungeon_entries.entries + 1 ELSE 1 END, "
+                    "day_number = incoming.day_number"
+                )
+            else:
+                upsert = (
+                    "ON CONFLICT(character_id) DO UPDATE SET day_number = excluded.day_number, "
+                    "entries = CASE WHEN day_number = excluded.day_number THEN entries + 1 ELSE 1 END"
+                )
             conn.executemany(
                 "INSERT INTO character_license_dungeon_entries "
-                "(character_id, day_number, entries) VALUES (?, ?, 1) "
-                "ON CONFLICT(character_id) DO UPDATE SET day_number = excluded.day_number, "
-                "entries = CASE WHEN day_number = excluded.day_number THEN entries + 1 ELSE 1 END",
+                "(character_id, day_number, entries) VALUES (?, ?, 1) " + upsert,
                 ((cid, day_number) for cid in character_ids),
             )
         return True
@@ -4228,21 +4392,27 @@ class CharacterRepository:
             raise ValueError(
                 "invalid special selector highest difficulty: %r" % highest_difficulty
             )
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             if conn.execute(
                 "SELECT 1 FROM accounts WHERE account_id = ?",
                 (aid,),
             ).fetchone() is None:
                 raise ValueError("special selector account missing: %d" % aid)
+            if getattr(conn, "dialect", None) == "mysql":
+                upsert = (
+                    " AS incoming ON DUPLICATE KEY UPDATE highest_unlocked_difficulty = "
+                    "GREATEST(account_special_dungeon_selector_progress.highest_unlocked_difficulty, "
+                    "incoming.highest_unlocked_difficulty)"
+                )
+            else:
+                upsert = (
+                    " ON CONFLICT(account_id, progress_key) DO UPDATE SET highest_unlocked_difficulty = "
+                    "MAX(highest_unlocked_difficulty, excluded.highest_unlocked_difficulty)"
+                )
             conn.execute(
                 "INSERT INTO account_special_dungeon_selector_progress "
                 "(account_id, progress_key, highest_unlocked_difficulty) "
-                "VALUES (?, ?, ?) "
-                "ON CONFLICT(account_id, progress_key) DO UPDATE SET "
-                "highest_unlocked_difficulty = MAX("
-                "highest_unlocked_difficulty, excluded.highest_unlocked_difficulty), "
-                "updated_at = CURRENT_TIMESTAMP",
+                "VALUES (?, ?, ?)" + upsert + ", updated_at = CURRENT_TIMESTAMP",
                 (aid, key, highest),
             )
             row = conn.execute(
@@ -4264,29 +4434,44 @@ class CharacterRepository:
         account_id: int = DEFAULT_ACCOUNT_ID,
         *,
         now_unix: int | None = None,
+        maintain_inventory: bool = True,
     ) -> list[CharacterRecord]:
         now = int(time.time()) if now_unix is None else max(0, int(now_unix))
-        with self.open() as repair_conn:
-            repair_ids = [
-                int(row[0])
-                for row in repair_conn.execute(
-                    "SELECT character_id FROM characters WHERE account_id = ? AND delete_flag = 0",
-                    (int(account_id),),
+        with ExitStack() as scopes:
+            conn = scopes.enter_context(self.open(read_snapshot=True))
+            if maintain_inventory:
+                maintenance = conn.execute(
+                    """
+                    SELECT c.character_id, pet.item_id,
+                           (EXISTS (SELECT 1 FROM character_items i
+                                    WHERE i.character_id = c.character_id
+                                      AND i.expire_time > 0 AND i.expire_time <= ?)
+                            OR EXISTS (SELECT 1 FROM character_equipped_entries e
+                                       WHERE e.character_id = c.character_id
+                                         AND e.expire_time > 0 AND e.expire_time <= ?)) AS expired
+                    FROM characters c
+                    LEFT JOIN character_equipped_entries pet
+                      ON pet.character_id = c.character_id AND pet.slot = 26
+                    WHERE c.account_id = ? AND c.delete_flag = 0
+                    """,
+                    (now, now, int(account_id)),
                 ).fetchall()
-            ]
-        for repair_id in repair_ids:
-            self.repair_hatched_pet_eggs(repair_id)
-        with self.open() as conn:
-            character_ids = conn.execute(
-                "SELECT character_id FROM characters "
-                "WHERE account_id = ? AND delete_flag = 0",
-                (int(account_id),),
-            ).fetchall()
-            for character_row in character_ids:
-                self._purge_expired_items_tx(conn, int(character_row[0]), now)
+                repair_ids = [
+                    int(row[0]) for row in maintenance
+                    if row[1] is not None and self._hatched_pet_output(int(row[1]))
+                ]
+                expired_ids = [int(row[0]) for row in maintenance if row[2]]
+                if repair_ids or expired_ids:
+                    scopes.close()
+                    for repair_id in repair_ids:
+                        self.repair_hatched_pet_eggs(repair_id)
+                    conn = scopes.enter_context(self.open(read_snapshot=not expired_ids))
+                    for expired_id in expired_ids:
+                        self._purge_expired_items_tx(conn, expired_id, now)
+            name_type = "BINARY" if getattr(conn, "dialect", None) == "mysql" else "BLOB"
             rows = conn.execute(
-                """
-                SELECT character_id, account_id, CAST(name AS BLOB) AS name_blob, name_bytes,
+                f"""
+                SELECT character_id, account_id, CAST(name AS {name_type}) AS name_blob, name_bytes,
                        job, grow_type, level, exp, expertise_exp, ex_equip_slot_stat,
                        pvp_grade, pvp_rating_grade, user_state, visibility_bits,
                        (SELECT w.gold FROM character_wallets w WHERE w.character_id=characters.character_id) AS gold, coin, town_id, area_id, pos_x, pos_y, direction, area_state,
@@ -4300,11 +4485,14 @@ class CharacterRepository:
             entry_rows = conn.execute(
                 "SELECT entry_index, slot_index, name, name_bytes, body_after_name FROM account_character_entries ORDER BY entry_index"
             ).fetchall()
+            owned_appearance = owned_appearance_sql("e.character_id", "e.clear_avatar_id")
             equipped_rows = conn.execute(
-                """
+                f"""
                 SELECT e.character_id, e.slot, e.item_id, e.expire_time, e.raw_entry,
                        e.option_value, e.extra_json,
-                       e.clear_avatar_id, e.marker_16,
+                       CASE WHEN e.clear_avatar_id <> 0 AND {owned_appearance}
+                            THEN e.clear_avatar_id ELSE 0 END AS clear_avatar_id,
+                       e.marker_16, e.durability,
                        COALESCE(pc.field_after_value, 0) AS creature_level,
                        pc.creature_text AS creature_text,
                        CASE WHEN COALESCE(pc.field04, 0) > 0 THEN 1 ELSE 0 END
@@ -4318,7 +4506,7 @@ class CharacterRepository:
                 WHERE c.account_id = ? AND c.delete_flag = 0
                 ORDER BY e.character_id, e.slot
                 """,
-                (int(account_id),),
+                (now, now, int(account_id)),
             ).fetchall()
 
         body_by_name: dict[str, bytes] = {}
@@ -4345,6 +4533,8 @@ class CharacterRepository:
             character_id = int(entry["character_id"])
             slot = int(entry["slot"]) & 0xFF
             item_id = int(entry["item_id"]) & 0xFFFFFFFF
+            if is_unavailable_job_reward(item_id):
+                continue
             expire_time = int(entry["expire_time"]) & 0xFFFFFFFF
             option_value = int(entry["option_value"] or 0) & 0xFF
             extra_json = entry["extra_json"]
@@ -4361,6 +4551,7 @@ class CharacterRepository:
                     raw_entry=raw_entry,
                     clear_avatar_id=int(entry["clear_avatar_id"] or 0) & 0xFFFFFFFF,
                     marker_16=max(0, int(entry["marker_16"] or 0)) & 0xFFFFFFFF,
+                    durability=entry["durability"],
                     creature_text=_coerce_blob(entry["creature_text"]) or b"",
                     creature_alive_state=max(
                         0,
@@ -4460,7 +4651,7 @@ class CharacterRepository:
 
     def next_character_id(self) -> int:
         with self.open() as conn:
-            value = conn.execute("SELECT COALESCE(MAX(character_id), 999) + 1 FROM characters").fetchone()[0]
+            value = conn.execute("SELECT COALESCE(MAX(character_id), 999) + 1 FROM character_history_ids").fetchone()[0]
         return int(value)
 
     @staticmethod
@@ -4476,8 +4667,8 @@ class CharacterRepository:
             """
             INSERT INTO character_equipped_entries
                 (character_id, slot, item_id, expire_time, raw_entry,
-                 clear_avatar_id, marker_16)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                 clear_avatar_id, marker_16, durability)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -4488,6 +4679,7 @@ class CharacterRepository:
                     sqlite3.Binary(entry.raw_entry),
                     int(entry.clear_avatar_id) & 0xFFFFFFFF,
                     max(0, int(entry.marker_16 or 0)) & 0xFFFFFFFF,
+                    entry.durability,
                 )
                 for entry in equipped_entries
             ],
@@ -4550,17 +4742,20 @@ class CharacterRepository:
             grow_type=int(grow_type) & 0xFF,
             level=int(level) & 0xFF,
         )
+        mysql = getattr(conn, "dialect", None) == "mysql"
+        conflict = "AS incoming ON DUPLICATE KEY UPDATE" if mysql else "ON CONFLICT(entry_index) DO UPDATE SET"
+        values = "incoming" if mysql else "excluded"
         conn.execute(
-            """
+            f"""
             INSERT INTO account_character_entries
                 (entry_index, slot_index, name, name_bytes, body_after_name)
             VALUES
                 (?, ?, ?, ?, ?)
-            ON CONFLICT(entry_index) DO UPDATE SET
-                slot_index = excluded.slot_index,
-                name = excluded.name,
-                name_bytes = excluded.name_bytes,
-                body_after_name = excluded.body_after_name
+            {conflict}
+                slot_index = {values}.slot_index,
+                name = {values}.name,
+                name_bytes = {values}.name_bytes,
+                body_after_name = {values}.body_after_name
             """,
             (
                 int(entry_index),
@@ -4607,107 +4802,48 @@ class CharacterRepository:
         from_slot: int,
         to_slot: int,
     ) -> tuple[bool, str, list[CharacterRecord]]:
-        """Swap two roster slots from C->S 0x0127 and persist dense continuous slots.
-
-        Client body is ``u32 from_slot + u32 to_slot`` (drag source / drop target).
-        Semantics (user + live USDOF):
-          - Both slots refer to existing characters: exchange their ``slot_index``.
-          - Slots must stay continuous ``0..n-1``; never leave holes.
-          - Empty target is rejected (UI drag is character-to-character).
-        Mapping lives in ``account_character_entries`` with ``entry_index=character_id``.
-        """
+        """Swap occupied positions in the account's displayed character order."""
         account_id = int(account_id)
         from_slot = int(from_slot)
         to_slot = int(to_slot)
-        if from_slot < 0 or to_slot < 0:
-            return False, "negative slot from=%s to=%s" % (from_slot, to_slot), []
-        if from_slot == to_slot:
-            records = self.list_by_account(account_id)
-            return True, "noop same slot=%s" % from_slot, records
+        database_errors = (sqlite3.Error,)
+        if self._mysql_backend is not None:
+            from pymysql import MySQLError
 
-        records = self.list_by_account(account_id)
-        by_slot: dict[int, CharacterRecord] = {}
-        for record in records:
-            slot = int(record.slot_index)
-            if slot in by_slot:
-                return (
-                    False,
-                    "duplicate slot_index=%s names=%r/%r"
-                    % (slot, by_slot[slot].display_name, record.display_name),
-                    records,
-                )
-            by_slot[slot] = record
-
-        left = by_slot.get(from_slot)
-        right = by_slot.get(to_slot)
-        if left is None:
-            return False, "from_slot=%s empty" % from_slot, records
-        if right is None:
-            return (
-                False,
-                "to_slot=%s empty; refuse non-continuous move (need character-to-character swap)"
-                % to_slot,
-                records,
-            )
-
-        # Pure swap of the two characters' slot indices.
-        new_slots = {int(r.character_id): int(r.slot_index) for r in records}
-        new_slots[int(left.character_id)] = to_slot
-        new_slots[int(right.character_id)] = from_slot
-        action = "swap %r<->%r %s<->%s" % (
-            left.display_name,
-            right.display_name,
-            from_slot,
-            to_slot,
-        )
-
-        # Defensive: rewrite all alive rows as dense continuous slots after swap.
-        # Order by the new slot index so 0..n-1 has no holes even if old data
-        # had gaps / enumerate leftovers.
-        ordered = sorted(records, key=lambda r: int(new_slots[int(r.character_id)]))
-        dense_slots = {
-            int(r.character_id): index for index, r in enumerate(ordered)
-        }
-        if dense_slots != new_slots:
-            action += "; renumbered dense 0..%s" % (len(ordered) - 1)
-            new_slots = dense_slots
-
-        with self.open() as conn:
-            alive_names = {r.display_name for r in records}
-            alive_ids = {int(r.character_id) for r in records}
-            for row in conn.execute(
-                "SELECT entry_index, name FROM account_character_entries"
-            ).fetchall():
-                ei = int(row["entry_index"])
-                nm = str(row["name"] or "")
-                if ei not in alive_ids and nm not in alive_names:
+            database_errors += (MySQLError,)
+        try:
+            with self._borrowed_write_transaction() as conn:
+                if self._mysql_backend is not None:
+                    # Serialize simultaneous reorder requests for this account.
                     conn.execute(
-                        "DELETE FROM account_character_entries WHERE entry_index = ?",
-                        (ei,),
+                        "SELECT character_id FROM characters "
+                        "WHERE account_id = ? AND delete_flag = 0 ORDER BY character_id FOR UPDATE",
+                        (account_id,),
+                    ).fetchall()
+                records = self.list_by_account(account_id, maintain_inventory=False)
+                if not (0 <= from_slot < len(records) and 0 <= to_slot < len(records)):
+                    return False, "slot outside occupied roster", records
+                if from_slot == to_slot:
+                    return True, "noop same slot=%s" % from_slot, records
+
+                records[from_slot], records[to_slot] = records[to_slot], records[from_slot]
+                updated = []
+                for index, record in enumerate(records):
+                    self._upsert_account_character_entry_tx(
+                        conn,
+                        entry_index=int(record.character_id),
+                        slot_index=index,
+                        name=record.display_name,
+                        name_bytes=record.name_bytes,
+                        body_after_name=record.body_after_name,
+                        job=record.job,
+                        grow_type=record.grow_type,
+                        level=record.level,
                     )
-            for record in records:
-                self._delete_account_character_entries_for_character_tx(
-                    conn,
-                    character_id=int(record.character_id),
-                    name=record.display_name,
-                    name_bytes=record.name_bytes,
-                )
-            for record in records:
-                self._upsert_account_character_entry_tx(
-                    conn,
-                    entry_index=int(record.character_id),
-                    slot_index=int(new_slots[int(record.character_id)]),
-                    name=record.display_name,
-                    name_bytes=record.name_bytes,
-                    body_after_name=record.body_after_name,
-                    job=record.job,
-                    grow_type=record.grow_type,
-                    level=record.level,
-                )
-
-        updated = self.list_by_account(account_id)
-        return True, action, updated
-
+                    updated.append(replace(record, slot_index=index))
+            return True, "swap %s<->%s" % (from_slot, to_slot), updated
+        except database_errors as exc:
+            return False, "transaction_failed:%s" % type(exc).__name__, []
 
     def get_tutorial_state(self, character_id: int) -> int:
         with self.open() as conn:
@@ -4734,6 +4870,15 @@ class CharacterRepository:
         area_state: int = 3,
     ) -> bool:
         """Persist town area/position after SET_USER_AREA / SET_USER_POSITION."""
+        cid = int(character_id)
+        position = (
+            int(town_id) & 0xFF,
+            int(area_id) & 0xFF,
+            int(pos_x),
+            int(pos_y),
+            int(direction) & 0xFF,
+            int(area_state) & 0xFF,
+        )
         with self.open() as conn:
             cur = conn.execute(
                 """
@@ -4747,18 +4892,26 @@ class CharacterRepository:
                        updated_at = CURRENT_TIMESTAMP
                  WHERE character_id = ?
                    AND delete_flag = 0
+                   AND NOT (town_id = ? AND area_id = ? AND pos_x = ? AND pos_y = ?
+                            AND direction = ? AND area_state = ?)
                 """,
-                (
-                    int(town_id) & 0xFF,
-                    int(area_id) & 0xFF,
-                    int(pos_x),
-                    int(pos_y),
-                    int(direction) & 0xFF,
-                    int(area_state) & 0xFF,
-                    int(character_id),
-                ),
+                (*position, cid, *position),
             )
-            return cur.rowcount > 0
+            return cur.rowcount > 0 or conn.execute(
+                "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
+                (cid,),
+            ).fetchone() is not None
+
+    def _position_update_matched(self, conn: Any, character_id: int, affected_rows: int) -> bool:
+        if affected_rows > 0:
+            return True
+        if self._mysql_backend is None:
+            return False
+        # MySQL reports changed rows, so an identical move within the same second can affect zero.
+        return conn.execute(
+            "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0 FOR UPDATE",
+            (character_id,),
+        ).fetchone() is not None
 
     def save_dungeon_login_recovery(
         self,
@@ -4780,15 +4933,26 @@ class CharacterRepository:
             ).fetchone()
             if parent is None:
                 return False
+            if self._mysql_backend is not None:
+                upsert = (
+                    "AS incoming ON DUPLICATE KEY UPDATE "
+                    "town_id = incoming.town_id, area_id = incoming.area_id, "
+                    "pos_x = incoming.pos_x, pos_y = incoming.pos_y, "
+                    "direction = incoming.direction, area_state = incoming.area_state, "
+                    "updated_at = CURRENT_TIMESTAMP"
+                )
+            else:
+                upsert = (
+                    "ON CONFLICT(character_id) DO UPDATE SET "
+                    "town_id = excluded.town_id, area_id = excluded.area_id, "
+                    "pos_x = excluded.pos_x, pos_y = excluded.pos_y, "
+                    "direction = excluded.direction, area_state = excluded.area_state, "
+                    "updated_at = CURRENT_TIMESTAMP"
+                )
             conn.execute(
                 "INSERT INTO character_dungeon_login_recovery "
                 "(character_id, town_id, area_id, pos_x, pos_y, direction, area_state, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(character_id) DO UPDATE SET "
-                "town_id = excluded.town_id, area_id = excluded.area_id, "
-                "pos_x = excluded.pos_x, pos_y = excluded.pos_y, "
-                "direction = excluded.direction, area_state = excluded.area_state, "
-                "updated_at = CURRENT_TIMESTAMP",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) " + upsert,
                 (
                     cid,
                     int(town_id) & 0xFF,
@@ -4950,7 +5114,7 @@ class CharacterRepository:
 
         account_id = int(account_id)
         flag_u8 = self.normalize_tutorial_flag_index(flag_index)
-        with self.open() as conn:
+        with self.inventory_transaction_scope() as conn:
             self._ensure_account_settings_schema(conn)
             row = conn.execute(
                 "SELECT tutorial_flags_json FROM account_settings WHERE account_id = ?",
@@ -4971,12 +5135,16 @@ class CharacterRepository:
             if flag_u8 not in flags:
                 flags.append(flag_u8)
             blob = json.dumps(flags, separators=(",", ":"))
+            if getattr(conn, "dialect", None) == "mysql":
+                update = "AS incoming ON DUPLICATE KEY UPDATE tutorial_flags_json = incoming.tutorial_flags_json, "
+            else:
+                update = (
+                    "ON CONFLICT(account_id) DO UPDATE SET tutorial_flags_json = excluded.tutorial_flags_json, "
+                )
             conn.execute(
                 "INSERT INTO account_settings (account_id, tutorial_flags_json, updated_at) "
                 "VALUES (?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(account_id) DO UPDATE SET "
-                "tutorial_flags_json = excluded.tutorial_flags_json, "
-                "updated_at = CURRENT_TIMESTAMP",
+                + update + "updated_at = CURRENT_TIMESTAMP",
                 (account_id, blob),
             )
             return True
@@ -4993,7 +5161,7 @@ class CharacterRepository:
     def list_active_quests(self, character_id: int) -> list[tuple[int, int, int]]:
         """Return active quests as (slot, quest_id, trigger_value)."""
         self._ensure_schema()
-        with self.open() as conn:
+        with self._open_single_read() as conn:
             rows = conn.execute(
                 "SELECT slot, quest_id, trigger_value FROM character_active_quests "
                 "WHERE character_id = ? ORDER BY slot",
@@ -5009,7 +5177,7 @@ class CharacterRepository:
     ) -> list[tuple[int, int, int]]:
         """Return active quests oldest-first for task-driven dungeon selection."""
         self._ensure_schema()
-        with self.open() as conn:
+        with self._open_single_read() as conn:
             rows = conn.execute(
                 "SELECT slot, quest_id, trigger_value FROM character_active_quests "
                 "WHERE character_id = ? "
@@ -5355,6 +5523,16 @@ class CharacterRepository:
         ).fetchone()
         if exists is None:
             return False
+        if getattr(conn, "dialect", None) == "mysql":
+            conn.execute(
+                "INSERT INTO account_content_block_rules(account_id,content_type,content_id,is_blocked) "
+                "SELECT ?, default_rule.content_type, default_rule.content_id, 1 FROM content_block_default_rules default_rule "
+                "LEFT JOIN account_content_block_rules actual_rule ON actual_rule.account_id=? "
+                "AND actual_rule.content_type=default_rule.content_type AND actual_rule.content_id=default_rule.content_id "
+                "WHERE default_rule.is_blocked=1 AND actual_rule.account_id IS NULL",
+                (aid, aid),
+            )
+            return True
         conn.execute(
             """
             INSERT OR IGNORE INTO account_content_block_rules
@@ -5381,14 +5559,12 @@ class CharacterRepository:
         elapsed = max(0, min(0xFFFFFFFF, int(play_time_ms)))
         if cid <= 0 or did <= 0 or elapsed <= 0:
             raise ValueError("invalid dungeon best-time key/value")
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             parent = conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
             ).fetchone()
             if parent is None:
-                conn.execute("ROLLBACK")
                 raise ValueError("character missing")
             row = conn.execute(
                 "SELECT t.best_time_ms FROM character_dungeon_best_times AS t "
@@ -5400,16 +5576,19 @@ class CharacterRepository:
             old = int(row[0]) if row is not None else 0
             accepted = old <= 0 or elapsed < old
             best = elapsed if accepted else old
-            if accepted:
+            if row is None:
                 conn.execute(
                     "INSERT INTO character_dungeon_best_times "
                     "(character_id, dungeon_id, difficulty, best_time_ms, updated_at) "
-                    "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                    "ON CONFLICT(character_id, dungeon_id, difficulty) DO UPDATE SET "
-                    "best_time_ms = excluded.best_time_ms, updated_at = CURRENT_TIMESTAMP",
+                    "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
                     (cid, did, diff, best),
                 )
-            conn.execute("COMMIT")
+            elif accepted:
+                conn.execute(
+                    "UPDATE character_dungeon_best_times SET best_time_ms=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE character_id=? AND dungeon_id=? AND difficulty=?",
+                    (best, cid, did, diff),
+                )
         return {
             "accepted": bool(accepted),
             "play_time_ms": elapsed,
@@ -5597,12 +5776,17 @@ class CharacterRepository:
             detail["account_character_ids"] = account_character_ids
             rows = [("quest", int(value)) for value in quests]
             rows.extend(("item", int(value)) for value in items)
+            conflict = (
+                "AS incoming ON DUPLICATE KEY UPDATE "
+                "is_blocked=incoming.is_blocked, updated_at=CURRENT_TIMESTAMP"
+                if getattr(conn, "dialect", None) == "mysql" else
+                "ON CONFLICT(account_id, content_type, content_id) DO UPDATE SET "
+                "is_blocked=excluded.is_blocked, updated_at=CURRENT_TIMESTAMP"
+            )
             conn.executemany(
                 "INSERT INTO account_content_block_rules "
                 "(account_id, content_type, content_id, is_blocked, updated_at) "
-                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(account_id, content_type, content_id) DO UPDATE SET "
-                "is_blocked=excluded.is_blocked, updated_at=CURRENT_TIMESTAMP",
+                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) " + conflict,
                 [
                     (account_id, kind, content_id, 1 if is_blocked else 0)
                     for kind, content_id in rows
@@ -5758,18 +5942,49 @@ class CharacterRepository:
                 (trig, cid, qid),
             )
             if cur.rowcount <= 0:
-                return False, "not_active"
+                if getattr(conn, "dialect", None) != "mysql" or conn.execute(
+                    "SELECT 1 FROM character_active_quests WHERE character_id = ? AND quest_id = ?",
+                    (cid, qid),
+                ).fetchone() is None:
+                    return False, "not_active"
             return True, f"updated quest_id={qid} trigger={trig}"
 
-    def list_finished_quests(self, character_id: int) -> list[tuple[int, int]]:
+    @staticmethod
+    def _account_story_done(conn, cid):
+        # Only the verified account story. Read the union without copying flags
+        # or deleting requests already in flight on a sibling character.
+        return conn.execute(
+            "SELECT 1 FROM characters mine JOIN characters peer ON peer.account_id=mine.account_id "
+            "JOIN character_invisible_falgs f ON f.character_id=peer.character_id "
+            "WHERE mine.character_id=? AND f.slot_index=3139 AND f.flag_value<>0 LIMIT 1",
+            (int(cid),),
+        ).fetchone() is not None
+
+    def list_finished_quests(
+        self, character_id: int, *, quest_ids: Sequence[int] | None = None,
+    ) -> list[tuple[int, int]]:
         """Return finished quests as (quest_id, flag_value)."""
         self._ensure_schema()
-        with self.open() as conn:
+        params = [int(character_id)]
+        selection = ""
+        if quest_ids is not None:
+            requested = sorted({int(qid) & 0xFFFF for qid in quest_ids})
+            if not requested:
+                return []
+            placeholders = ",".join("?" for _ in requested)
+            selection = f" AND slot_index IN ({placeholders})"
+            params.extend(requested)
+        with self.open(read_snapshot=True) as conn:
             rows = conn.execute(
                 "SELECT slot_index, flag_value FROM character_invisible_falgs "
-                "WHERE character_id = ? AND flag_value != 0 ORDER BY slot_index",
-                (int(character_id),),
+                "WHERE character_id = ? AND flag_value != 0"
+                f"{selection} ORDER BY slot_index",
+                tuple(params),
             ).fetchall()
+            if ((quest_ids is None or 3139 in requested)
+                    and not any(int(row[0]) == 3139 for row in rows)
+                    and self._account_story_done(conn, character_id)):
+                rows = sorted([*rows, (3139, 1)], key=lambda row: int(row[0]))
         out: list[tuple[int, int]] = []
         for row in rows:
             out.append((int(row[0]) & 0xFFFF, int(row[1]) & 0xFF))
@@ -5779,7 +5994,7 @@ class CharacterRepository:
         from game.quest.achievement_refresh import archived_achievement_flags_in_db
 
         self._ensure_schema()
-        with self.open() as conn:
+        with self.open(read_snapshot=True) as conn:
             return archived_achievement_flags_in_db(conn, character_id)
 
     def list_daily_quest_completion_ids(
@@ -5793,7 +6008,7 @@ class CharacterRepository:
         day_key = str(completed_on or "").strip()
         if not day_key:
             return []
-        with self.open() as conn:
+        with self._open_single_read() as conn:
             rows = conn.execute(
                 "SELECT quest_id FROM character_daily_quest_completions "
                 "WHERE character_id = ? AND completed_on = ? ORDER BY quest_id",
@@ -5803,7 +6018,9 @@ class CharacterRepository:
 
     def is_quest_finished(self, character_id: int, quest_id: int) -> bool:
         self._ensure_schema()
-        with self.open() as conn:
+        with self.open(read_snapshot=True) as conn:
+            if int(quest_id) == 3139:
+                return self._account_story_done(conn, character_id)
             row = conn.execute(
                 "SELECT flag_value FROM character_invisible_falgs "
                 "WHERE character_id = ? AND slot_index = ?",
@@ -5837,19 +6054,26 @@ class CharacterRepository:
             ).fetchone()
             if parent is None:
                 return False, "character_missing"
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            flag_conflict = (
+                "ON DUPLICATE KEY UPDATE flag_value = ?" if mysql else
+                "ON CONFLICT(character_id, slot_index) DO UPDATE SET flag_value = excluded.flag_value"
+            )
             conn.execute(
                 "INSERT INTO character_invisible_falgs (character_id, slot_index, flag_value) "
-                "VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id, slot_index) DO UPDATE SET flag_value = excluded.flag_value",
-                (cid, qid, flag),
+                "VALUES (?, ?, ?) " + flag_conflict,
+                (cid, qid, flag, flag) if mysql else (cid, qid, flag),
             )
             if day_key:
+                day_conflict = (
+                    "ON DUPLICATE KEY UPDATE completed_on = ?, updated_at = CURRENT_TIMESTAMP" if mysql else
+                    "ON CONFLICT(character_id, quest_id) DO UPDATE SET "
+                    "completed_on = excluded.completed_on, updated_at = CURRENT_TIMESTAMP"
+                )
                 conn.execute(
                     "INSERT INTO character_daily_quest_completions "
-                    "(character_id, quest_id, completed_on) VALUES (?, ?, ?) "
-                    "ON CONFLICT(character_id, quest_id) DO UPDATE SET "
-                    "completed_on = excluded.completed_on, updated_at = CURRENT_TIMESTAMP",
-                    (cid, qid, day_key),
+                    "(character_id, quest_id, completed_on) VALUES (?, ?, ?) " + day_conflict,
+                    (cid, qid, day_key, day_key) if mysql else (cid, qid, day_key),
                 )
             completion = conn.execute(
                 "SELECT accepted_at FROM character_active_quests WHERE character_id = ? AND quest_id = ?",
@@ -5920,12 +6144,17 @@ class CharacterRepository:
                     [cid] + ids,
                 ).fetchone()
                 finished_before += int(row[0] or 0) if row is not None else 0
+                conflict = (
+                    "ON DUPLICATE KEY UPDATE flag_value=IF(character_invisible_falgs.flag_value=0,1,"
+                    "character_invisible_falgs.flag_value)"
+                    if getattr(conn, "dialect", None) == "mysql" else
+                    "ON CONFLICT(character_id, slot_index) DO UPDATE SET "
+                    "flag_value=CASE WHEN character_invisible_falgs.flag_value=0 THEN 1 "
+                    "ELSE character_invisible_falgs.flag_value END"
+                )
                 conn.executemany(
                     "INSERT INTO character_invisible_falgs "
-                    "(character_id, slot_index, flag_value) VALUES (?, ?, 1) "
-                    "ON CONFLICT(character_id, slot_index) DO UPDATE SET "
-                    "flag_value = CASE WHEN character_invisible_falgs.flag_value = 0 "
-                    "THEN 1 ELSE character_invisible_falgs.flag_value END",
+                    "(character_id, slot_index, flag_value) VALUES (?, ?, 1) " + conflict,
                     [(cid, qid) for qid in ids],
                 )
                 conn.execute(
@@ -5992,19 +6221,19 @@ class CharacterRepository:
         if flag is None:
             return False, 0, f"invalid_reward_index={index}"
         with self.open() as conn:
-            cur = conn.execute(
+            conn.execute(
                 "UPDATE characters "
                 "SET ex_equip_slot_stat = ((ex_equip_slot_stat | ?) & 255), "
                 "updated_at = CURRENT_TIMESTAMP "
                 "WHERE character_id = ? AND delete_flag = 0",
                 (flag, cid),
             )
-            if int(cur.rowcount or 0) <= 0:
-                return False, 0, "character_missing"
             row = conn.execute(
-                "SELECT ex_equip_slot_stat FROM characters WHERE character_id = ?",
+                "SELECT ex_equip_slot_stat FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
             ).fetchone()
+            if row is None:
+                return False, 0, "character_missing"
             state = int(row["ex_equip_slot_stat"] or 0) & 0xFF
         return True, state, f"reward_index={index} flag=0x{flag:02X} state=0x{state:02X}"
 
@@ -6020,7 +6249,7 @@ class CharacterRepository:
         another ticket.  ``ticket_item_ids`` is resolved by the caller from
         the current PVF ``[action type] [open aura skin slot]`` rule; the
         locked path performs the inventory decrement and state update in the
-        same immediate SQLite transaction.  The repository deliberately
+        same immediate database transaction.  The repository deliberately
         accepts only the PVF-resolved candidate set; it has no item-ID
         fallback of its own.
         """
@@ -6048,8 +6277,7 @@ class CharacterRepository:
         if cid <= 0:
             return False, detail
 
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             character = conn.execute(
                 "SELECT ex_equip_slot_stat FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -6087,7 +6315,7 @@ class CharacterRepository:
             item_uid = int(ticket["item_uid"])
             # Keep the selected template in the transaction detail.  The
             # candidate order is based on PVF-visible inventory slots, while
-            # SQLite chooses the matching row; these can differ when several
+            # the database chooses the matching row; these can differ when several
             # PVF action templates are present.
             ticket_id = int(ticket["item_template_id"]) & 0xFFFFFFFF
             detail["ticket_item_id"] = ticket_id
@@ -6175,11 +6403,12 @@ class CharacterRepository:
         """
         self._ensure_schema()
         cid = int(character_id)
-        with self.open() as conn:
+        name_type = "BINARY" if self.mysql_backend is not None else "BLOB"
+        with self._open_single_read() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT c.character_id, c.account_id,
-                       CAST(c.name AS BLOB) AS name_blob, c.name_bytes,
+                       CAST(c.name AS {name_type}) AS name_blob, c.name_bytes,
                        c.job, c.grow_type, c.level, c.exp, c.expertise_exp,
                        c.ex_equip_slot_stat,
                        COALESCE((
@@ -6249,10 +6478,10 @@ class CharacterRepository:
         if target_level < STAGE3_CHARACTER_MAX_LEVEL and target_expertise != 0:
             raise ValueError("expertise_exp requires a max-level character")
 
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
+            character_name = "name" if self._mysql_backend is not None else "CAST(name AS TEXT) AS name"
             row = conn.execute(
-                "SELECT account_id, CAST(name AS TEXT) AS name, name_bytes, job, "
+                f"SELECT account_id, {character_name}, name_bytes, job, "
                 "grow_type, level, exp, expertise_exp FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
@@ -6310,13 +6539,13 @@ class CharacterRepository:
     ) -> list[dict[str, Any]]:
         """Load canonical Dark Knight combo page blocks ordered by page."""
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
         if cid <= 0:
             return []
         with self.open() as conn:
             rows = conn.execute(
                 "SELECT page_index, body, trailing_mode, updated_at "
-                "FROM character_dark_knight_combo_skill_pages "
+                f"FROM {self.skill_combos} "
                 "WHERE character_id = ? ORDER BY page_index",
                 (cid,),
             ).fetchall()
@@ -6340,7 +6569,7 @@ class CharacterRepository:
     ) -> int:
         """Persist one validated C1/01FD page without mixing normal slots."""
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
         page = int(page_index)
         page_body = bytes(body or b"")
         mode = int(trailing_mode)
@@ -6349,31 +6578,33 @@ class CharacterRepository:
         if mode not in (0, 2):
             return 0
         with self.open() as conn:
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            conflict = (
+                "AS incoming ON DUPLICATE KEY UPDATE body=incoming.body, trailing_mode=incoming.trailing_mode"
+                if mysql else
+                "ON CONFLICT(character_id, page_index) DO UPDATE SET body=excluded.body, trailing_mode=excluded.trailing_mode"
+            )
             cur = conn.execute(
-                "INSERT INTO character_dark_knight_combo_skill_pages "
+                f"INSERT INTO {self.skill_combos} "
                 "(character_id, page_index, body, trailing_mode, updated_at) "
-                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(character_id, page_index) DO UPDATE SET "
-                "body = excluded.body, "
-                "trailing_mode = excluded.trailing_mode, "
-                "updated_at = CURRENT_TIMESTAMP",
+                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) " + conflict + ", updated_at = CURRENT_TIMESTAMP",
                 (cid, page, sqlite3.Binary(page_body), mode),
             )
-            return int(cur.rowcount or 0)
+            return 1 if mysql else int(cur.rowcount or 0)
 
     def count_character_skills(self, character_id: int, *, page: int | None = None) -> int:
         """已学技能行数；page 给定时只计该页。"""
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
         with self.open() as conn:
             if page is None:
                 row = conn.execute(
-                    "SELECT COUNT(*) AS n FROM character_skills WHERE character_id = ?",
+                    f"SELECT COUNT(*) AS n FROM {self.skill_rows} WHERE character_id = ?",
                     (cid,),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT COUNT(*) AS n FROM character_skills "
+                    f"SELECT COUNT(*) AS n FROM {self.skill_rows} "
                     "WHERE character_id = ? AND page_index = ?",
                     (cid, int(page) & 0xFF),
                 ).fetchone()
@@ -6394,7 +6625,7 @@ class CharacterRepository:
         from game.chain_loader import load_chain
 
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
         options = ["s.character_id = ?", "c.delete_flag = 0", "s.slot >= 0"]
         args = [cid]
         if page is not None:
@@ -6408,8 +6639,8 @@ class CharacterRepository:
                 "SELECT s.page_index, s.page_header, s.slot, s.skill_id, s.level, "
                 "COALESCE(NULLIF(k.command_bytes, X''), s.extra_values) AS extra_values, "
                 "c.job, c.grow_type "
-                "FROM character_skills s JOIN characters c ON c.character_id = s.character_id "
-                "LEFT JOIN character_skill_commands k ON k.character_id = s.character_id "
+                f"FROM {self.skill_rows} s JOIN characters c ON c.character_id = s.character_id "
+                f"LEFT JOIN {self.skill_commands} k ON k.character_id = s.character_id "
                 "AND k.skill_id = s.skill_id "
                 "WHERE " + " AND ".join(options) + " ORDER BY s.page_index, s.slot",
                 tuple(args),
@@ -6450,7 +6681,9 @@ class CharacterRepository:
         """Seed a page that has no skills usable by the character's current job."""
         from game.chain_loader import load_chain
 
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
+        if page not in (0, 1) or (page == 1 and not self.skill_page_state(cid)[0]):
+            raise ValueError("skill_style_locked")
         if cid <= 0:
             return 0
         page_i = 0 if int(page) != 1 else 1
@@ -6489,15 +6722,22 @@ class CharacterRepository:
                 if catalog.skill_allowed_for_growth(job, grow_type, sid, grants)
             ]
             # With no usable skills on this page, only legacy rows can occupy its default slots.
-            written = conn.executemany(
-                "INSERT INTO character_skills "
-                "(character_id, page_index, page_header, slot, skill_id, level, extra_values) "
-                "VALUES (?, ?, ?, ?, ?, ?, NULL) "
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            conflict = (
+                "AS incoming ON DUPLICATE KEY UPDATE page_header=incoming.page_header, skill_id=incoming.skill_id, "
+                "level=incoming.level, extra_values=NULL"
+                if mysql else
                 "ON CONFLICT(character_id, page_index, slot) DO UPDATE SET "
-                "page_header = excluded.page_header, skill_id = excluded.skill_id, "
-                "level = excluded.level, extra_values = NULL",
+                "page_header=excluded.page_header, skill_id=excluded.skill_id, level=excluded.level, extra_values=NULL"
+            )
+            written = conn.executemany(
+                f"INSERT INTO {self.skill_rows} "
+                "(character_id, page_index, page_header, slot, skill_id, level, extra_values) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL) " + conflict,
                 defaults,
             ).rowcount
+            if mysql:
+                return len(defaults)
             if written != len(defaults):
                 raise RuntimeError("incomplete default skill page seed")
             return int(written)
@@ -6515,7 +6755,7 @@ class CharacterRepository:
           ok, affected, page, slot1, slot2, detail
         """
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
         page_i = 1 if int(page) == 1 else 0
         s1 = int(slot1) & 0xFF
         s2 = int(slot2) & 0xFF
@@ -6528,9 +6768,11 @@ class CharacterRepository:
                 "slot2": s2,
                 "detail": "bad_character_id",
             }
+        if page not in (0,1) or (page_i and not self.skill_page_state(cid)[0]):
+            return {"ok": False, "affected": 0, "detail": "skill_style_locked"}
         if s1 == s2:
             return {
-                "ok": True,
+                "ok": False,
                 "affected": 0,
                 "page": page_i,
                 "slot1": s1,
@@ -6539,10 +6781,10 @@ class CharacterRepository:
             }
         # 临时槽：负值，避开 u8 业务槽 0..255 的 PK 冲突
         temp_slot = -1
-        with self.open() as conn:
+        with self.inventory_transaction_scope() as conn:
             def _move(from_slot: int, to_slot: int) -> int:
                 cur = conn.execute(
-                    "UPDATE character_skills SET slot = ? "
+                    f"UPDATE {self.skill_rows} SET slot = ? "
                     "WHERE character_id = ? AND page_index = ? AND slot = ?",
                     (int(to_slot), cid, page_i, int(from_slot)),
                 )
@@ -6550,7 +6792,7 @@ class CharacterRepository:
 
             # 清理可能残留的 temp
             conn.execute(
-                "DELETE FROM character_skills "
+                f"DELETE FROM {self.skill_rows} "
                 "WHERE character_id = ? AND page_index = ? AND slot < 0",
                 (cid, page_i),
             )
@@ -6560,13 +6802,13 @@ class CharacterRepository:
             affected = a1 + a2 + a3
             # 若 a3 失败留下 temp，回滚 temp
             leftover = conn.execute(
-                "SELECT skill_id FROM character_skills "
+                f"SELECT skill_id FROM {self.skill_rows} "
                 "WHERE character_id = ? AND page_index = ? AND slot = ?",
                 (cid, page_i, temp_slot),
             ).fetchone()
             if leftover is not None:
                 conn.execute(
-                    "UPDATE character_skills SET slot = ? "
+                    f"UPDATE {self.skill_rows} SET slot = ? "
                     "WHERE character_id = ? AND page_index = ? AND slot = ?",
                     (s1, cid, page_i, temp_slot),
                 )
@@ -6578,8 +6820,11 @@ class CharacterRepository:
                     "slot2": s2,
                     "detail": "temp_rollback",
                 }
+            if affected:
+                from game.character.skill_styles import select
+                select(self, cid, page_i)
         return {
-            "ok": True,
+            "ok": bool(affected),
             "affected": affected,
             "page": page_i,
             "slot1": s1,
@@ -6601,7 +6846,9 @@ class CharacterRepository:
         extra_values exactly.
         """
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
+        if page not in (0, 1) or (page == 1 and not self.skill_page_state(cid)[0]):
+            raise ValueError("skill_style_locked")
         page_i = 1 if int(page) == 1 else 0
         requested = {
             int(skill_id) & 0xFFFF: int(slot) & 0xFF
@@ -6615,7 +6862,7 @@ class CharacterRepository:
 
         with self.open() as conn:
             rows = conn.execute(
-                "SELECT slot, skill_id FROM character_skills "
+                f"SELECT slot, skill_id FROM {self.skill_rows} "
                 "WHERE character_id = ? AND page_index = ? ORDER BY slot",
                 (cid, page_i),
             ).fetchall()
@@ -6653,7 +6900,7 @@ class CharacterRepository:
             for index, (skill_id, old_slot, target_slot) in enumerate(changes):
                 temp_slot = -1000 - index
                 cur = conn.execute(
-                    "UPDATE character_skills SET slot = ? "
+                    f"UPDATE {self.skill_rows} SET slot = ? "
                     "WHERE character_id = ? AND page_index = ? "
                     "AND slot = ? AND skill_id = ?",
                     (temp_slot, cid, page_i, old_slot, skill_id),
@@ -6667,7 +6914,7 @@ class CharacterRepository:
 
             for skill_id, temp_slot, target_slot in staged:
                 cur = conn.execute(
-                    "UPDATE character_skills SET slot = ? "
+                    f"UPDATE {self.skill_rows} SET slot = ? "
                     "WHERE character_id = ? AND page_index = ? "
                     "AND slot = ? AND skill_id = ?",
                     (target_slot, cid, page_i, temp_slot, skill_id),
@@ -6694,12 +6941,14 @@ class CharacterRepository:
     ) -> int:
         """批量更新某页 page_header（剩余 SP 镜像，可选）。"""
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
+        if page not in (0, 1) or (page == 1 and not self.skill_page_state(cid)[0]):
+            raise ValueError("skill_style_locked")
         page_i = 1 if int(page) == 1 else 0
         header = int(page_header) & 0xFFFF
         with self.open() as conn:
             cur = conn.execute(
-                "UPDATE character_skills SET page_header = ? "
+                f"UPDATE {self.skill_rows} SET page_header = ? "
                 "WHERE character_id = ? AND page_index = ?",
                 (header, cid, page_i),
             )
@@ -6724,7 +6973,9 @@ class CharacterRepository:
         仅 level=0 删除时一并丢掉。
         """
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
+        if page not in (0, 1) or (page == 1 and not self.skill_page_state(cid)[0]):
+            raise ValueError("skill_style_locked")
         if cid <= 0:
             return False
         page_i = 1 if int(page) == 1 else 0
@@ -6739,7 +6990,7 @@ class CharacterRepository:
                 header = int(page_header) & 0xFFFF
             else:
                 row = conn.execute(
-                    "SELECT page_header FROM character_skills "
+                    f"SELECT page_header FROM {self.skill_rows} "
                     "WHERE character_id = ? AND page_index = ? LIMIT 1",
                     (cid, page_i),
                 ).fetchone()
@@ -6747,9 +6998,10 @@ class CharacterRepository:
                     header = int(row["page_header"] or 0) & 0xFFFF
             # 释放命令：独立库优先，其次旧行 extra_values
             keep_cmd = None
-            self._ensure_skill_command_store(conn)
+            if not self.is_pvp_skill_profile:
+                self._ensure_skill_command_store(conn)
             store = conn.execute(
-                "SELECT command_bytes FROM character_skill_commands "
+                f"SELECT command_bytes FROM {self.skill_commands} "
                 "WHERE character_id = ? AND skill_id = ? LIMIT 1",
                 (cid, sid),
             ).fetchone()
@@ -6760,7 +7012,7 @@ class CharacterRepository:
                     keep_cmd = None
             if keep_cmd is None:
                 old = conn.execute(
-                    "SELECT extra_values FROM character_skills "
+                    f"SELECT extra_values FROM {self.skill_rows} "
                     "WHERE character_id = ? AND page_index = ? AND skill_id = ? "
                     "LIMIT 1",
                     (cid, page_i, sid),
@@ -6770,7 +7022,7 @@ class CharacterRepository:
             if keep_cmd is None:
                 # 跨页同 skill（tree 误标）也尽量保留
                 old2 = conn.execute(
-                    "SELECT extra_values FROM character_skills "
+                    f"SELECT extra_values FROM {self.skill_rows} "
                     "WHERE character_id = ? AND skill_id = ? "
                     "AND extra_values IS NOT NULL LIMIT 1",
                     (cid, sid),
@@ -6779,13 +7031,13 @@ class CharacterRepository:
                     keep_cmd = bytes(old2["extra_values"])
             # 腾出目标槽（其它技能占用时移走由调用方保证；这里清同 skill 旧行）
             conn.execute(
-                "DELETE FROM character_skills "
+                f"DELETE FROM {self.skill_rows} "
                 "WHERE character_id = ? AND page_index = ? AND skill_id = ?",
                 (cid, page_i, sid),
             )
             # 目标槽若仍被其它 skill 占用则先删（学技能分配空槽时不应发生）
             conn.execute(
-                "DELETE FROM character_skills "
+                f"DELETE FROM {self.skill_rows} "
                 "WHERE character_id = ? AND page_index = ? AND slot = ?",
                 (cid, page_i, slot_i),
             )
@@ -6794,7 +7046,7 @@ class CharacterRepository:
                 return True
             extra = sqlite3.Binary(keep_cmd) if keep_cmd else None
             conn.execute(
-                "INSERT INTO character_skills "
+                f"INSERT INTO {self.skill_rows} "
                 "(character_id, page_index, page_header, slot, skill_id, level, extra_values) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (cid, page_i, header, slot_i, sid, lv, extra),
@@ -6894,7 +7146,9 @@ class CharacterRepository:
         仅技能从树中消失时自然丢掉。返回插入行数。
         """
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
+        if page not in (0, 1) or (page == 1 and not self.skill_page_state(cid)[0]):
+            raise ValueError("skill_style_locked")
         if cid <= 0:
             return 0
         page_i = 1 if int(page) == 1 else 0
@@ -6911,13 +7165,14 @@ class CharacterRepository:
                 continue
             entries.append((slot, skill_id, level))
         with self.open() as conn:
-            self._ensure_skill_command_store(conn)
+            if not self.is_pvp_skill_profile:
+                self._ensure_skill_command_store(conn)
             # 删前合并：独立命令库（权威）∪ 当前 skills.extra_values
             # 01EC 清树会删非基线技能行；命令必须活在 character_skill_commands。
             cmd_by_sid: dict[int, bytes] = {}
             if preserve_commands:
                 store_rows = conn.execute(
-                    "SELECT skill_id, command_bytes FROM character_skill_commands "
+                    f"SELECT skill_id, command_bytes FROM {self.skill_commands} "
                     "WHERE character_id = ?",
                     (cid,),
                 ).fetchall()
@@ -6933,13 +7188,13 @@ class CharacterRepository:
                             cmd_by_sid[sid] = data
                 if clear_all_pages:
                     rows = conn.execute(
-                        "SELECT skill_id, extra_values FROM character_skills "
+                        f"SELECT skill_id, extra_values FROM {self.skill_rows} "
                         "WHERE character_id = ? AND extra_values IS NOT NULL",
                         (cid,),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT skill_id, extra_values FROM character_skills "
+                        f"SELECT skill_id, extra_values FROM {self.skill_rows} "
                         "WHERE character_id = ? AND page_index = ? "
                         "AND extra_values IS NOT NULL",
                         (cid, page_i),
@@ -6955,23 +7210,33 @@ class CharacterRepository:
                         if data:
                             cmd_by_sid[sid] = data
                             # 顺手迁入独立库，避免下次再丢
-                            try:
+                            if getattr(conn, "dialect", None) == "mysql":
                                 conn.execute(
-                                    "INSERT OR IGNORE INTO character_skill_commands "
-                                    "(character_id, skill_id, command_bytes) "
-                                    "VALUES (?, ?, ?)",
+                                    f"INSERT INTO {self.skill_commands} (character_id, skill_id, command_bytes) "
+                                    "VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE "
+                                    f"command_bytes={self.skill_commands}.command_bytes",
                                     (cid, sid, sqlite3.Binary(data)),
                                 )
-                            except Exception:
-                                pass
+                            else:
+                                try:
+                                    conn.execute(
+                                        f"INSERT OR IGNORE INTO {self.skill_commands} "
+                                        "(character_id, skill_id, command_bytes) VALUES (?, ?, ?)",
+                                        (cid, sid, sqlite3.Binary(data)),
+                                    )
+                                except sqlite3.Error:
+                                    pass
             if clear_all_pages:
+                # Only profession replacement clears both trees. A second ledger from
+                # the previous profession must not follow the freshly seeded page.
+                conn.execute(f"DELETE FROM {self._skill_points_table(1)} WHERE character_id=?", (cid,))
                 conn.execute(
-                    "DELETE FROM character_skills WHERE character_id = ?",
+                    f"DELETE FROM {self.skill_rows} WHERE character_id = ?",
                     (cid,),
                 )
             else:
                 conn.execute(
-                    "DELETE FROM character_skills "
+                    f"DELETE FROM {self.skill_rows} "
                     "WHERE character_id = ? AND page_index = ?",
                     (cid, page_i),
                 )
@@ -6985,7 +7250,7 @@ class CharacterRepository:
                 extra = sqlite3.Binary(keep) if keep else None
                 try:
                     conn.execute(
-                        "INSERT INTO character_skills "
+                        f"INSERT INTO {self.skill_rows} "
                         "(character_id, page_index, page_header, slot, skill_id, level, extra_values) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (cid, page_i, header, slot, skill_id, level, extra),
@@ -6995,15 +7260,35 @@ class CharacterRepository:
                     continue
             return inserted
 
-    def get_character_skill_points(self, character_id: int) -> dict[str, int] | None:
+    is_pvp_skill_profile = False
+    skill_rows = "character_skills"
+    skill_commands = "character_skill_commands"
+    skill_combos = "character_dark_knight_combo_skill_pages"
+
+    def _skill_character_id(self, character_id):
+        cid = int(character_id)
+        if self.is_pvp_skill_profile and cid != self.skill_owner_id:
+            raise ValueError("duel skill profile belongs to a different character")
+        return cid
+
+    def skill_page_state(self, character_id):
+        from game.character.skill_styles import state
+        return state(self, int(character_id))
+
+    def _skill_points_table(self, page):
+        if self.is_pvp_skill_profile:
+            return "character_pvp_skill_points_second" if page == 1 else "character_pvp_skill_points"
+        return "character_skill_points_second" if page == 1 else "character_skill_points"
+
+    def get_character_skill_points(self, character_id: int, *, page: int = 0) -> dict[str, int] | None:
         """读 character_skill_points；无行返回 None。"""
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
         with self.open() as conn:
             row = conn.execute(
                 "SELECT total_sp, remaining_sp, total_sfp, remaining_sfp, "
                 "total_tp, remaining_tp, synced_level "
-                "FROM character_skill_points WHERE character_id = ?",
+                f"FROM {self._skill_points_table(page)} WHERE character_id = ?",
                 (cid,),
             ).fetchone()
             if row is None:
@@ -7022,6 +7307,7 @@ class CharacterRepository:
         self,
         character_id: int,
         *,
+        page: int = 0,
         total_sp: int,
         remaining_sp: int,
         total_tp: int = 0,
@@ -7032,7 +7318,9 @@ class CharacterRepository:
     ) -> bool:
         """写入 / 更新 SP·TP 账本（学技能 / 升级同步权威源）。"""
         self._ensure_schema()
-        cid = int(character_id)
+        cid = self._skill_character_id(character_id)
+        if page not in (0, 1) or (page == 1 and not self.skill_page_state(cid)[0]):
+            raise ValueError("skill_style_locked")
         if cid <= 0:
             return False
         t_sp = max(0, int(total_sp)) & 0xFFFFFFFF
@@ -7041,20 +7329,23 @@ class CharacterRepository:
         r_tp = max(0, min(t_tp, int(remaining_tp))) & 0xFFFFFFFF
         lv = max(1, min(255, int(synced_level or 1)))
         with self.open() as conn:
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            conflict = "AS incoming ON DUPLICATE KEY UPDATE" if mysql else "ON CONFLICT(character_id) DO UPDATE SET"
+            values = "incoming" if mysql else "excluded"
             conn.execute(
-                """
-                INSERT INTO character_skill_points (
+                f"""
+                INSERT INTO {self._skill_points_table(page)} (
                     character_id, total_sp, remaining_sp, total_sfp, remaining_sfp,
                     total_tp, remaining_tp, synced_level, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(character_id) DO UPDATE SET
-                    total_sp = excluded.total_sp,
-                    remaining_sp = excluded.remaining_sp,
-                    total_sfp = excluded.total_sfp,
-                    remaining_sfp = excluded.remaining_sfp,
-                    total_tp = excluded.total_tp,
-                    remaining_tp = excluded.remaining_tp,
-                    synced_level = excluded.synced_level,
+                {conflict}
+                    total_sp = {values}.total_sp,
+                    remaining_sp = {values}.remaining_sp,
+                    total_sfp = {values}.total_sfp,
+                    remaining_sfp = {values}.remaining_sfp,
+                    total_tp = {values}.total_tp,
+                    remaining_tp = {values}.remaining_tp,
+                    synced_level = {values}.synced_level,
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 (
@@ -7475,11 +7766,10 @@ class CharacterRepository:
     INVENTORY_LIST_PET = 7
     INVENTORY_LIST_ACCOUNT_CARGO = 12
     INVENTORY_LIST_GUILD_MEDAL = GUILD_MEDAL_INVENTORY_LIST_TYPE
-    # Main: Stage3 客户端可接受的满展扩展量（档2）；可用 env 覆盖
-    DEFAULT_MAIN_LIST_PARAM16 = 16
+    # Main starts at stage zero and supports two paid expansion tiers.
+    DEFAULT_MAIN_LIST_PARAM16 = 0
     BASE_AVATAR_SLOT_COUNT = 105
-    # Personal cargo: 用户确认顶档 200（见 baseline_inventory_cargo_20260720.md）
-    DEFAULT_PERSONAL_CARGO_LIST_PARAM16 = 200
+    DEFAULT_PERSONAL_CARGO_LIST_PARAM16 = 8
     # Soft caps（拓展券路径共用；Main 硬顶 16，禁止再写 56）
     MAX_MAIN_LIST_PARAM16 = 16
     MAX_AVATAR_LIST_PARAM16 = 105
@@ -7487,8 +7777,7 @@ class CharacterRepository:
     MAX_PERSONAL_CARGO_LIST_PARAM16 = 200
     # Account cargo (account_cargo_state.selection_key):
     # PVF etc/accountcargo.etc：min_level=60，档位 8..80（含 72/80）
-    # 本地屏蔽 60 级门槛，进房直接开通到顶档 80
-    DEFAULT_ACCOUNT_CARGO_SELECTION_KEY = 80
+    DEFAULT_ACCOUNT_CARGO_SELECTION_KEY = 0
     MAX_ACCOUNT_CARGO_SELECTION_KEY = 80
     # 保留常量仅作文档/对照；业务路径不按等级拦截
     ACCOUNT_CARGO_MIN_LEVEL = 60
@@ -7524,13 +7813,7 @@ class CharacterRepository:
         personal_cargo_list_param16: int | None = None,
         character_level: int | None = None,
     ) -> tuple[bool, str]:
-        """Seed/force container capacity to local max defaults (idempotent).
-
-        - Main(list0)：强制写到 DEFAULT_MAIN（16=档2）
-        - PersonalCargo(list2)：强制抬底到 DEFAULT（基线 200 满档）
-        - Avatar(list1)：强制写到最大扩展量 105（基础 105 + 扩展 105 = 210 格）
-        - AccountCargo：强制开通到 selection_key=80（**不按等级拦截**）
-        """
+        """Seed the container rows while retaining earned inventory and vault capacity."""
         self._ensure_schema()
         cid = int(character_id)
         main_v = self.DEFAULT_MAIN_LIST_PARAM16 if main_list_param16 is None else int(main_list_param16)
@@ -7569,47 +7852,18 @@ class CharacterRepository:
                 if character_level is not None
                 else int(parent[1] or 0)
             )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS character_container_state (
-                    character_id INTEGER NOT NULL,
-                    list_type INTEGER NOT NULL,
-                    list_param16 INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (character_id, list_type),
-                    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
+            self._ensure_container_state_schema(conn)
+            upserted = sum(
+                self._write_container_param_tx(conn, cid, list_type, int(value) & 0xFFFF,
+                                               keep_existing=list_type != self.INVENTORY_LIST_AVATAR)
+                for list_type, value in (
+                    (self.INVENTORY_LIST_MAIN, main_v),
+                    (self.INVENTORY_LIST_AVATAR, avatar_v),
+                    (self.INVENTORY_LIST_PERSONAL_CARGO, cargo_v),
                 )
-                """
-            )
-            # 本地模拟服的 Main / Avatar / PersonalCargo 均强制写满展。
-            cur_main = conn.execute(
-                "INSERT INTO character_container_state "
-                "(character_id, list_type, list_param16) VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id, list_type) DO UPDATE SET "
-                "list_param16 = excluded.list_param16",
-                (cid, self.INVENTORY_LIST_MAIN, int(main_v) & 0xFFFF),
-            )
-            cur_av = conn.execute(
-                "INSERT INTO character_container_state "
-                "(character_id, list_type, list_param16) VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id, list_type) DO UPDATE SET "
-                "list_param16 = excluded.list_param16",
-                (cid, self.INVENTORY_LIST_AVATAR, int(avatar_v) & 0xFFFF),
-            )
-            cur_cargo = conn.execute(
-                "INSERT INTO character_container_state "
-                "(character_id, list_type, list_param16) VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id, list_type) DO UPDATE SET "
-                "list_param16 = excluded.list_param16",
-                (cid, self.INVENTORY_LIST_PERSONAL_CARGO, int(cargo_v) & 0xFFFF),
-            )
-            upserted = (
-                int(cur_main.rowcount or 0)
-                + int(cur_av.rowcount or 0)
-                + int(cur_cargo.rowcount or 0)
             )
             cargo_note = ""
             if aid > 0:
-                # 本地屏蔽 60 级：始终开通账号金库到顶档
                 ok_ac, note_ac, key_ac = self._ensure_account_cargo_state_tx(conn, aid)
                 cargo_note = (
                     f" account_cargo={note_ac} selection_key={key_ac}"
@@ -7622,6 +7876,38 @@ class CharacterRepository:
                 f"container_seed upserted={upserted} main={main_v} "
                 f"avatar={avatar_v} cargo={cargo_v} level={level}{cargo_note}"
             )
+
+    @staticmethod
+    def _ensure_container_state_schema(conn: Any) -> None:
+        if getattr(conn, "dialect", None) != "mysql":
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS character_container_state (
+                    character_id INTEGER NOT NULL,
+                    list_type INTEGER NOT NULL,
+                    list_param16 INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (character_id, list_type),
+                    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
+                )
+                """
+            )
+
+    @staticmethod
+    def _write_container_param_tx(conn: Any, cid: int, list_type: int, value: int, *, keep_existing=False) -> int:
+        insert = (
+            "INSERT INTO character_container_state "
+            "(character_id, list_type, list_param16) VALUES (?, ?, ?) "
+        )
+        if getattr(conn, "dialect", None) == "mysql":
+            if keep_existing:
+                result = conn.execute(insert + "ON DUPLICATE KEY UPDATE list_param16=character_container_state.list_param16",
+                                      (cid, list_type, value))
+                return int(result.rowcount or 0)
+            conn.execute(insert + "ON DUPLICATE KEY UPDATE list_param16=?", (cid, list_type, value, value))
+            return 1
+        action = "DO NOTHING" if keep_existing else "DO UPDATE SET list_param16=excluded.list_param16"
+        result = conn.execute(insert + "ON CONFLICT(character_id, list_type) " + action, (cid, list_type, value))
+        return int(result.rowcount or 0)
 
     def ensure_all_avatar_container_capacity(self) -> tuple[int, int]:
         """Force every live character's avatar expansion value to the maximum.
@@ -7673,6 +7959,8 @@ class CharacterRepository:
         return changed_count, character_count
 
     def _ensure_account_cargo_schema(self, conn: Any) -> None:
+        if getattr(conn, "dialect", None) == "mysql":
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS account_cargo_state (
@@ -7715,7 +8003,7 @@ class CharacterRepository:
         *,
         selection_key: int | None = None,
     ) -> tuple[bool, str, int]:
-        """Ensure account cargo is open and at least target selection_key (slots)."""
+        """Seed account cargo or apply a paid minimum capacity."""
         aid = int(account_id)
         if aid <= 0:
             return False, "account_missing", 0
@@ -7731,9 +8019,6 @@ class CharacterRepository:
             except Exception:
                 pass
         target = max(0, min(int(target), self.MAX_ACCOUNT_CARGO_SELECTION_KEY))
-        # 0 = 未开通；本地默认强制开通到 target
-        if target <= 0:
-            target = int(self.DEFAULT_ACCOUNT_CARGO_SELECTION_KEY)
         self._ensure_account_cargo_schema(conn)
         row = conn.execute(
             "SELECT selection_key, value32, item_count FROM account_cargo_state "
@@ -7765,7 +8050,7 @@ class CharacterRepository:
         selection_key: int | None = None,
         character_level: int | None = None,
     ) -> tuple[bool, str, int]:
-        """Public: open/max account cargo for account_id.
+        """Seed account cargo or apply an explicit capacity minimum.
 
         character_level 保留兼容；本地默认不按等级拦截（min_level=1）。
         """
@@ -7795,7 +8080,7 @@ class CharacterRepository:
     ) -> dict[str, int]:
         """Return {selection_key, value32, item_count}.
 
-        默认 ensure_open=True：本地直接抬到满档。
+        默认 ensure_open=True 会补建账号金库记录。
         仅当 env 把 min_level 抬高且角色未达标时，wire 返回 selection_key=0。
         """
         aid = int(account_id)
@@ -7866,6 +8151,8 @@ class CharacterRepository:
         out: list[dict[str, Any]] = []
         for r in rows:
             item_id = int(r[2] or 0) & 0xFFFFFFFF
+            if is_unavailable_job_reward(item_id):
+                continue
             kind = str(r[7] or "")
             instance = max(0, int(r[4] or 0)) & 0xFFFFFFFF
             if kind == "equipment" and item_id > 0 and instance < EQUIP_TOP_QUALITY_SEED:
@@ -7956,6 +8243,8 @@ class CharacterRepository:
         }
         if aid <= 0 or iid <= 0 or quantity <= 0:
             return False, "invalid_args", empty
+        if is_unavailable_job_reward(iid):
+            return False, "unavailable_job_equipment", empty
 
         meta = resolve_item_metadata(iid)
         if (
@@ -7982,8 +8271,7 @@ class CharacterRepository:
         # Keep grants made on different expiry days in distinct stacks.
         grant_expire_time = resolve_item_expire_time(meta)
 
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             self._ensure_account_cargo_schema(conn)
             if conn.execute(
                 "SELECT 1 FROM accounts WHERE account_id = ?", (aid,)
@@ -8102,8 +8390,7 @@ class CharacterRepository:
         if aid <= 0 or slot < 0 or expected <= 0 or want <= 0:
             return False, "invalid_args", empty
 
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             self._ensure_account_cargo_schema(conn)
             row = conn.execute(
                 "SELECT item_uid, item_template_id, item_kind, stack_count "
@@ -8316,7 +8603,6 @@ class CharacterRepository:
         elif lt == self.INVENTORY_LIST_AVATAR:
             val = min(val, self.MAX_AVATAR_LIST_PARAM16)
         elif lt == self.INVENTORY_LIST_PERSONAL_CARGO:
-            # 顶档 152（S4 PersonalCargoCapacityTiers）
             val = min(val, self.MAX_PERSONAL_CARGO_LIST_PARAM16)
         with self.open() as conn:
             parent = conn.execute(
@@ -8325,24 +8611,8 @@ class CharacterRepository:
             ).fetchone()
             if parent is None:
                 return False, "character_missing", 0
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS character_container_state (
-                    character_id INTEGER NOT NULL,
-                    list_type INTEGER NOT NULL,
-                    list_param16 INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (character_id, list_type),
-                    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
-                )
-                """
-            )
-            conn.execute(
-                "INSERT INTO character_container_state (character_id, list_type, list_param16) "
-                "VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id, list_type) DO UPDATE SET "
-                "list_param16 = excluded.list_param16",
-                (cid, lt, val),
-            )
+            self._ensure_container_state_schema(conn)
+            self._write_container_param_tx(conn, cid, lt, val)
             return True, f"list_type={lt} list_param16={val}", val
 
     def expand_container_list_param(
@@ -8404,7 +8674,11 @@ class CharacterRepository:
     def _account_wallet_tx(cls, conn: Any, account_id: int) -> dict[str, int]:
         """Load shared revive coins; retired account gold must remain zero."""
         aid = int(account_id)
-        cls._ensure_account_wallet_schema(conn)
+        if getattr(conn, "dialect", None) == "mysql":
+            if not conn.in_transaction:
+                raise ValueError("account_wallet_requires_write_transaction")
+        else:
+            cls._ensure_account_wallet_schema(conn)
         row = conn.execute(
             "SELECT gold, revive_coin FROM account_wallets WHERE account_id = ?",
             (aid,),
@@ -8545,7 +8819,7 @@ class CharacterRepository:
         )
         for slot, item_id, kind, amount in rows:
             existing = conn.execute(
-                "SELECT item_uid, item_template_id FROM character_items "
+                "SELECT item_uid, item_template_id, item_kind, stack_count, instance_value FROM character_items "
                 "WHERE character_id = ? AND list_type = 0 AND slot_index = ?",
                 (cid, slot),
             ).fetchone()
@@ -8562,7 +8836,7 @@ class CharacterRepository:
                     "VALUES ('character', ?, ?, 0, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0)",
                     (cid, cid, slot, item_id, kind, amount, amount),
                 )
-            else:
+            elif (existing[2], existing[3], existing[4]) != (kind, amount, amount):
                 conn.execute(
                     "UPDATE character_items SET item_template_id = ?, item_kind = ?, "
                     "stack_count = ?, instance_value = ?, updated_at = CURRENT_TIMESTAMP "
@@ -8731,6 +9005,8 @@ class CharacterRepository:
         cid = int(character_id)
         amt = max(0, int(amount))
         with self.open() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             parent = conn.execute(
                 "SELECT account_id FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
@@ -8780,6 +9056,8 @@ class CharacterRepository:
         cid = int(character_id)
         amt = max(0, int(amount))
         with self.open() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             parent = conn.execute(
                 "SELECT account_id FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
@@ -8946,7 +9224,7 @@ class CharacterRepository:
         """角色 → 账号 id；缺失返回 None。"""
         self._ensure_schema()
         cid = int(character_id)
-        with self.open() as conn:
+        with self.open(read_snapshot=True) as conn:
             row = conn.execute(
                 "SELECT account_id FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -9091,12 +9369,20 @@ class CharacterRepository:
 
     @staticmethod
     def _add_account_soul_tx(conn: Any, account_id: int, item_id: int, delta: int) -> int:
-        conn.execute(
-            "INSERT INTO account_soul_balances(account_id, item_id, balance) VALUES (?, ?, MAX(0, ?)) "
-            "ON CONFLICT(account_id, item_id) DO UPDATE SET "
-            "balance = MAX(0, account_soul_balances.balance + excluded.balance), updated_at = CURRENT_TIMESTAMP",
-            (account_id, item_id, delta),
-        )
+        if getattr(conn, "dialect", None) == "mysql":
+            conn.execute(
+                "INSERT INTO account_soul_balances(account_id, item_id, balance) VALUES (?, ?, GREATEST(0, ?)) "
+                "AS incoming ON DUPLICATE KEY UPDATE "
+                "balance=GREATEST(0,account_soul_balances.balance+incoming.balance), updated_at=CURRENT_TIMESTAMP",
+                (account_id, item_id, delta),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO account_soul_balances(account_id, item_id, balance) VALUES (?, ?, MAX(0, ?)) "
+                "ON CONFLICT(account_id, item_id) DO UPDATE SET "
+                "balance = MAX(0, account_soul_balances.balance + excluded.balance), updated_at = CURRENT_TIMESTAMP",
+                (account_id, item_id, delta),
+            )
         row = conn.execute(
             "SELECT balance FROM account_soul_balances WHERE account_id = ? AND item_id = ?",
             (account_id, item_id),
@@ -9129,7 +9415,8 @@ class CharacterRepository:
         if aid <= 0 or not is_account_soul(iid) or want <= 0:
             return False, "not_account_soul", slot, 0
         with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT balance FROM account_soul_balances "
                 "WHERE account_id = ? AND item_id = ?",
@@ -9156,17 +9443,11 @@ class CharacterRepository:
         aid, pid, delta = int(account_id), int(piece_id), int(count)
         if aid <= 0 or pid <= 0 or delta <= 0:
             return False, "invalid_epic_piece", 0
-        with self.open() as conn:
+        with self.inventory_transaction_scope() as conn:
             if conn.execute("SELECT 1 FROM accounts WHERE account_id = ?", (aid,)).fetchone() is None:
                 return False, "account_missing", 0
-            conn.execute(
-                "INSERT INTO account_epic_piece_balances(account_id, piece_id, balance) VALUES (?, ?, ?) "
-                "ON CONFLICT(account_id, piece_id) DO UPDATE SET "
-                "balance = account_epic_piece_balances.balance + excluded.balance, updated_at = CURRENT_TIMESTAMP",
-                (aid, pid, delta),
-            )
-            row = conn.execute("SELECT balance FROM account_epic_piece_balances WHERE account_id = ? AND piece_id = ?", (aid, pid)).fetchone()
-        return True, "epic_piece", max(0, int(row[0] or 0)) if row else 0
+            balance = self._credit_epic_piece_tx(conn, aid, pid, delta)
+        return True, "epic_piece", balance
 
     def add_epic_piece_for_character(
         self,
@@ -9179,8 +9460,7 @@ class CharacterRepository:
         cid, pid, delta = int(character_id), int(piece_id), int(count)
         if cid <= 0 or pid <= 0 or delta <= 0:
             return False, "invalid_epic_piece", 0
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             parent = conn.execute(
                 "SELECT account_id FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -9191,21 +9471,30 @@ class CharacterRepository:
             aid = int(parent[0] or 0)
             if aid <= 0:
                 return False, "account_missing", 0
-            conn.execute(
-                "INSERT INTO account_epic_piece_balances"
-                "(account_id, piece_id, balance) VALUES (?, ?, ?) "
+            balance = self._credit_epic_piece_tx(conn, aid, pid, delta)
+        return True, "epic_piece account_id=%d" % aid, balance
+
+    @staticmethod
+    def _credit_epic_piece_tx(conn, account_id: int, piece_id: int, count: int) -> int:
+        sql = "INSERT INTO account_epic_piece_balances(account_id, piece_id, balance) VALUES (?, ?, ?) "
+        if getattr(conn, "dialect", None) == "mysql":
+            sql += (
+                "AS incoming ON DUPLICATE KEY UPDATE "
+                "balance = account_epic_piece_balances.balance + incoming.balance, "
+                "updated_at = CURRENT_TIMESTAMP"
+            )
+        else:
+            sql += (
                 "ON CONFLICT(account_id, piece_id) DO UPDATE SET "
                 "balance = account_epic_piece_balances.balance + excluded.balance, "
-                "updated_at = CURRENT_TIMESTAMP",
-                (aid, pid, delta),
+                "updated_at = CURRENT_TIMESTAMP"
             )
-            row = conn.execute(
-                "SELECT balance FROM account_epic_piece_balances "
-                "WHERE account_id = ? AND piece_id = ?",
-                (aid, pid),
-            ).fetchone()
-            balance = max(0, int(row[0] or 0)) if row else 0
-        return True, "epic_piece account_id=%d" % aid, balance
+        conn.execute(sql, (account_id, piece_id, count))
+        row = conn.execute(
+            "SELECT balance FROM account_epic_piece_balances WHERE account_id = ? AND piece_id = ?",
+            (account_id, piece_id),
+        ).fetchone()
+        return max(0, int(row[0] or 0))
 
     def list_epic_piece_balances(self, account_id: int) -> dict[int, int]:
         self._ensure_schema()
@@ -9224,12 +9513,9 @@ class CharacterRepository:
     ) -> tuple[bool, str, dict[str, Any]]:
         """Atomically consume an Epic Book recipe and grant its equipment output.
 
-        This is a server-domain transaction, intentionally separate from the
-        unverified Epic Book wire contract.  ``BEGIN IMMEDIATE`` serializes two
-        simultaneous requests for the same account and the free-slot check runs
-        before any account balance is changed.
+        The inventory write scope serializes simultaneous requests, and the
+        free-slot check runs before any account balance is changed.
         """
-        self._ensure_schema()
         cid = int(character_id)
         output = int(output_item_id) & 0xFFFFFFFF
         piece = int(piece_id)
@@ -9237,6 +9523,8 @@ class CharacterRepository:
         required = tuple((int(item_id), int(count)) for item_id, count in materials)
         if cid <= 0 or output <= 0 or piece <= 0 or need_piece <= 0 or not required:
             return False, "invalid_epic_book_recipe", {}
+        if is_unavailable_job_reward(output):
+            return False, "unavailable_job_equipment", {}
         if any(not is_account_soul(item_id) or count <= 0 for item_id, count in required):
             return False, "epic_book_material_not_account_soul", {}
         meta = resolve_item_metadata(output)
@@ -9247,8 +9535,7 @@ class CharacterRepository:
         if slot_end < slot_start:
             slot_start, slot_end = slot_end, slot_start
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT account_id FROM characters WHERE character_id = ? AND delete_flag = 0",
                     (cid,),
@@ -9390,8 +9677,9 @@ class CharacterRepository:
             if parent is None:
                 return False, "account_missing", -1, 0
             # 防负到 0 以下
+            maximum = "GREATEST" if getattr(conn, "dialect", None) == "mysql" else "MAX"
             conn.execute(
-                f"UPDATE accounts SET {col} = MAX(0, COALESCE({col}, 0) + ?) "
+                f"UPDATE accounts SET {col} = {maximum}(0, COALESCE({col}, 0) + ?) "
                 f"WHERE account_id = ?",
                 (delta, aid),
             )
@@ -9478,11 +9766,8 @@ class CharacterRepository:
         ).fetchall()
         positive_rows = [row for row in rows if max(0, int(row[2] or 0)) > 0]
         if not positive_rows:
-            if rows:
-                conn.executemany(
-                    "DELETE FROM character_items WHERE item_uid = ?",
-                    ((int(row[0]),) for row in rows),
-                )
+            for row in rows:
+                conn.execute("DELETE FROM character_items WHERE item_uid = ?", (int(row[0]),))
             return {
                 "anchor_slot": -1,
                 "anchor_uid": 0,
@@ -9521,11 +9806,8 @@ class CharacterRepository:
             (material_total, material_total, anchor_uid),
         )
         other_uids = [int(row[0]) for row in rows if int(row[0]) != anchor_uid]
-        if other_uids:
-            conn.executemany(
-                "DELETE FROM character_items WHERE item_uid = ?",
-                ((uid,) for uid in other_uids),
-            )
+        for uid in other_uids:
+            conn.execute("DELETE FROM character_items WHERE item_uid = ?", (uid,))
         return {
             "anchor_slot": anchor_slot,
             "anchor_uid": anchor_uid,
@@ -9551,7 +9833,8 @@ class CharacterRepository:
             return False, "character_missing", empty
         try:
             with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 owner = conn.execute(
                     "SELECT 1 FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
@@ -9635,8 +9918,7 @@ class CharacterRepository:
             return False, "invalid_guild_medal_destroy_level", empty
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT account_id FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
@@ -9887,8 +10169,7 @@ class CharacterRepository:
                 return False, "destroy_reward_not_stackable", empty
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT account_id FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0", (cid,),
@@ -10326,8 +10607,7 @@ class CharacterRepository:
                 parse_forging_level,
             )
 
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT 1 FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0", (cid,),
@@ -10485,8 +10765,7 @@ class CharacterRepository:
                 parse_amplify_state,
             )
 
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT 1 FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0", (cid,),
@@ -10650,7 +10929,6 @@ class CharacterRepository:
         new_option: int,
     ) -> tuple[bool, str, dict[str, Any]]:
         """Atomically consume one adjustment box and update one list1 avatar."""
-        self._ensure_schema()
         cid = int(character_id)
         target = int(target_slot)
         target_item_id = int(expected_target_item_id) & 0xFFFFFFFF
@@ -10675,8 +10953,7 @@ class CharacterRepository:
             return False, "invalid_option", empty
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT 1 FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
@@ -10826,10 +11103,8 @@ class CharacterRepository:
                 material_count_by_slot.get(material_slot, 0) + 1
             )
 
-        self._ensure_schema()
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT 1 FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
@@ -10987,8 +11262,7 @@ class CharacterRepository:
 
         self._ensure_schema()
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT 1 FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
@@ -11096,6 +11370,9 @@ class CharacterRepository:
         out: list[dict[str, Any]] = []
         for row in rows:
             item_id = int(row[1]) & 0xFFFFFFFF
+            # Legacy unsupported equipment is retained in storage but never sent to the US inventory UI.
+            if is_unavailable_job_reward(item_id):
+                continue
             kind = str(row[5] or "")
             stack = max(0, int(row[2] or 0)) & 0xFFFFFFFF
             instance = max(0, int(row[4] or 0)) & 0xFFFFFFFF
@@ -11274,6 +11551,40 @@ class CharacterRepository:
                 changed += 1
             return changed
 
+    def read_inventory_move_slots(
+        self, character_id: int, containers: dict[int, set[int]],
+    ) -> dict[tuple[int, int], dict[str, Any]] | None:
+        """Read the committed physical slots without projecting other inventory or wallets."""
+        self._ensure_schema()
+        predicates = []
+        args = [int(character_id)]
+        for list_type, slots in sorted(containers.items()):
+            if not slots:
+                continue
+            marks = ", ".join("?" for _ in slots)
+            predicates.append(f"(list_type = ? AND slot_index IN ({marks}))")
+            args.extend((list_type, *sorted(slots)))
+        if not predicates:
+            return {}
+        with self.open(read_snapshot=True) as conn:
+            rows = conn.execute(
+                "SELECT slot_index, item_template_id, stack_count, durability, "
+                "instance_value, item_kind, seal_flag, expire_time, extra_json, "
+                "option_value, marker_16, pet_serial_or_handle, sort_lock_flag, "
+                "equipment_lock_id, list_type FROM character_items "
+                "WHERE character_id = ? AND (" + " OR ".join(predicates) + ")",
+                tuple(args),
+            ).fetchall()
+        found = {}
+        for row in rows:
+            list_type = int(row[14])
+            visible = self._inventory_rows_from_sql((row,), list_type=list_type)
+            key = (list_type, int(row[0]))
+            if not visible or key in found:
+                return None
+            found[key] = visible[0]
+        return found
+
     def list_inventory_items(
         self,
         character_id: int,
@@ -11398,6 +11709,46 @@ class CharacterRepository:
             out.append(virtual)
         out.sort(key=lambda row: int(row["slot_index"]))
         return out, list_param
+
+    def load_entry_inventory_snapshots(
+        self, character_id: int, list_types: Sequence[int], *, now_unix: int | None = None,
+    ) -> dict[int, tuple[list[dict[str, Any]], int]]:
+        """Read initial containers together after the caller initializes their capacity."""
+        cid = int(character_id)
+        main = self.INVENTORY_LIST_MAIN
+        others = tuple(dict.fromkeys(int(list_type) for list_type in list_types if list_type != main))
+        with self.inventory_transaction_scope() as conn:
+            # Main also materializes and purges expirations across all containers.
+            result = {main: self.load_main_inventory_snapshot(cid, now_unix=now_unix)}
+            if not others:
+                return result
+            placeholders = ",".join("?" for _ in others)
+            capacity_rows = conn.execute(
+                "SELECT list_type, list_param16 FROM character_container_state "
+                f"WHERE character_id = ? AND list_type IN ({placeholders})",
+                (cid, *others),
+            ).fetchall()
+            capacities = {int(row[0]): row[1] for row in capacity_rows}
+            grouped = {list_type: [] for list_type in others}
+            rows = conn.execute(
+                "SELECT slot_index, item_template_id, stack_count, durability, "
+                "instance_value, item_kind, seal_flag, expire_time, extra_json, "
+                "option_value, marker_16, pet_serial_or_handle, sort_lock_flag, "
+                "equipment_lock_id, list_type FROM character_items "
+                f"WHERE character_id = ? AND list_type IN ({placeholders}) "
+                "ORDER BY list_type, slot_index",
+                (cid, *others),
+            ).fetchall()
+            for row in rows:
+                grouped[int(row[14])].append(row)
+        defaults = {
+            self.INVENTORY_LIST_AVATAR: self.DEFAULT_AVATAR_LIST_PARAM16,
+            self.INVENTORY_LIST_PERSONAL_CARGO: self.DEFAULT_PERSONAL_CARGO_LIST_PARAM16,
+        }
+        for list_type, items in grouped.items():
+            capacity = int(capacities.get(list_type, defaults.get(list_type, 0)) or 0) & 0xFFFF
+            result[list_type] = (self._inventory_rows_from_sql(items, list_type=list_type), capacity)
+        return result
 
     def count_inventory_items_by_template(
         self,
@@ -11544,6 +11895,21 @@ class CharacterRepository:
         reserved = max(0, int(reserved_count))
         if iid <= 0 or required <= 0:
             return False, "invalid_args", []
+        if lt == self.INVENTORY_LIST_MAIN and (is_cube_fragment(iid) or is_account_soul(iid)):
+            with self.inventory_transaction_scope():
+                total = self.count_inventory_items_by_template(cid, list_type=lt, item_ids=(iid,)).get(iid, 0)
+                if total - reserved < required:
+                    return False, "insufficient_quest_items", []
+                ok, note, detail = self.consume_inventory_by_template(cid, iid, required, list_type=lt)
+                if not ok:
+                    return False, note, []
+                return True, note, [{
+                    "slot_index": detail["primary_slot"],
+                    "item_template_id": iid,
+                    "removed": detail["removed"],
+                    "remaining": detail["remaining_at_primary"],
+                    "list_type": lt,
+                }]
         with self.open() as conn:
             parent = conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
@@ -11567,9 +11933,9 @@ class CharacterRepository:
                 for row in rows
             ]
             total = sum(int(state["original"]) for state in states)
-            removable_for_current = max(0, total - reserved)
-            required_take = min(required, removable_for_current)
-            remove_left = required_take
+            if total - reserved < required:
+                return False, "insufficient_quest_items", []
+            remove_left = required
             for state in states:
                 if remove_left <= 0:
                     break
@@ -11804,6 +12170,13 @@ class CharacterRepository:
         if not 0 <= mileage_cost <= MAX_MILEAGE_POINTS or (mileage_cost and (cera_cost or total_gold_cost)):
             return False, "invalid_mileage_cost=%d" % mileage_cost, {}
 
+        from game.character import skill_styles
+        if commodity == skill_styles.COMMODITY or iid == skill_styles.VOUCHER:
+            if (commodity, iid, quantity, cera_cost, int(total_gold_cost), mileage_cost, option, expire) != (
+                    skill_styles.COMMODITY, skill_styles.VOUCHER, 1, 5800, 0, 0, 0, 0):
+                return False, "invalid_skill_style_order", {}
+            return skill_styles.checkout(self, aid, cid, cera_cost)
+
         meta = metadata if metadata is not None else resolve_item_metadata(iid)
         if int(getattr(meta, "item_id", iid) or iid) != iid:
             return False, "metadata_item_mismatch", {}
@@ -11876,12 +12249,17 @@ class CharacterRepository:
                     if not limit:
                         return purchase_count_before
                     purchase_count_after = purchase_count_before + 1
+                    if getattr(conn, "dialect", None) == "mysql":
+                        update = "AS incoming ON DUPLICATE KEY UPDATE purchase_count = incoming.purchase_count, "
+                    else:
+                        update = (
+                            "ON CONFLICT(account_id, commodity_id) DO UPDATE SET "
+                            "purchase_count = excluded.purchase_count, "
+                        )
                     conn.execute(
                         "INSERT INTO account_cerashop_purchases "
                         "(account_id, commodity_id, purchase_count) VALUES (?, ?, ?) "
-                        "ON CONFLICT(account_id, commodity_id) DO UPDATE SET "
-                        "purchase_count = excluded.purchase_count, "
-                        "updated_at = CURRENT_TIMESTAMP",
+                        + update + "updated_at = CURRENT_TIMESTAMP",
                         (aid, commodity, purchase_count_after),
                     )
                     return purchase_count_after
@@ -12256,7 +12634,7 @@ class CharacterRepository:
 
     def open_cera_package(
         self, *, seria_luck_max: int = 0,
-        seria_luck_exempt_item_ids: Sequence[int] = (),
+        seria_luck_double_only_item_ids: Sequence[int] = (),
         seria_luck_bonus_copies: int = 1, **request
     ) -> tuple[bool, str, dict[str, Any]]:
         """Seria counter and doubled grants share the container transaction.
@@ -12266,7 +12644,7 @@ class CharacterRepository:
         leaves value one; subsequent doubles are every eight successful opens.
         """
         maximum = int(seria_luck_max)
-        exempt_item_ids = frozenset(int(value) for value in seria_luck_exempt_item_ids)
+        double_only_item_ids = frozenset(int(value) for value in seria_luck_double_only_item_ids)
         if maximum == 0:
             return self._open_cera_package(**request)
         if (
@@ -12291,17 +12669,21 @@ class CharacterRepository:
                 after = 1 if luck_triggered else before + 1
                 grants = tuple(
                     replace(grant, count=int(grant.count) * (
-                        1 if grant.item_id in exempt_item_ids else multiplier
+                        min(multiplier, 2) if grant.item_id in double_only_item_ids else multiplier
                     ))
                     for grant in request["grants"]
                 )
                 result = self._open_cera_package(**dict(request, grants=grants))
                 if not result[0]:
                     raise ValueError("seria_settlement_rejected")
+                luck_upsert = (
+                    "AS incoming ON DUPLICATE KEY UPDATE luck_value = incoming.luck_value, "
+                    if getattr(conn, "dialect", None) == "mysql"
+                    else "ON CONFLICT(account_id) DO UPDATE SET luck_value = excluded.luck_value, "
+                )
                 conn.execute(
                     "INSERT INTO account_seria_luck (account_id, luck_value) VALUES (?, ?) "
-                    "ON CONFLICT(account_id) DO UPDATE SET luck_value = excluded.luck_value, "
-                    "updated_at = CURRENT_TIMESTAMP", (aid, after),
+                    + luck_upsert + "updated_at = CURRENT_TIMESTAMP", (aid, after),
                 )
                 detail = dict(result[2], seria_luck_before=before,
                               seria_luck_after=after, reward_multiplier=multiplier)
@@ -12369,8 +12751,7 @@ class CharacterRepository:
         material_item_id = int(expected_material_item_id)
         material_quantity = int(material_count)
         if material_requested and (
-            material_slot_value < 0
-            or material_slot_value > 0xFFFF
+            (material_slot is not None and not 0 <= material_slot_value <= 0xFFFF)
             or material_item_id <= 0
             or material_item_id > 0xFFFFFFFF
             or material_quantity <= 0
@@ -12417,6 +12798,8 @@ class CharacterRepository:
             expire = int(spec.expire_time)
             if item_id <= 0:
                 return False, "invalid_reward_item index=%d" % index, {}
+            if is_unavailable_job_reward(item_id):
+                return False, "unavailable_job_equipment item=%d" % item_id, {}
             if count <= 0 or count > 0xFFFFFFFF:
                 return False, "invalid_reward_count index=%d count=%d" % (
                     index,
@@ -12479,7 +12862,7 @@ class CharacterRepository:
                         )
                     ), {}
                 if enforce_reward_job_restrictions:
-                    for index, (_spec, metadata, _activation) in enumerate(
+                    for index, (spec, metadata, _activation) in enumerate(
                         normalized_grants
                     ):
                         if not metadata.is_purchase_job_allowed(character_job):
@@ -12493,6 +12876,13 @@ class CharacterRepository:
                                     list(metadata.usable_jobs),
                                     list(metadata.suitable_jobs),
                                 )
+                            ), {}
+                        if not shared_pants_skill_option_job_allowed(
+                            metadata, spec.option_value, character_job,
+                        ):
+                            return False, (
+                                "reward_avatar_skill_job_restricted index=%d item=%d job=%d option=%d"
+                                % (index, metadata.item_id, character_job, spec.option_value)
                             ), {}
 
                 # Normalize legacy per-character revive-coin rows before the
@@ -12565,6 +12955,18 @@ class CharacterRepository:
 
                 material_row: _InventoryGrantRowPlan | None = None
                 if material_requested:
+                    if material_slot is None:
+                        material_match = conn.execute(
+                            "SELECT slot_index FROM character_items WHERE character_id=? "
+                            "AND list_type=0 AND item_template_id=? AND slot_index<>? "
+                            "AND item_kind='stackable' AND stack_count>=? "
+                            "AND (expire_time=0 OR expire_time>?) AND sort_lock_flag=0 "
+                            "AND equipment_lock_id=0 ORDER BY slot_index LIMIT 1",
+                            (cid, material_item_id, slot, material_quantity, activation_now),
+                        ).fetchone()
+                        if material_match is None:
+                            return False, "required_exchange_material_missing", {}
+                        material_slot_value = int(material_match[0])
                     material_row = occupied[self.INVENTORY_LIST_MAIN].get(
                         material_slot_value
                     )
@@ -12749,21 +13151,9 @@ class CharacterRepository:
                             if state is not None
                             else int(default_value)
                         )
-                        # Capacity rewards are a confirmed local product rule:
-                        # any valid PVF expansion action consumes the reward and
-                        # converges its container directly to the safe full tier.
-                        # The PVF action parameters remain in the classification
-                        # and diagnostic detail, but never create an unsafe
-                        # intermediate client state.
                         delta = int(activation.delta_per_item) * quantity
-                        after_value = int(maximum_value)
-                        conn.execute(
-                            "INSERT INTO character_container_state "
-                            "(character_id, list_type, list_param16) VALUES (?, ?, ?) "
-                            "ON CONFLICT(character_id, list_type) DO UPDATE SET "
-                            "list_param16 = excluded.list_param16",
-                            (cid, target_list_type, after_value),
-                        )
+                        after_value = max(before_value, min(int(maximum_value), before_value + delta))
+                        self._write_container_param_tx(conn, cid, target_list_type, after_value)
                         if target_list_type == self.INVENTORY_LIST_AVATAR:
                             avatar_param16 = after_value
                             avatar_slot_end = (
@@ -12787,7 +13177,6 @@ class CharacterRepository:
                                 "before": before_value,
                                 "after": after_value,
                                 "delta_requested": delta,
-                                "fixed_full": True,
                             }
                         )
                         continue
@@ -12803,8 +13192,9 @@ class CharacterRepository:
                             (aid,),
                         ).fetchone()
                         before_value = max(0, int(state[0] or 0)) if state else 0
-                        ok_cargo, cargo_note, after_value = (
-                            self._ensure_account_cargo_state_tx(conn, aid)
+                        ok_cargo, cargo_note, after_value = self._ensure_account_cargo_state_tx(
+                            conn, aid, selection_key=min(self.MAX_ACCOUNT_CARGO_SELECTION_KEY,
+                                                         before_value + quantity * 8),
                         )
                         if not ok_cargo:
                             return False, "account_safe_activation=%s" % cargo_note, {}
@@ -13034,7 +13424,7 @@ class CharacterRepository:
                         "reward_slot_plan_count_mismatch grants=%d details=%d"
                         % (len(normalized_grants), len(grant_details))
                     )
-                for grant_index, ((spec, _metadata, _activation), grant_detail) in enumerate(
+                for grant_index, ((spec, metadata, _activation), grant_detail) in enumerate(
                     zip(normalized_grants, grant_details)
                 ):
                     slots = tuple(int(value) for value in grant_detail.get("slots", ()))
@@ -13050,6 +13440,16 @@ class CharacterRepository:
                         raise RuntimeError(
                             "invalid_reward_slot_plan index=%d item=%d slots=%s"
                             % (grant_index, int(spec.item_id), list(slots))
+                        )
+                    if (
+                        metadata.is_equipment
+                        and not metadata.is_avatar
+                        and grant_detail.get("list_type") == self.INVENTORY_LIST_MAIN
+                    ):
+                        equipment = (occupied[self.INVENTORY_LIST_MAIN][slot] for slot in slots)
+                        grant_detail["equipment_instances"] = tuple(
+                            (row.slot_index, row.instance_value, row.durability, row.seal_flag)
+                            for row in equipment
                         )
                 primary_reward_slot = (
                     0
@@ -13232,6 +13632,8 @@ class CharacterRepository:
         rewards: Sequence[InventoryGrantSpec],
         equipment_transform: tuple[int, int] | None = None,
         recipe_source_slot: int | None = None,
+        limited_cube_target: tuple[int, int, bool] | None = None,
+        expected_account_id: int | None = None,
     ) -> tuple[bool, str, dict[str, Any]]:
         """Atomically settle one PVF ``[recipe]`` compound request.
 
@@ -13239,7 +13641,7 @@ class CharacterRepository:
         boot-warmed PVF index. This method owns the mutable part only: it
         validates every material balance, simulates all merges and free slots,
         then commits the material, wallet, virtual-account-material, and reward
-        mutations in one ``BEGIN IMMEDIATE`` transaction.  A PVF design recipe
+        mutations in one transaction. A PVF design recipe
         may provide ``equipment_transform=(source_id, output_id)``; that path
         retargets one source equipment row in place, so all instance columns
         keep their exact values.
@@ -13252,6 +13654,16 @@ class CharacterRepository:
         source_slot = None if recipe_source_slot is None else int(recipe_source_slot)
         if source_slot is not None and not 0 <= source_slot <= 0xFFFF:
             return False, "invalid_recipe_source_slot", {}
+        if limited_cube_target is not None:
+            target_slot, target_id, accepts_expired = limited_cube_target
+            if (
+                expected_account_id is None
+                or source_slot is None
+                or not 0 <= target_slot < 0xFFFF
+                or target_slot == source_slot
+                or target_id == recipe_id
+            ):
+                return False, "invalid_limited_cube_target", {}
 
         def _aggregate_costs(
             values: Sequence[tuple[int, int]],
@@ -13285,7 +13697,7 @@ class CharacterRepository:
         except ValueError as exc:
             return False, str(exc), {}
 
-        consume_design = equipment_transform is not None
+        consume_design = equipment_transform is not None or limited_cube_target is not None
         if consume_design and recipe_id not in dict(normalized_materials):
             # Upgrade designs are consumed with their materials. Some PVF recipes
             # already list the design explicitly, so do not charge it twice.
@@ -13304,7 +13716,7 @@ class CharacterRepository:
             if (
                 transform_source_id <= 0
                 or transform_output_id <= 0
-                or transform_source_id == transform_output_id
+                or (transform_source_id == transform_output_id and limited_cube_target is None)
             ):
                 return False, "invalid_equipment_transform", {}
 
@@ -13351,6 +13763,8 @@ class CharacterRepository:
             normalized_rewards.append((item_id, reward_counts[item_id], metadata))
 
         transform_output_metadata: ItemMetadata | None = None
+        if limited_cube_target is not None and dict(normalized_materials).get(target_id) != 1:
+            return False, "limited_cube_target_cost_must_be_one", {}
         if equipment_transform is not None:
             material_counts = dict(normalized_materials)
             if int(material_counts.get(transform_source_id, 0)) != 1:
@@ -13376,8 +13790,7 @@ class CharacterRepository:
                 return False, "equipment_transform_requires_main_equipment", {}
 
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 owner = conn.execute(
                     "SELECT account_id FROM characters "
                     "WHERE character_id = ? AND delete_flag = 0",
@@ -13388,10 +13801,12 @@ class CharacterRepository:
                 aid = int(owner[0] or 0)
                 if aid <= 0:
                     raise _CompoundTransactionReject("account_missing")
+                if expected_account_id is not None and aid != expected_account_id:
+                    raise _CompoundTransactionReject("account_mismatch")
 
                 if source_slot is not None:
                     source_row = conn.execute(
-                        "SELECT item_template_id, item_kind, stack_count "
+                        "SELECT item_template_id, item_kind, stack_count, expire_time "
                         "FROM character_items WHERE character_id = ? "
                         "AND list_type = ? AND slot_index = ? LIMIT 1",
                         (cid, self.INVENTORY_LIST_MAIN, source_slot),
@@ -13413,6 +13828,27 @@ class CharacterRepository:
                                 int(source_row[0]) & 0xFFFFFFFF,
                             )
                         )
+
+                if limited_cube_target is not None:
+                    now = int(time.time())
+                    if 0 < int(source_row[3] or 0) <= now:
+                        raise _CompoundTransactionReject("limited_cube_ticket_expired")
+                    target_row = conn.execute(
+                        "SELECT item_template_id, item_kind, stack_count, expire_time, "
+                        "equipment_lock_id FROM character_items WHERE character_id = ? "
+                        "AND list_type = ? AND slot_index = ?",
+                        (cid, self.INVENTORY_LIST_MAIN, target_slot),
+                    ).fetchone()
+                    target_kind = "equipment" if equipment_transform is not None else "stackable"
+                    if (
+                        target_row is None
+                        or int(target_row[0] or 0) != target_id
+                        or str(target_row[1] or "") != target_kind
+                        or int(target_row[2] or 0) < 1
+                        or int(target_row[4] or 0) != 0
+                        or (not accepts_expired and 0 < int(target_row[3] or 0) <= now)
+                    ):
+                        raise _CompoundTransactionReject("limited_cube_target_changed")
 
                 wallet_before = self._currency_wallet_tx(conn, cid)
                 wallet = {
@@ -13489,12 +13925,13 @@ class CharacterRepository:
                 if equipment_transform is not None:
                     transform_candidates = [
                         plan
-                        for _slot, plan in sorted(
+                        for slot, plan in sorted(
                             occupied[self.INVENTORY_LIST_MAIN].items()
                         )
                         if plan.item_id == transform_source_id
                         and plan.item_kind == "equipment"
                         and plan.stack_count == 1
+                        and (limited_cube_target is None or slot == target_slot)
                     ]
                     if not transform_candidates:
                         raise _CompoundTransactionReject(
@@ -13703,10 +14140,16 @@ class CharacterRepository:
 
                     source_rows = [
                         plan
-                        for _slot, plan in sorted(
+                        for slot, plan in sorted(
                             occupied[self.INVENTORY_LIST_MAIN].items()
                         )
-                        if plan.item_id == item_id and plan.stack_count > 0
+                        if plan.item_id == item_id
+                        and plan.stack_count > 0
+                        and (
+                            limited_cube_target is None
+                            or item_id != target_id
+                            or slot == target_slot
+                        )
                     ]
                     if consume_design and item_id == recipe_id:
                         source_rows = [plan for plan in source_rows if plan.item_kind == "stackable"]
@@ -13743,6 +14186,10 @@ class CharacterRepository:
                         )
                     transform_plan.item_id = transform_output_id
                     transform_plan.item_kind = transform_output_metadata.db_item_kind()
+                    if limited_cube_target is not None and 0 < transform_plan.expire_time <= now:
+                        # The rule allowed an expired source. Its replacement must
+                        # remain visible when the next inventory snapshot purges it.
+                        transform_plan.expire_time = resolve_item_expire_time(transform_output_metadata, now_unix=now)
 
                 consumed_updates: list[dict[str, int]] = []
                 for list_type, slot_index in sorted(consumed_slots):
@@ -13868,6 +14315,12 @@ class CharacterRepository:
                         & 0xFFFF
                     )
                     marker = -1 if is_equipment and not is_pet else 0
+                    # A newly drawn bead takes its own PVF lifetime.
+                    # Leave the legacy recipe reward path unchanged.
+                    reward_expire_time = (
+                        resolve_item_expire_time(metadata)
+                        if limited_cube_target is not None else 0
+                    )
                     allows_merge = bool(metadata.allows_stack_merge) and not is_equipment
                     stack_limit = int(
                         getattr(metadata, "effective_stack_limit", 1) or 0
@@ -13912,7 +14365,7 @@ class CharacterRepository:
                                 or current.durability != durability
                                 or current.seal_flag != 0
                                 or current.option_value != 0
-                                or current.expire_time != 0
+                                or current.expire_time != reward_expire_time
                                 or current.marker_16 != marker
                             ):
                                 continue
@@ -14000,7 +14453,7 @@ class CharacterRepository:
                             durability=durability,
                             seal_flag=0,
                             option_value=0,
-                            expire_time=0,
+                            expire_time=reward_expire_time,
                             marker_16=marker,
                             pet_serial_or_handle=pet_serial,
                             extra_json=(
@@ -14059,12 +14512,13 @@ class CharacterRepository:
                     if existing is transform_plan:
                         cursor = conn.execute(
                             "UPDATE character_items SET item_template_id = ?, "
-                            "item_kind = ?, updated_at = CURRENT_TIMESTAMP "
+                            "item_kind = ?, expire_time = ?, updated_at = CURRENT_TIMESTAMP "
                             "WHERE item_uid = ? AND character_id = ? "
                             "AND list_type = ? AND item_template_id = ?",
                             (
                                 int(transform_output_id),
                                 str(existing.item_kind),
+                                int(existing.expire_time),
                                 int(existing.item_uid),
                                 cid,
                                 self.INVENTORY_LIST_MAIN,
@@ -14143,11 +14597,16 @@ class CharacterRepository:
                         "UPDATE accounts SET %s = ? WHERE account_id = ?" % column,
                         (int(final_count), aid),
                     )
+                soul_upsert = (
+                    "VALUES (?, ?, ?) AS incoming ON DUPLICATE KEY UPDATE "
+                    "balance = incoming.balance, updated_at = CURRENT_TIMESTAMP"
+                    if getattr(conn, "dialect", None) == "mysql" else
+                    "VALUES (?, ?, ?) ON CONFLICT(account_id, item_id) DO UPDATE SET "
+                    "balance = excluded.balance, updated_at = CURRENT_TIMESTAMP"
+                )
                 for item_id, final_count in soul_values.items():
                     conn.execute(
-                        "INSERT INTO account_soul_balances(account_id, item_id, balance) "
-                        "VALUES (?, ?, ?) ON CONFLICT(account_id, item_id) DO UPDATE SET "
-                        "balance = excluded.balance, updated_at = CURRENT_TIMESTAMP",
+                        "INSERT INTO account_soul_balances(account_id, item_id, balance) " + soul_upsert,
                         (aid, int(item_id), int(final_count)),
                     )
 
@@ -14253,6 +14712,19 @@ class CharacterRepository:
         )
         return ok, note, slot
 
+    def grant_adventure_material_pickup(
+        self, character_id: int, item_id: int, count: int,
+    ) -> tuple[bool, str, int]:
+        from game.quest.adventure_season1 import record_material_pickup
+
+        with self.inventory_transaction_scope() as conn:
+            ok, note, slot, delivered = self._grant_inventory_item(character_id, item_id, count)
+            if ok and delivered:
+                aid = self.get_account_id_for_character(character_id)
+                if aid is not None:
+                    record_material_pickup(conn, aid, item_id, delivered)
+        return ok, note, slot
+
     def grant_mail_inventory_item(
         self,
         character_id: int,
@@ -14305,6 +14777,8 @@ class CharacterRepository:
         requested = remaining = max(0, int(count))
         if iid <= 0 or remaining <= 0:
             return True, "noop", -1, 0
+        if is_unavailable_job_reward(iid):
+            return False, "unavailable_job_equipment", -1, 0
 
         # 账号级小晶体：固定槽 354..359，不写 character_items
         if is_cube_fragment(iid) and (list_type is None or int(list_type) == 0):
@@ -14770,19 +15244,22 @@ class CharacterRepository:
             ).fetchone()
             if parent is None:
                 return False, "character_missing", None
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            conflict = ("AS incoming ON DUPLICATE KEY UPDATE" if mysql else
+                        "ON CONFLICT(character_id, category, book_index) DO UPDATE SET")
+            values = "incoming" if mysql else "excluded"
             conn.execute(
                 "INSERT INTO character_titlebook_items ("
                 "character_id, category, book_index, item_id, value, attr, durability, "
                 "seal_flag, enchant_index, enchant_upgrade_count, amplify_type, amplify_value, "
                 "source_quest_id, updated_at"
                 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(character_id, category, book_index) DO UPDATE SET "
-                "item_id=excluded.item_id, value=excluded.value, attr=excluded.attr, "
-                "durability=excluded.durability, seal_flag=excluded.seal_flag, "
-                "enchant_index=excluded.enchant_index, "
-                "enchant_upgrade_count=excluded.enchant_upgrade_count, "
-                "amplify_type=excluded.amplify_type, amplify_value=excluded.amplify_value, "
-                "source_quest_id=excluded.source_quest_id, updated_at=CURRENT_TIMESTAMP",
+                f"{conflict} "
+                f"item_id={values}.item_id, value={values}.value, attr={values}.attr, "
+                f"durability={values}.durability, seal_flag={values}.seal_flag, "
+                f"enchant_index={values}.enchant_index, enchant_upgrade_count={values}.enchant_upgrade_count, "
+                f"amplify_type={values}.amplify_type, amplify_value={values}.amplify_value, "
+                f"source_quest_id={values}.source_quest_id, updated_at=CURRENT_TIMESTAMP",
                 (
                     cid,
                     cat,
@@ -15195,16 +15672,7 @@ class CharacterRepository:
                         result,
                     )
 
-            conn.execute(
-                "INSERT INTO character_titlebook_items ("
-                "character_id, category, book_index, item_id, value, attr, durability, "
-                "seal_flag, enchant_index, enchant_upgrade_count, amplify_type, amplify_value, "
-                "source_quest_id, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(character_id, category, book_index) DO UPDATE SET "
-                "item_id=excluded.item_id, value=excluded.value, updated_at=CURRENT_TIMESTAMP",
-                (cid, cat, idx, iid, iid),
-            )
+            self._return_fixed_title_projection(conn, cid, cat, idx, iid)
             conn.execute(
                 "DELETE FROM character_equipped_entries "
                 "WHERE character_id = ? AND slot = ?",
@@ -15249,22 +15717,28 @@ class CharacterRepository:
                     idx,
                     exist_id,
                 )
-        conn.execute(
-            "INSERT INTO character_titlebook_items ("
-            "character_id, category, book_index, item_id, value, attr, durability, "
-            "seal_flag, enchant_index, enchant_upgrade_count, amplify_type, amplify_value, "
-            "source_quest_id, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, CURRENT_TIMESTAMP) "
-            "ON CONFLICT(character_id, category, book_index) DO UPDATE SET "
-            "item_id=excluded.item_id, value=excluded.value, updated_at=CURRENT_TIMESTAMP",
-            (cid, cat, idx, iid, iid),
-        )
+        self._return_fixed_title_projection(conn, cid, cat, idx, iid)
         conn.execute(
             "DELETE FROM character_equipped_entries "
             "WHERE character_id = ? AND slot = ?",
             (cid, wear),
         )
         return True, "title_to_book cat=%s idx=%s item=%s" % (cat, idx, iid)
+
+    @staticmethod
+    def _return_fixed_title_projection(conn: Any, cid: int, category: int, index: int, item_id: int) -> None:
+        mysql = getattr(conn, "dialect", None) == "mysql"
+        conflict = ("AS incoming ON DUPLICATE KEY UPDATE" if mysql else
+                    "ON CONFLICT(character_id, category, book_index) DO UPDATE SET")
+        values = "incoming" if mysql else "excluded"
+        conn.execute(
+            "INSERT INTO character_titlebook_items "
+            "(character_id, category, book_index, item_id, value, attr, durability, seal_flag, enchant_index, "
+            "enchant_upgrade_count, amplify_type, amplify_value, source_quest_id, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, CURRENT_TIMESTAMP) "
+            f"{conflict} item_id={values}.item_id, value={values}.value, updated_at=CURRENT_TIMESTAMP",
+            (cid, category, index, item_id, item_id),
+        )
 
     def grant_quest_items(
         self,
@@ -15478,13 +15952,28 @@ class CharacterRepository:
         character_id: int | None = None,
         *,
         list_type: int = 0,
+        once_per_character: bool = False,
     ) -> tuple[int, str]:
-        """Fill PVF default durability for equipment rows currently stored as 0."""
+        """Backfill the legacy bag default once before real zero durability is tracked."""
         self._ensure_schema()
         lt = int(list_type)
         fixed = 0
         notes: list[str] = []
-        with self.open() as conn:
+        with self.inventory_transaction_scope() as conn:
+            migrate_character = bool(once_per_character and character_id is not None and lt == 0)
+            if migrate_character:
+                if conn.execute(
+                    "SELECT 1 FROM characters WHERE character_id=? AND delete_flag=0",
+                    (int(character_id),),
+                ).fetchone() is None:
+                    return 0, "character_missing"
+                self._ensure_character_init_flags_schema(conn)
+                migrated = conn.execute(
+                    "SELECT bag_durability_legacy_backfilled FROM character_init_flags WHERE character_id=?",
+                    (int(character_id),),
+                ).fetchone()
+                if migrated and migrated[0]:
+                    return 0, "legacy_durability_already_backfilled"
             params: list[Any] = [lt]
             where = (
                 "list_type = ? AND item_template_id > 0 AND slot_index > 0 "
@@ -15515,6 +16004,13 @@ class CharacterRepository:
                 notes.append(
                     f"cid={cid} slot={int(slot)} item={int(iid)} dura=0->{int(dura)}"
                 )
+            if migrate_character:
+                insert = "INSERT INTO character_init_flags(character_id,bag_durability_legacy_backfilled) VALUES (?,1) "
+                if getattr(conn, "dialect", None) == "mysql":
+                    update = "ON DUPLICATE KEY UPDATE bag_durability_legacy_backfilled=1"
+                else:
+                    update = "ON CONFLICT(character_id) DO UPDATE SET bag_durability_legacy_backfilled=1"
+                conn.execute(insert + update, (int(character_id),))
         return fixed, (";".join(notes) if notes else "no_fixes")
 
     def repair_equipment_instance_values(
@@ -15674,14 +16170,12 @@ class CharacterRepository:
         expected_item_id: int = 0,
     ) -> tuple[bool, str, dict[str, Any]]:
         """Atomically replace one PVF creature egg with its output creature."""
-        self._ensure_schema()
         cid = int(character_id)
         lt = int(list_type)
         slot = int(slot_index)
         if lt != 7 or not 0 <= slot <= SLOT_RANGE_PET_CREATURE[1]:
             return False, "pet_hatch_slot_invalid", {}
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             source = conn.execute(
                 "SELECT item_uid, item_template_id, stack_count, expire_time, "
                 "seal_flag, option_value, pet_serial_or_handle, marker_16, extra_json "
@@ -15730,6 +16224,16 @@ class CharacterRepository:
                 "equipped_changed": equipped_changed,
             }
 
+    @staticmethod
+    def _hatched_pet_output(item_id: int) -> int:
+        source_id = item_id & 0xFFFFFFFF
+        meta = resolve_item_metadata(source_id)
+        output_id = int(getattr(meta, "output_index", 0) or 0) & 0xFFFFFFFF
+        if not getattr(meta, "is_creature", False) or not output_id or output_id == source_id:
+            return 0
+        output_meta = resolve_item_metadata(output_id)
+        return output_id if getattr(output_meta, "is_creature", False) else 0
+
     def repair_hatched_pet_eggs(self, character_id: int) -> tuple[int, str]:
         """Repair legacy rows that persisted a creature egg as worn equipment."""
         self._ensure_schema()
@@ -15737,7 +16241,8 @@ class CharacterRepository:
         fixed = 0
         notes: list[str] = []
         with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             equipped = conn.execute(
                 "SELECT item_id, expire_time, marker_16, extra_json FROM character_equipped_entries "
                 "WHERE character_id = ? AND slot = 26 LIMIT 1",
@@ -15745,10 +16250,8 @@ class CharacterRepository:
             ).fetchone()
             if equipped is not None:
                 source_id = int(equipped[0]) & 0xFFFFFFFF
-                meta = resolve_item_metadata(source_id)
-                output_id = int(getattr(meta, "output_index", 0) or 0) & 0xFFFFFFFF
-                output_meta = resolve_item_metadata(output_id) if output_id > 0 else None
-                if bool(getattr(meta, "is_creature", False)) and output_id > 0 and output_id != source_id and output_meta is not None and bool(getattr(output_meta, "is_creature", False)):
+                output_id = self._hatched_pet_output(source_id)
+                if output_id:
                     handle = max(0, int(equipped[2] or 0)) & 0xFFFFFFFF or self._next_pet_serial_tx(conn, cid)
                     self._insert_creature_state_tx(conn, cid, handle)
                     raw = _userinfo_equipment_raw_entry(26, output_id, int(equipped[1] or 0))
@@ -15776,28 +16279,35 @@ class CharacterRepository:
         self._ensure_schema()
         cid = int(character_id)
         now = int(time.time()) if now_unix is None else max(0, int(now_unix))
+        owned_appearance = owned_appearance_sql("e.character_id", "e.clear_avatar_id")
         with self.open() as conn:
             self._purge_expired_items_tx(conn, cid, now)
             rows = conn.execute(
                 "SELECT slot, item_id, expire_time, equipment_lock_id, extra_json, "
-                "option_value, marker_16, clear_avatar_id "
-                "FROM character_equipped_entries "
+                "option_value, marker_16, "
+                f"CASE WHEN clear_avatar_id <> 0 AND {owned_appearance} "
+                "THEN clear_avatar_id ELSE 0 END AS clear_avatar_id, durability "
+                "FROM character_equipped_entries e "
                 "WHERE character_id = ? "
                 "ORDER BY slot",
-                (cid,),
+                (now, now, cid),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
+            item_id = int(row[1]) & 0xFFFFFFFF
+            if is_unavailable_job_reward(item_id):
+                continue
             out.append(
                 {
                     "slot": int(row[0]) & 0xFF,
-                    "item_id": int(row[1]) & 0xFFFFFFFF,
+                    "item_id": item_id,
                     "expire_time": int(row[2] or 0) & 0xFFFFFFFF,
                     "equipment_lock_id": int(row[3] or 0) & 0xFF,
                     "extra_json": row[4] if len(row) > 4 else None,
                     "option_value": int(row[5] or 0) & 0xFF,
                     "marker_16": int(row[6] or 0) & 0xFFFFFFFF,
                     "clear_avatar_id": int(row[7] or 0) & 0xFFFFFFFF,
+                    "durability": int(row[8]) if row[8] is not None else None,
                 }
             )
         return out
@@ -15862,13 +16372,20 @@ class CharacterRepository:
                 (cid,),
             ).fetchone() is None:
                 raise ValueError("character_missing")
+            if getattr(conn, "dialect", None) == "mysql":
+                update = (
+                    "AS incoming ON DUPLICATE KEY UPDATE "
+                    "name = incoming.name, items_json = incoming.items_json, updated_at = CURRENT_TIMESTAMP"
+                )
+            else:
+                update = (
+                    "ON CONFLICT(character_id, loadout_index) DO UPDATE SET "
+                    "name = excluded.name, items_json = excluded.items_json, updated_at = CURRENT_TIMESTAMP"
+                )
             conn.execute(
                 "INSERT INTO character_loadouts "
                 "(character_id, loadout_index, name, items_json, updated_at) "
-                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(character_id, loadout_index) DO UPDATE SET "
-                "name = excluded.name, items_json = excluded.items_json, "
-                "updated_at = CURRENT_TIMESTAMP",
+                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) " + update,
                 (cid, index, str(name), encoded),
             )
         return self.list_character_loadouts(cid)
@@ -15891,6 +16408,7 @@ class CharacterRepository:
         """
         self._ensure_schema()
         cid = int(character_id)
+        self.repair_zero_durability_equipment(cid, once_per_character=True)
         result: dict[str, Any] = {
             "character_id": cid,
             "changed": False,
@@ -15935,6 +16453,7 @@ class CharacterRepository:
             ) and int(slot) in meta.compatible_equipment_slots()
 
         def _clone_appearance_id(
+            conn: Any,
             source_meta: ItemMetadata,
             old: Mapping[str, Any] | None,
             wear_slot: int,
@@ -15943,17 +16462,17 @@ class CharacterRepository:
             if (
                 not bool(getattr(source_meta, "is_clone_avatar", False))
                 or int(wear_slot) == AURA_SKIN_EQUIP_SLOT
-                or old is None
             ):
                 return 0
+            old = old or {}
             old_id = _item_id(old.get("item_id"))
-            old_meta = resolve_item_metadata(old_id)
+            old_meta = resolve_item_metadata(old_id) if old_id else None
             candidate = (
                 _item_id(old.get("clear_avatar_id"))
                 if bool(getattr(old_meta, "is_clone_avatar", False))
                 else old_id
             )
-            if candidate <= 0:
+            if not appearance_is_owned(conn, cid, candidate, now):
                 return 0
             visual_meta = resolve_item_metadata(candidate)
             visual_slot = visual_meta.equipment_slot()
@@ -15993,9 +16512,11 @@ class CharacterRepository:
         def _row_dict(row: Any) -> dict[str, Any]:
             return {str(key): row[key] for key in row.keys()}
 
+        class LoadoutRejected(Exception):
+            pass
+
         try:
-            with self.open() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self.inventory_transaction_scope() as conn:
                 if conn.execute(
                     "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
                     (cid,),
@@ -16009,7 +16530,7 @@ class CharacterRepository:
                     "COALESCE(title_source, 0) AS title_source, "
                     "COALESCE(title_category, -1) AS title_category, "
                     "COALESCE(title_book_index, -1) AS title_book_index, "
-                    "extra_json, option_value, marker_16, clear_avatar_id "
+                    "extra_json, option_value, marker_16, clear_avatar_id, durability "
                     "FROM character_equipped_entries WHERE character_id = ?",
                     (cid,),
                 ).fetchall()
@@ -16234,7 +16755,7 @@ class CharacterRepository:
                     meta = resolve_item_metadata(old_id)
                     expire_time = _int_or_zero(old.get("expire_time")) & 0xFFFFFFFF
                     option_value = _int_or_zero(old.get("option_value")) & 0xFF
-                    extra_json = _normalize_extra(old.get("extra_json"))
+                    extra_json = _normalize_extra(preserve_appearance(old.get("extra_json"), old.get("clear_avatar_id")))
                     if lt == self.INVENTORY_LIST_AVATAR:
                         if not bool(getattr(meta, "is_avatar", False)):
                             return False, "return_avatar_item_mismatch item=%s" % old_id
@@ -16328,7 +16849,7 @@ class CharacterRepository:
                                 old_id,
                                 old_meta.db_item_kind(),
                                 EQUIP_TOP_QUALITY_SEED,
-                                max(0, int(getattr(old_meta, "durability", 0) or 0)) & 0xFFFF,
+                                current_equipment_durability(old.get("durability"), old_meta.durability),
                                 option_value,
                                 expire_time,
                                 _int_or_zero(old.get("marker_16")) & 0xFFFFFFFF,
@@ -16395,8 +16916,7 @@ class CharacterRepository:
                             continue
                         ok_remove, remove_note = _remove_worn(old, slot)
                         if not ok_remove:
-                            conn.rollback()
-                            return False, remove_note, result
+                            raise LoadoutRejected(remove_note)
                         changed_slots.add(slot)
                         result["changed"] = True
                         continue
@@ -16409,8 +16929,7 @@ class CharacterRepository:
                         if old is not None:
                             ok_remove, remove_note = _remove_worn(old, slot)
                             if not ok_remove:
-                                conn.rollback()
-                                return False, remove_note, result
+                                raise LoadoutRejected(remove_note)
                             changed_slots.add(slot)
                             result["changed"] = True
                         continue
@@ -16419,8 +16938,7 @@ class CharacterRepository:
                     source_slot = int(source.get("slot_index", -1))
                     source_uid = int(source.get("item_uid", 0) or 0)
                     if source_uid <= 0 or source_lt < 0 or source_slot < 0:
-                        conn.rollback()
-                        return False, "source_identity_missing key=%s" % key, result
+                        raise LoadoutRejected("source_identity_missing key=%s" % key)
                     if old is not None:
                         bound, _cat, _idx = self.resolve_titlebook_binding(
                             _item_id(old.get("item_id")),
@@ -16429,11 +16947,10 @@ class CharacterRepository:
                             title_book_index=_int_or_zero(old.get("title_book_index")),
                         )
                         if not bound and not _can_store_old(old, source_lt, source_slot):
-                            conn.rollback()
-                            return False, "swap_slot_mismatch key=%s slot=%s" % (
+                            raise LoadoutRejected("swap_slot_mismatch key=%s slot=%s" % (
                                 key,
                                 source_slot,
-                            ), result
+                            ))
 
                     conn.execute(
                         "DELETE FROM character_items WHERE item_uid = ?",
@@ -16457,8 +16974,7 @@ class CharacterRepository:
                                 book_index=book_index,
                             )
                             if not ok_remove:
-                                conn.rollback()
-                                return False, remove_note, result
+                                raise LoadoutRejected(remove_note)
                         else:
                             old_meta = resolve_item_metadata(_item_id(old.get("item_id")))
                             old_kind = old_meta.db_item_kind()
@@ -16481,12 +16997,12 @@ class CharacterRepository:
                                     _item_id(old.get("item_id")),
                                     old_kind,
                                     0 if bool(old_meta.is_creature) else EQUIP_TOP_QUALITY_SEED,
-                                    max(0, int(old_meta.durability or 0)) & 0xFFFF,
+                                    current_equipment_durability(old.get("durability"), old_meta.durability),
                                     _int_or_zero(old.get("option_value")) & 0xFF,
                                     _int_or_zero(old.get("expire_time")) & 0xFFFFFFFF,
                                     old_marker,
                                     old_pet_handle,
-                                    _normalize_extra(old.get("extra_json")),
+                                    _normalize_extra(preserve_appearance(old.get("extra_json"), old.get("clear_avatar_id"))),
                                 ),
                             )
                             conn.execute(
@@ -16498,6 +17014,7 @@ class CharacterRepository:
                     source_expire = _int_or_zero(source.get("expire_time")) & 0xFFFFFFFF
                     source_marker = _int_or_zero(source.get("marker_16")) & 0xFFFFFFFF
                     source_clear_avatar_id = _clone_appearance_id(
+                        conn,
                         source_meta,
                         old,
                         slot,
@@ -16511,8 +17028,8 @@ class CharacterRepository:
                         "INSERT INTO character_equipped_entries "
                         "(character_id, slot, item_id, expire_time, equipment_lock_id, raw_entry, "
                         "title_source, title_category, title_book_index, extra_json, "
-                        "option_value, marker_16, clear_avatar_id) "
-                        "VALUES (?, ?, ?, ?, 0, ?, ?, -1, -1, ?, ?, ?, ?)",
+                        "option_value, marker_16, clear_avatar_id, durability) "
+                        "VALUES (?, ?, ?, ?, 0, ?, ?, -1, -1, ?, ?, ?, ?, ?)",
                         (
                             cid,
                             slot,
@@ -16522,10 +17039,11 @@ class CharacterRepository:
                                 _userinfo_equipment_raw_entry(slot, iid, source_expire)
                             ),
                             TITLE_SOURCE_BAG if slot == TITLE_EQUIP_SLOT else TITLE_SOURCE_NONE,
-                            _normalize_extra(source.get("extra_json")),
+                            _normalize_extra(preserve_appearance(source.get("extra_json"), source_clear_avatar_id)),
                             _int_or_zero(source.get("option_value")) & 0xFF,
                             source_marker,
                             source_clear_avatar_id,
+                            source.get("durability"),
                         ),
                     )
                     changed_slots.add(slot)
@@ -16537,6 +17055,8 @@ class CharacterRepository:
                 result["missing_slots"] = missing_slots
                 result["applied"] = applied
                 result["returned_items"] = returned_items
+        except LoadoutRejected as exc:
+            return False, str(exc), result
         except sqlite3.IntegrityError as exc:
             return False, "loadout_integrity:%s" % exc, result
         except (TypeError, ValueError, KeyError) as exc:
@@ -16634,13 +17154,11 @@ class CharacterRepository:
         now_unix: int | None = None,
     ) -> tuple[int, list[dict[str, int]]]:
         """Return the selected font and permanent character ownership."""
-        self._ensure_schema()
         cid = int(character_id)
         _ = now_unix
         if cid <= 0:
             return 0, []
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             if conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? "
                 "AND delete_flag = 0",
@@ -16679,8 +17197,7 @@ class CharacterRepository:
         expiration_value: int,
         now_unix: int | None = None,
     ) -> tuple[bool, str, dict[str, int]]:
-        """Consume one PVF font item and add or extend its ownership atomically."""
-        self._ensure_schema()
+        """Consume one PVF font item and unlock permanent ownership atomically."""
         cid = int(character_id)
         lt = int(list_type) & 0xFF
         slot = int(slot_index)
@@ -16705,8 +17222,7 @@ class CharacterRepository:
             or not 0 < target_font <= 0xFFFF
         ):
             return False, "invalid_damage_font_request", detail
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             if conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? "
                 "AND delete_flag = 0",
@@ -16756,9 +17272,7 @@ class CharacterRepository:
                 )
             conn.execute(
                 "INSERT INTO character_damage_fonts "
-                "(character_id, font_id, expire_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(character_id, font_id) DO UPDATE SET "
-                "expire_at = excluded.expire_at, updated_at = CURRENT_TIMESTAMP",
+                "(character_id, font_id, expire_at) VALUES (?, ?, ?)",
                 (cid, target_font, expire_at),
             )
             detail.update(
@@ -16778,16 +17292,14 @@ class CharacterRepository:
         *,
         now_unix: int | None = None,
     ) -> tuple[bool, str, dict[str, int]]:
-        """Persist the built-in default or one owned, unexpired damage font."""
-        self._ensure_schema()
+        """Persist the built-in default or one permanently owned damage font."""
         cid = int(character_id)
         target = int(font_id)
         _ = now_unix
         detail = {"font_id": max(0, target), "previous_font_id": 0}
         if cid <= 0 or not 0 <= target <= 0xFFFF:
             return False, "invalid_damage_font_id", detail
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             if conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? "
                 "AND delete_flag = 0",
@@ -16809,14 +17321,12 @@ class CharacterRepository:
                 (cid, target),
             ).fetchone() is None:
                 return False, "damage_font_not_owned", detail
-            conn.execute(
-                "INSERT INTO character_damage_font_state "
-                "(character_id, selected_font_id) VALUES (?, ?) "
-                "ON CONFLICT(character_id) DO UPDATE SET "
-                "selected_font_id = excluded.selected_font_id, "
-                "updated_at = CURRENT_TIMESTAMP",
-                (cid, target),
-            )
+            sql = "INSERT INTO character_damage_font_state (character_id, selected_font_id) VALUES (?, ?)"
+            if getattr(conn, "dialect", None) == "mysql":
+                sql += " AS incoming ON DUPLICATE KEY UPDATE selected_font_id = incoming.selected_font_id"
+            else:
+                sql += " ON CONFLICT(character_id) DO UPDATE SET selected_font_id = excluded.selected_font_id"
+            conn.execute(sql + ", updated_at = CURRENT_TIMESTAMP", (cid, target))
         return True, "damage_font_selected", detail
 
     def consume_stackable_at(
@@ -16937,7 +17447,7 @@ class CharacterRepository:
                     """,
                     position_values + (cid,),
                 )
-                if cur.rowcount <= 0:
+                if not self._position_update_matched(conn, cid, cur.rowcount):
                     return False, "position_missing", detail
 
             remaining = original - want
@@ -16989,8 +17499,7 @@ class CharacterRepository:
         if lt == self.INVENTORY_LIST_MAIN and slot in (0, 1):
             return False, "wallet_slot_forbidden", detail
 
-        with self.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.inventory_transaction_scope() as conn:
             character = conn.execute(
                 "SELECT bonus_sp, bonus_tp FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -17036,15 +17545,6 @@ class CharacterRepository:
                 return False, "skill_points_missing", detail
 
             remaining = original - 1
-            if remaining <= 0:
-                conn.execute("DELETE FROM character_items WHERE item_uid = ?", (uid,))
-            else:
-                conn.execute(
-                    "UPDATE character_items SET stack_count = ?, instance_value = ?, "
-                    "updated_at = CURRENT_TIMESTAMP WHERE item_uid = ?",
-                    (remaining, remaining, uid),
-                )
-
             old_bonus_sp = max(0, int(character[0] or 0))
             old_bonus_tp = max(0, int(character[1] or 0))
             old_total_sp = max(0, int(ledger[0] or 0))
@@ -17063,6 +17563,14 @@ class CharacterRepository:
             )):
                 return False, "skill_points_overflow", detail
 
+            if remaining <= 0:
+                conn.execute("DELETE FROM character_items WHERE item_uid = ?", (uid,))
+            else:
+                conn.execute(
+                    "UPDATE character_items SET stack_count = ?, instance_value = ?, "
+                    "updated_at = CURRENT_TIMESTAMP WHERE item_uid = ?",
+                    (remaining, remaining, uid),
+                )
             conn.execute(
                 "UPDATE characters SET bonus_sp = ?, bonus_tp = ?, "
                 "updated_at = CURRENT_TIMESTAMP WHERE character_id = ?",
@@ -17096,6 +17604,7 @@ class CharacterRepository:
         slot_index: int,
         count: int,
         reject_locked: bool = False,
+        expected_item_uid: int | None = None,
     ) -> tuple[bool, str, dict[str, int]]:
         """从背包指定格扣减/删除道具（丢弃）。
 
@@ -17129,7 +17638,7 @@ class CharacterRepository:
             return False, "wallet_slot_forbidden", empty
 
         with self.open() as conn:
-            if reject_locked:
+            if (reject_locked or expected_item_uid is not None) and not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             parent = conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
@@ -17148,6 +17657,8 @@ class CharacterRepository:
             if row is None:
                 return False, "slot_empty", empty
             uid = int(row[0])
+            if expected_item_uid is not None and uid != expected_item_uid:
+                return False, "slot_item_changed", empty
             item_id = int(row[1]) & 0xFFFFFFFF
             kind = str(row[2] or "")
             cur = max(0, int(row[3] or 0))
@@ -17189,6 +17700,7 @@ class CharacterRepository:
             take = min(want, cur)
             remain = cur - take
             detail = {
+                "item_uid": uid,
                 "item_template_id": item_id,
                 "removed": take,
                 "remaining": max(0, remain),
@@ -17277,6 +17789,7 @@ class CharacterRepository:
         expire_time: int,
         requested_count: int,
         stack_limit: int,
+        touched_slots: list[int] | None = None,
     ) -> tuple[int, int]:
         """Merge a Main stack into every compatible stack in a cargo table.
 
@@ -17369,6 +17882,8 @@ class CharacterRepository:
                 )
             if first_slot < 0:
                 first_slot = int(row[1])
+            if touched_slots is not None:
+                touched_slots.append(int(row[1]))
             merged += room
             remaining -= room
         return int(merged), int(first_slot)
@@ -17537,6 +18052,7 @@ class CharacterRepository:
                         and bool(meta_src.allows_stack_merge)
                         and '"monster_card_upgrade"' not in str(src.get("extra_json") or "")
                     ):
+                        touched_slots = []
                         merged_count, merged_slot = (
                             self._merge_stack_into_cross_container_tx(
                                 conn,
@@ -17548,6 +18064,7 @@ class CharacterRepository:
                                 expire_time=int(src.get("expire_time") or 0),
                                 requested_count=move_n,
                                 stack_limit=int(meta_src.effective_stack_limit),
+                                touched_slots=touched_slots,
                             )
                         )
                         remaining_to_place = move_n - merged_count
@@ -17582,6 +18099,8 @@ class CharacterRepository:
                                 result["destination_slot"] = int(dst_slot) & 0xFFFF
                             else:
                                 result["destination_slot"] = int(merged_slot) & 0xFFFF
+                            if len(touched_slots) > 1 or remaining_to_place > 0:
+                                result["cargo_multi_slot_refresh"] = 1
                             _apply_move_value()
                             result["move_value32"] = int(move_n)
                             return (
@@ -18584,6 +19103,17 @@ class CharacterRepository:
         #   src=空快捷槽 dst=背包占用槽 iv=0
         # 语义 = 把 dst 整格移入 src（见 S4A12 MOVE(empty-src)）。
         if src_lt == 0 and dst_lt == 0:
+            if src_slot == dst_slot and SLOT_RANGE_QUICK[0] <= src_slot <= SLOT_RANGE_AVATAR_EMBLEM[1]:
+                rows = self.read_inventory_move_slots(cid, {0: {src_slot}})
+                item = rows.get((0, src_slot)) if rows is not None else None
+                if rows is None or item is not None and item["expire_time"]:
+                    item = self.get_inventory_item_at(cid, list_type=0, slot_index=src_slot)
+                if item is None:
+                    return False, "src_empty", result
+                if want_id > 0 and int(item["item_template_id"]) != want_id:
+                    return False, "src_mismatch", result
+                result.update(item_id=int(item["item_template_id"]), move_value32=int(item["stack_count"] or 1))
+                return True, "bag_noop same_slot", result
             src = self.get_inventory_item_at(cid, list_type=0, slot_index=src_slot)
             dst = self.get_inventory_item_at(cid, list_type=0, slot_index=dst_slot)
             if src is None:
@@ -18657,9 +19187,7 @@ class CharacterRepository:
                 )
 
             try:
-                with self.open() as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-
+                with self.inventory_transaction_scope() as conn:
                     def _guild_at(slot: int) -> sqlite3.Row | None:
                         return conn.execute(
                             "SELECT item_uid, item_template_id, stack_count "
@@ -18770,8 +19298,7 @@ class CharacterRepository:
 
             if want_id == 0:
                 try:
-                    with self.open() as conn:
-                        conn.execute("BEGIN IMMEDIATE")
+                    with self.inventory_transaction_scope() as conn:
                         worn = conn.execute(
                             "SELECT item_id, expire_time, equipment_lock_id, extra_json, "
                             "option_value, marker_16 "
@@ -18846,8 +19373,7 @@ class CharacterRepository:
 
             swapped_old_id = 0
             try:
-                with self.open() as conn:
-                    conn.execute("BEGIN IMMEDIATE")
+                with self.inventory_transaction_scope() as conn:
                     live_src = conn.execute(
                         "SELECT item_uid, item_template_id, expire_time, durability, "
                         "equipment_lock_id, extra_json, option_value, marker_16 "
@@ -18945,8 +19471,7 @@ class CharacterRepository:
             if not SLOT_RANGE_GUILD_MEDAL[0] <= dst_slot <= SLOT_RANGE_GUILD_MEDAL[1]:
                 return False, "guild_medal_dst_slot_out_of_range slot=%s" % dst_slot, result
             try:
-                with self.open() as conn:
-                    conn.execute("BEGIN IMMEDIATE")
+                with self.inventory_transaction_scope() as conn:
                     worn = conn.execute(
                         "SELECT item_id, expire_time, equipment_lock_id, extra_json, "
                         "option_value, marker_16 "
@@ -19687,7 +20212,7 @@ class CharacterRepository:
                             equipment_lock_id=int(worn[2] or 0),
                             option_value=int(worn[3] or 0),
                             marker_16=int(worn[4] or 0),
-                            extra_json=worn[5],
+                            extra_json=preserve_appearance(worn[5], worn[6]),
                         )
                         conn.execute(
                             "DELETE FROM character_equipped_entries "
@@ -19782,6 +20307,8 @@ class CharacterRepository:
                             candidate,
                             wear_slot=wear_slot,
                         )
+                        if not appearance_is_owned(conn, cid, new_clear_avatar_id, int(time.time())):
+                            new_clear_avatar_id = 0
 
                     conn.execute(
                         "DELETE FROM character_items WHERE item_uid = ?",
@@ -19796,7 +20323,7 @@ class CharacterRepository:
                             equipment_lock_id=int(worn[2] or 0),
                             option_value=int(worn[3] or 0),
                             marker_16=int(worn[4] or 0),
-                            extra_json=worn[5],
+                            extra_json=preserve_appearance(worn[5], worn[6]),
                         )
                         conn.execute(
                             "DELETE FROM character_equipped_entries "
@@ -19823,7 +20350,7 @@ class CharacterRepository:
                             expire_time,
                             int(src.get("equipment_lock_id", 0) or 0) & 0xFF,
                             sqlite3.Binary(raw_blob),
-                            _normalize_extra_json(src.get("extra_json")),
+                            _normalize_extra_json(preserve_appearance(src.get("extra_json"), new_clear_avatar_id)),
                             int(src.get("option_value", 0) or 0) & 0xFF,
                             int(src.get("marker_16", 0) or 0) & 0xFFFF,
                             int(new_clear_avatar_id) & 0xFFFFFFFF,
@@ -19879,7 +20406,7 @@ class CharacterRepository:
                         equipment_lock_id=int(worn[2] or 0),
                         option_value=int(worn[3] or 0),
                         marker_16=int(worn[4] or 0),
-                        extra_json=worn[5],
+                        extra_json=preserve_appearance(worn[5], worn[6]),
                     )
                     conn.execute(
                         "DELETE FROM character_equipped_entries "
@@ -20125,6 +20652,7 @@ class CharacterRepository:
         # Stage3 right-click unequip wire:
         #   src=Main free bag slot, dst=Equipment wear slot, SourceInstanceValue=0
         if src_lt == 0 and dst_lt == 3:
+            self.repair_zero_durability_equipment(cid, once_per_character=True)
             wear_slot = int(dst_slot)
 
             # ---- Unequip: SourceInstanceValue == 0 ----
@@ -20139,7 +20667,7 @@ class CharacterRepository:
                     worn = conn.execute(
                         "SELECT item_id, expire_time, equipment_lock_id, "
                         "COALESCE(title_source, 0), COALESCE(title_category, -1), "
-                        "COALESCE(title_book_index, -1), extra_json, option_value, marker_16 "
+                        "COALESCE(title_book_index, -1), extra_json, option_value, marker_16, durability "
                         "FROM character_equipped_entries "
                         "WHERE character_id = ? AND slot = ?",
                         (cid, int(wear_slot)),
@@ -20198,6 +20726,7 @@ class CharacterRepository:
                         extra_json=worn_extra,
                         option_value=int(worn[7] or 0),
                         marker_16=int(worn[8] or 0),
+                        durability=worn[9],
                     )
                     if not ok_ins:
                         return False, ins_note, result
@@ -20291,7 +20820,7 @@ class CharacterRepository:
                 worn = conn.execute(
                     "SELECT item_id, expire_time, equipment_lock_id, raw_entry, "
                     "COALESCE(title_source, 0), COALESCE(title_category, -1), "
-                    "COALESCE(title_book_index, -1), extra_json, option_value, marker_16 "
+                    "COALESCE(title_book_index, -1), extra_json, option_value, marker_16, durability "
                     "FROM character_equipped_entries "
                     "WHERE character_id = ? AND slot = ?",
                     (cid, int(wear_slot)),
@@ -20337,6 +20866,7 @@ class CharacterRepository:
                             extra_json=worn_extra,
                             option_value=int(worn[8] or 0),
                             marker_16=int(worn[9] or 0),
+                            durability=worn[10],
                             allow_quickslot_equipment=True,
                         )
                         if not ok_ins:
@@ -20360,8 +20890,8 @@ class CharacterRepository:
                     "INSERT INTO character_equipped_entries "
                     "(character_id, slot, item_id, expire_time, equipment_lock_id, raw_entry, "
                     "title_source, title_category, title_book_index, extra_json, "
-                    "option_value, marker_16) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, -1, -1, ?, ?, ?)",
+                    "option_value, marker_16, durability) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, -1, -1, ?, ?, ?, ?)",
                     (
                         cid,
                         int(wear_slot),
@@ -20373,6 +20903,7 @@ class CharacterRepository:
                         src_extra,
                         int(src.get("option_value", 0) or 0) & 0xFF,
                         int(src.get("marker_16", 0) or 0) & 0xFFFFFFFF,
+                        int(src["durability"]),
                     ),
                 )
             result["item_id"] = item_id
@@ -20404,11 +20935,12 @@ class CharacterRepository:
 
         # Unequip (drag): Equipment(3) wear slot -> Main(0) bag slot
         if src_lt == 3 and dst_lt == 0:
+            self.repair_zero_durability_equipment(cid, once_per_character=True)
             with self.open() as conn:
                 worn = conn.execute(
                     "SELECT item_id, expire_time, equipment_lock_id, "
                     "COALESCE(title_source, 0), COALESCE(title_category, -1), "
-                    "COALESCE(title_book_index, -1), extra_json, option_value, marker_16 "
+                    "COALESCE(title_book_index, -1), extra_json, option_value, marker_16, durability "
                     "FROM character_equipped_entries "
                     "WHERE character_id = ? AND slot = ?",
                     (cid, int(src_slot)),
@@ -20464,6 +20996,7 @@ class CharacterRepository:
                     extra_json=worn_extra,
                     option_value=int(worn[7] or 0),
                     marker_16=int(worn[8] or 0),
+                    durability=worn[9],
                 )
                 if not ok_ins:
                     return False, ins_note, result
@@ -20486,16 +21019,30 @@ class CharacterRepository:
                 and dst_lt == self.INVENTORY_LIST_PERSONAL_CARGO
             )
         ):
-            return self._try_move_main_or_personal_cargo(
-                cid,
-                src_lt=src_lt,
-                src_slot=src_slot,
-                want_id=want_id,
-                count=count,
-                dst_lt=dst_lt,
-                dst_slot=dst_slot,
-                result=result,
-            )
+            integrity_errors = (sqlite3.IntegrityError,)
+            if self.mysql_backend is not None:
+                from pymysql import IntegrityError as MySQLIntegrityError
+
+                integrity_errors += (MySQLIntegrityError,)
+            try:
+                with self.inventory_transaction_scope():
+                    ok, note, detail = self._try_move_main_or_personal_cargo(
+                        cid,
+                        src_lt=src_lt,
+                        src_slot=src_slot,
+                        want_id=want_id,
+                        count=count,
+                        dst_lt=dst_lt,
+                        dst_slot=dst_slot,
+                        result=result,
+                    )
+                    if not ok:
+                        raise _CompoundTransactionReject(note, detail)
+            except _CompoundTransactionReject as exc:
+                return False, exc.reason, exc.detail
+            except integrity_errors as exc:
+                return False, f"cargo_integrity:{type(exc).__name__}", result
+            return True, note, detail
 
         # Main(0) <-> AccountCargo(12) / 账号金库内整理（账户级，全角色共享）
         if (
@@ -20506,20 +21053,27 @@ class CharacterRepository:
                 and dst_lt == self.INVENTORY_LIST_ACCOUNT_CARGO
             )
         ):
-            aid = self.get_account_id_for_character(cid)
-            if aid is None or int(aid) <= 0:
-                return False, "account_missing", result
-            return self._try_move_main_or_account_cargo(
-                cid,
-                int(aid),
-                src_lt=src_lt,
-                src_slot=src_slot,
-                want_id=want_id,
-                count=count,
-                dst_lt=dst_lt,
-                dst_slot=dst_slot,
-                result=result,
-            )
+            try:
+                with self.inventory_transaction_scope():
+                    aid = self.get_account_id_for_character(cid)
+                    if aid is None or int(aid) <= 0:
+                        return False, "account_missing", result
+                    ok, note, detail = self._try_move_main_or_account_cargo(
+                        cid,
+                        int(aid),
+                        src_lt=src_lt,
+                        src_slot=src_slot,
+                        want_id=want_id,
+                        count=count,
+                        dst_lt=dst_lt,
+                        dst_slot=dst_slot,
+                        result=result,
+                    )
+                    if not ok:
+                        raise _CompoundTransactionReject(note, detail)
+            except _CompoundTransactionReject as exc:
+                return False, exc.reason, exc.detail
+            return True, note, detail
 
         # 骑士盾牌栏 list31/32（Stage3 live；S4 为 33/34 勿混用）
         try:
@@ -20529,17 +21083,25 @@ class CharacterRepository:
         if ks is not None and (
             ks.is_shield_list_type(src_lt) or ks.is_shield_list_type(dst_lt)
         ):
-            return self._try_move_knight_shield(
-                cid,
-                src_lt=src_lt,
-                src_slot=src_slot,
-                want_id=want_id,
-                count=count,
-                dst_lt=dst_lt,
-                dst_slot=dst_slot,
-                job=int(job),
-                result=result,
-            )
+            database_errors = (sqlite3.Error,)
+            if self._mysql_backend is not None:
+                from pymysql import MySQLError
+                database_errors += (MySQLError,)
+            try:
+                with self.inventory_transaction_scope():
+                    return self._try_move_knight_shield(
+                        cid,
+                        src_lt=src_lt,
+                        src_slot=src_slot,
+                        want_id=want_id,
+                        count=count,
+                        dst_lt=dst_lt,
+                        dst_slot=dst_slot,
+                        job=int(job),
+                        result=result,
+                    )
+            except database_errors as exc:
+                return False, "knight_shield_storage_error:%s" % type(exc).__name__, {}
 
         return False, f"unsupported_move src_lt={src_lt} dst_lt={dst_lt}", result
 
@@ -20947,13 +21509,12 @@ class CharacterRepository:
                 )
             seen.add(iid)
 
-        old = list(self.load_knight_shield_deck(cid))
-        old_main = int(old[0] or 0)
         new_main = int(values[0] or 0)
-        self.save_knight_shield_deck(cid, values)
-        main_touched = old_main != new_main
-        if main_touched:
-            with self.open() as conn:
+        with self.inventory_transaction_scope() as conn:
+            old_main = self.load_knight_shield_deck(cid)[0]
+            self.save_knight_shield_deck(cid, values)
+            main_touched = old_main != new_main
+            if main_touched:
                 self._sync_support_weapon_from_main_shield(
                     conn, character_id=cid, main_item_id=new_main
                 )
@@ -20991,14 +21552,18 @@ class CharacterRepository:
         normalized_equipped_entries = _normalize_equipped_entries(equipped_entries)
         self.ensure_account(account_id)
         with self.open() as conn:
+            mysql = self._mysql_backend is not None
+            if mysql and character_id is None:
+                character_id = int(conn.execute("SELECT COALESCE(MAX(character_id),0)+1 FROM character_history_ids").fetchone()[0])
+            id_value = "?" if mysql else "COALESCE(?, (SELECT COALESCE(MAX(character_id),0)+1 FROM character_history_ids))"
             cursor = conn.execute(
-                """
+                f"""
                 INSERT INTO characters
                     (character_id, account_id, name, name_bytes, job, grow_type, level,
                      exp, expertise_exp, gold, coin,
                      town_id, area_id, pos_x, pos_y, direction, area_state, appearance_blob, delete_flag)
                 VALUES
-                    (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0,
+                    ({id_value}, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0,
                      1, 0, 474, 234, 5, 3, ?, 0)
                 """,
                 (
@@ -21018,6 +21583,7 @@ class CharacterRepository:
                 ),
             )
             new_id = int(character_id or cursor.lastrowid)
+            conn.execute("INSERT INTO character_skill_styles(character_id,ledger_ready) VALUES(?,1)", (new_id,))
             conn.execute("INSERT INTO character_wallets(character_id,gold) VALUES(?,0)", (new_id,))
             self._ensure_account_content_block_defaults_tx(conn, account_id)
             self._replace_equipped_entries_tx(conn, new_id, normalized_equipped_entries)
@@ -21045,9 +21611,10 @@ class CharacterRepository:
                 pass
             # Include slots already claimed by entries and enumerate fallbacks for
             # existing characters without entries by reusing character_id order index.
+            name_type = "BINARY" if mysql else "BLOB"
             rows_existing = conn.execute(
-                """
-                SELECT character_id, CAST(name AS BLOB) AS name_blob, name_bytes
+                f"""
+                SELECT character_id, CAST(name AS {name_type}) AS name_blob, name_bytes
                 FROM characters
                 WHERE account_id = ? AND delete_flag = 0 AND character_id != ?
                 ORDER BY character_id
@@ -21137,9 +21704,10 @@ class CharacterRepository:
         的 CCC 而删失败。
         """
         account_id = int(account_id)
+        name_type = "BINARY" if getattr(conn, "dialect", None) == "mysql" else "BLOB"
         rows = conn.execute(
-            """
-            SELECT character_id, CAST(name AS BLOB) AS name_blob, name_bytes,
+            f"""
+            SELECT character_id, CAST(name AS {name_type}) AS name_blob, name_bytes,
                    job, grow_type, level
             FROM characters
             WHERE account_id = ? AND delete_flag = 0
@@ -21235,9 +21803,15 @@ class CharacterRepository:
         """
         from game.quest.weekly_attendance import migrate_reward_ledger
 
+        from game.character.deletion_history import check_assets, migrate_history
+
         cid = int(character_id)
+        if self._mysql_backend is None:
+            migrate_history(self.db_path)
         with self.inventory_transaction_scope() as conn:
-            migrate_reward_ledger(conn)
+            check_assets(conn, cid)
+            if self._mysql_backend is None:
+                migrate_reward_ledger(conn)
             # 先手动清理未声明级联的子表。
             for table in self._NON_CASCADE_CHILD_TABLES:
                 try:
@@ -21246,9 +21820,10 @@ class CharacterRepository:
                     # 某些可选子表在旧库里可能不存在,忽略。
                     pass
             # 删除主行,其余 CASCADE 子表随之清理。
+            name_type = "BINARY" if self._mysql_backend is not None else "BLOB"
             name_row = conn.execute(
-                """
-                SELECT account_id, CAST(name AS BLOB) AS name_blob, name_bytes
+                f"""
+                SELECT account_id, CAST(name AS {name_type}) AS name_blob, name_bytes
                 FROM characters
                 WHERE character_id = ?
                 """,
@@ -21299,10 +21874,26 @@ class CharacterRepository:
         data = bytes(blob or b"")
         with self.open() as conn:
             self._ensure_account_settings_schema(conn)
-            conn.execute(
-                "INSERT INTO account_settings (account_id, main_game_option, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(account_id) DO UPDATE SET main_game_option = excluded.main_game_option, updated_at = CURRENT_TIMESTAMP",
-                (account_id, sqlite3.Binary(data)),
-            )
+            self._save_main_game_option_tx(conn, account_id, data)
+
+    @staticmethod
+    def _save_main_game_option_tx(conn: Any, account_id: int, data: bytes) -> None:
+        current = conn.execute(
+            "SELECT main_game_option FROM account_settings WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        if current is not None and current[0] is not None and bytes(current[0]) == data:
+            return
+        conflict = (
+            "AS incoming ON DUPLICATE KEY UPDATE main_game_option=incoming.main_game_option"
+            if getattr(conn, "dialect", None) == "mysql" else
+            "ON CONFLICT(account_id) DO UPDATE SET main_game_option=excluded.main_game_option"
+        )
+        conn.execute(
+            "INSERT INTO account_settings (account_id, main_game_option, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+            + conflict + ", updated_at=CURRENT_TIMESTAMP",
+            (account_id, sqlite3.Binary(data)),
+        )
 
     def save_main_game_option_and_character_visibility(
         self,
@@ -21321,7 +21912,8 @@ class CharacterRepository:
         clear_mask = int(visibility_clear_mask) & 0xFF
         with self.open() as conn:
             self._ensure_account_settings_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             old_bits: int | None = None
             new_bits: int | None = None
             if character_id > 0:
@@ -21338,16 +21930,8 @@ class CharacterRepository:
                 old_bits = int(row["visibility_bits"] or 0) & 0xFF
                 new_bits = ((old_bits | set_mask) & ~clear_mask) & 0xFF
 
-            conn.execute(
-                "INSERT INTO account_settings "
-                "(account_id, main_game_option, updated_at) "
-                "VALUES (?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(account_id) DO UPDATE SET "
-                "main_game_option = excluded.main_game_option, "
-                "updated_at = CURRENT_TIMESTAMP",
-                (account_id, sqlite3.Binary(data)),
-            )
-            if character_id > 0 and old_bits is not None and new_bits is not None:
+            self._save_main_game_option_tx(conn, account_id, data)
+            if new_bits is not None and new_bits != old_bits:
                 conn.execute(
                     "UPDATE characters SET visibility_bits = ?, "
                     "updated_at = CURRENT_TIMESTAMP "
@@ -21359,6 +21943,8 @@ class CharacterRepository:
     @staticmethod
     def _ensure_initialization_contract_schema(conn: sqlite3.Connection) -> None:
         """Persist only fully validated new-character contract versions."""
+        if getattr(conn, "dialect", None) == "mysql":
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS character_initialization_contracts (
@@ -21410,6 +21996,24 @@ class CharacterRepository:
             ),
         )
 
+    def list_alive_initialization_contract_versions(self) -> list[tuple[int, int]]:
+        """Read live role IDs and their completed initialization version in one query."""
+        self._ensure_schema()
+        if self._mysql_backend is not None:
+            from mysql_dbapi import statement_scope
+
+            connection = statement_scope(self._mysql_backend.session())
+        else:
+            connection = self.open()
+        with connection as conn:
+            rows = conn.execute(
+                "SELECT c.character_id, COALESCE(i.contract_version, 0) "
+                "FROM characters AS c LEFT JOIN character_initialization_contracts AS i "
+                "ON i.character_id = c.character_id WHERE c.delete_flag = 0 "
+                "ORDER BY c.character_id"
+            ).fetchall()
+        return [(int(row[0]), max(0, int(row[1] or 0))) for row in rows]
+
     def get_initialization_contract_version(self, character_id: int) -> int:
         self._ensure_schema()
         cid = int(character_id or 0)
@@ -21443,17 +22047,25 @@ class CharacterRepository:
             ).fetchone()
             if parent is None:
                 return False
-            conn.execute(
-                "INSERT INTO character_initialization_contracts "
-                "(character_id, contract_version, completed_at) "
-                "VALUES (?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(character_id) DO UPDATE SET "
-                "contract_version = excluded.contract_version, "
-                "completed_at = CURRENT_TIMESTAMP "
-                "WHERE excluded.contract_version > "
-                "character_initialization_contracts.contract_version",
-                (cid, version),
-            )
+            if getattr(conn, "dialect", None) == "mysql":
+                conn.execute(
+                    "INSERT INTO character_initialization_contracts (character_id,contract_version,completed_at) "
+                    "VALUES (?, ?, CURRENT_TIMESTAMP) AS applied ON DUPLICATE KEY UPDATE "
+                    "completed_at=IF(applied.contract_version>character_initialization_contracts.contract_version, "
+                    "CURRENT_TIMESTAMP, character_initialization_contracts.completed_at), "
+                    "contract_version=GREATEST(character_initialization_contracts.contract_version,applied.contract_version)",
+                    (cid, version),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO character_initialization_contracts "
+                    "(character_id, contract_version, completed_at) "
+                    "VALUES (?, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(character_id) DO UPDATE SET "
+                    "contract_version = excluded.contract_version, completed_at = CURRENT_TIMESTAMP "
+                    "WHERE excluded.contract_version > character_initialization_contracts.contract_version",
+                    (cid, version),
+                )
         return self.get_initialization_contract_version(cid) >= version
 
     def get_character_option_blob(self, character_id: int) -> bytes | None:
@@ -21487,11 +22099,14 @@ class CharacterRepository:
             return False
         with self.open() as conn:
             self._ensure_character_init_flags_schema(conn)
+            save_options = (
+                "AS incoming ON DUPLICATE KEY UPDATE character_option_blob = incoming.character_option_blob"
+                if getattr(conn, "dialect", None) == "mysql"
+                else "ON CONFLICT(character_id) DO UPDATE SET character_option_blob = excluded.character_option_blob"
+            )
             conn.execute(
                 "INSERT INTO character_init_flags (character_id, character_option_blob) "
-                "VALUES (?, ?) "
-                "ON CONFLICT(character_id) DO UPDATE SET "
-                "character_option_blob = excluded.character_option_blob",
+                "VALUES (?, ?) " + save_options,
                 (cid, sqlite3.Binary(data)),
             )
         return True
@@ -21499,6 +22114,8 @@ class CharacterRepository:
     @staticmethod
     def _ensure_hotkey_schema(conn: sqlite3.Connection) -> None:
         """Legacy character hotkeys plus account-scoped hotkey profiles."""
+        if getattr(conn, "dialect", None) == "mysql":
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS character_hotkey_slots (
@@ -21561,6 +22178,8 @@ class CharacterRepository:
 
     def _ensure_hotkey_text_schema(self, conn: sqlite3.Connection) -> None:
         """Ensure the legacy Stage3 per-character text table exists."""
+        if getattr(conn, "dialect", None) == "mysql":
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS character_hotkey_text (
@@ -21589,10 +22208,11 @@ class CharacterRepository:
                 break
         with self.open() as conn:
             conn.execute("DELETE FROM character_wish_items WHERE character_id = ?", (cid,))
-            conn.executemany(
-                "INSERT INTO character_wish_items (character_id, slot_index, item_id) VALUES (?, ?, ?)",
-                [(cid, slot, item_id) for slot, item_id in enumerate(normalized)],
-            )
+            for slot, item_id in enumerate(normalized):
+                conn.execute(
+                    "INSERT INTO character_wish_items (character_id, slot_index, item_id) VALUES (?, ?, ?)",
+                    (cid, slot, item_id),
+                )
         return tuple(normalized)
 
     def get_wish_item_ids(self, character_id: int) -> tuple[int, ...]:
@@ -21617,11 +22237,14 @@ class CharacterRepository:
         with self.open() as conn:
             self._ensure_hotkey_schema(conn)
             self._ensure_hotkey_text_schema(conn)
+            conflict = (
+                "AS incoming ON DUPLICATE KEY UPDATE text_core=incoming.text_core"
+                if getattr(conn, "dialect", None) == "mysql" else
+                "ON CONFLICT(character_id) DO UPDATE SET text_core=excluded.text_core"
+            )
             conn.execute(
                 "INSERT INTO character_hotkey_text (character_id, text_core) "
-                "VALUES (?, ?) "
-                "ON CONFLICT(character_id) DO UPDATE SET "
-                "text_core = excluded.text_core",
+                "VALUES (?, ?) " + conflict,
                 (cid, sqlite3.Binary(data)),
             )
         return True
@@ -21757,21 +22380,15 @@ class CharacterRepository:
         text_column = "creator_hotkey_text" if profile else "hotkey_text"
         with self.open() as conn:
             self._ensure_account_settings_schema(conn)
+            mysql = getattr(conn, "dialect", None) == "mysql"
+            conflict = "AS incoming ON DUPLICATE KEY UPDATE" if mysql else "ON CONFLICT(account_id) DO UPDATE SET"
+            values = "incoming" if mysql else "excluded"
             conn.execute(
                 "INSERT INTO account_settings "
-                "(account_id, %s, %s, updated_at) "
+                f"(account_id, {slot_column}, {text_column}, updated_at) "
                 "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(account_id) DO UPDATE SET "
-                "%s = excluded.%s, %s = excluded.%s, "
-                "updated_at = CURRENT_TIMESTAMP"
-                % (
-                    slot_column,
-                    text_column,
-                    slot_column,
-                    slot_column,
-                    text_column,
-                    text_column,
-                ),
+                f"{conflict} {slot_column}={values}.{slot_column}, {text_column}={values}.{text_column}, "
+                "updated_at = CURRENT_TIMESTAMP",
                 (
                     aid,
                     sqlite3.Binary(slots_data),
@@ -21850,14 +22467,15 @@ class CharacterRepository:
         01EC 重置不删本表；进房/skillinfo 按 skill_id 挂回。
         """
         self._ensure_schema()
-        cid = int(character_id or 0)
+        cid = self._skill_character_id(character_id or 0)
         if cid <= 0:
             return {}
         out: dict[int, bytes] = {}
         with self.open() as conn:
-            self._ensure_skill_command_store(conn)
+            if not self.is_pvp_skill_profile:
+                self._ensure_skill_command_store(conn)
             rows = conn.execute(
-                "SELECT skill_id, command_bytes FROM character_skill_commands "
+                f"SELECT skill_id, command_bytes FROM {self.skill_commands} "
                 "WHERE character_id = ?",
                 (cid,),
             ).fetchall()
@@ -21891,7 +22509,7 @@ class CharacterRepository:
         page 仅影响镜像 UPDATE 过滤；独立库不按 page 分。
         """
         self._ensure_schema()
-        cid = int(character_id or 0)
+        cid = self._skill_character_id(character_id or 0)
         sid = int(skill_id or 0) & 0xFFFF
         if cid <= 0 or sid <= 0:
             return 0
@@ -21901,39 +22519,39 @@ class CharacterRepository:
         extra = sqlite3.Binary(data) if data else None
         affected = 0
         with self.open() as conn:
+            mysql = getattr(conn, "dialect", None) == "mysql"
             if data:
+                conflict = (
+                    "AS incoming ON DUPLICATE KEY UPDATE command_bytes = incoming.command_bytes"
+                    if mysql else
+                    "ON CONFLICT(character_id, skill_id) DO UPDATE SET command_bytes = excluded.command_bytes"
+                )
                 conn.execute(
-                    "INSERT INTO character_skill_commands "
+                    f"INSERT INTO {self.skill_commands} "
                     "(character_id, skill_id, command_bytes, updated_at) "
-                    "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
-                    "ON CONFLICT(character_id, skill_id) DO UPDATE SET "
-                    "command_bytes = excluded.command_bytes, "
-                    "updated_at = CURRENT_TIMESTAMP",
+                    "VALUES (?, ?, ?, CURRENT_TIMESTAMP) " + conflict + ", updated_at = CURRENT_TIMESTAMP",
                     (cid, sid, sqlite3.Binary(data)),
                 )
                 affected += 1
             else:
                 cur_del = conn.execute(
-                    "DELETE FROM character_skill_commands "
+                    f"DELETE FROM {self.skill_commands} "
                     "WHERE character_id = ? AND skill_id = ?",
                     (cid, sid),
                 )
                 affected += int(cur_del.rowcount or 0)
             # 镜像到已学技能行（可能 0 行：技能尚未学 / 刚被 01EC 清掉）
-            if page is None:
-                cur = conn.execute(
-                    "UPDATE character_skills SET extra_values = ? "
-                    "WHERE character_id = ? AND skill_id = ?",
-                    (extra, cid, sid),
-                )
-            else:
+            where = "WHERE character_id = ? AND skill_id = ?"
+            params = (cid, sid)
+            if page is not None:
                 page_i = 1 if int(page) == 1 else 0
-                cur = conn.execute(
-                    "UPDATE character_skills SET extra_values = ? "
-                    "WHERE character_id = ? AND page_index = ? AND skill_id = ?",
-                    (extra, cid, page_i, sid),
-                )
-            affected += int(cur.rowcount or 0)
+                where += " AND page_index = ?"
+                params += (page_i,)
+            cur = conn.execute(f"UPDATE {self.skill_rows} SET extra_values = ? {where}", (extra, *params))
+            if mysql:
+                affected += int(conn.execute(f"SELECT COUNT(*) FROM {self.skill_rows} {where}", params).fetchone()[0])
+            else:
+                affected += int(cur.rowcount or 0)
         return affected
 
     def save_owned_skill_commands(
@@ -21967,17 +22585,18 @@ class CharacterRepository:
         清独立库 + character_skills.extra_values。
         """
         self._ensure_schema()
-        cid = int(character_id or 0)
+        cid = self._skill_character_id(character_id or 0)
         if cid <= 0:
             return 0
         with self.open() as conn:
-            self._ensure_skill_command_store(conn)
+            if not self.is_pvp_skill_profile:
+                self._ensure_skill_command_store(conn)
             cur1 = conn.execute(
-                "DELETE FROM character_skill_commands WHERE character_id = ?",
+                f"DELETE FROM {self.skill_commands} WHERE character_id = ?",
                 (cid,),
             )
             cur2 = conn.execute(
-                "UPDATE character_skills SET extra_values = NULL "
+                f"UPDATE {self.skill_rows} SET extra_values = NULL "
                 "WHERE character_id = ? AND extra_values IS NOT NULL",
                 (cid,),
             )
@@ -21986,6 +22605,8 @@ class CharacterRepository:
     @staticmethod
     def _ensure_skill_command_store(conn: sqlite3.Connection) -> None:
         """保证 character_skill_commands 存在，并把旧 extra_values 迁入。"""
+        if getattr(conn, "dialect", None) == "mysql":
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS character_skill_commands (
@@ -22035,11 +22656,14 @@ class CharacterRepository:
     @staticmethod
     def _ensure_character_init_flags_schema(conn) -> None:
         """保证 character_init_flags + character_option_blob 列存在。"""
+        if getattr(conn, "dialect", None) == "mysql":
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS character_init_flags (
                 character_id INTEGER PRIMARY KEY,
                 character_option_blob BLOB,
+                bag_durability_legacy_backfilled INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (character_id) REFERENCES characters(character_id)
                     ON DELETE CASCADE
             )
@@ -22053,9 +22677,16 @@ class CharacterRepository:
             conn.execute(
                 "ALTER TABLE character_init_flags ADD COLUMN character_option_blob BLOB"
             )
+        if "bag_durability_legacy_backfilled" not in cols:
+            conn.execute(
+                "ALTER TABLE character_init_flags ADD COLUMN bag_durability_legacy_backfilled "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
 
     @staticmethod
     def _ensure_account_settings_schema(conn):
+        if getattr(conn, "dialect", None) == "mysql":
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS account_settings (
@@ -22236,12 +22867,46 @@ class CharacterRepository:
         with self._schema_lock:
             if self._schema_ready:
                 return
-            self._initialize_schema()
-            migrate_character_wallet_database(self.db_path)
+            if self._mysql_backend is None:
+                self._initialize_schema()
+                adventure_shop_week.migrate(self.db_path)
+                migrate_character_wallet_database(self.db_path)
+            else:
+                self._verify_migrated_mysql_wallet_schema()
             self._schema_ready = True
 
+    def _verify_migrated_mysql_wallet_schema(self) -> None:
+        from mysql_dbapi import statement_scope
+
+        with statement_scope(self._mysql_backend.session()) as conn:
+            required = {
+                "accounts", "characters", "account_wallets", "character_wallets",
+                "character_wallet_migrations", "account_revive_coin_ledger", "character_items",
+                "account_cargo_state", "us90_write_gate",
+            }
+            placeholders = ", ".join("?" for _ in required)
+            tables = {
+                row[0] for row in conn.execute(
+                    "SELECT TABLE_NAME FROM information_schema.TABLES "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB' "
+                    f"AND TABLE_NAME IN ({placeholders})",
+                    tuple(sorted(required)),
+                )
+            }
+            if tables != required:
+                raise RuntimeError("MySQL character-wallet schema has not been imported")
+            marker = conn.execute(
+                "SELECT policy,total_before,total_after FROM character_wallet_migrations WHERE migration_key=?",
+                (MIGRATION_KEY,),
+            ).fetchone()
+            if marker is None or marker[0] != POLICY or marker[1] != marker[2]:
+                raise RuntimeError("MySQL character-wallet migration marker is invalid")
+            gate = conn.execute("SELECT lock_id FROM us90_write_gate WHERE lock_id=1").fetchone()
+            if gate is None:
+                raise RuntimeError("MySQL character-wallet write gate is missing")
+
     def _initialize_schema(self) -> None:
-        with sqlite3.connect(self.db_path, factory=_ClosingConnection) as conn:
+        with open_player_database(self.db_path, factory=_ClosingConnection) as conn:
             self._configure_connection(conn, migrate_journal=True)
             conn.executescript(
                 """
@@ -22540,6 +23205,11 @@ class CharacterRepository:
                     FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS character_history_ids(character_id INTEGER PRIMARY KEY);
+                INSERT OR IGNORE INTO character_history_ids SELECT character_id FROM characters;
+                CREATE TRIGGER IF NOT EXISTS reserve_character_history_id AFTER INSERT ON characters
+                BEGIN INSERT INTO character_history_ids(character_id) VALUES(NEW.character_id); END;
+
                 -- Durable pre-dungeon town position.  A row exists only while a
                 -- character is in a dungeon run or needs one login recovery.
                 CREATE TABLE IF NOT EXISTS character_dungeon_login_recovery (
@@ -22582,6 +23252,8 @@ class CharacterRepository:
                     marker_16 INTEGER NOT NULL DEFAULT 0,
                     -- 克隆装扮复制的普通装扮模板；0 表示默认外观
                     clear_avatar_id INTEGER NOT NULL DEFAULT 0,
+                    -- NULL: legacy row without current wear. Zero: broken equipment.
+                    durability INTEGER CHECK(durability BETWEEN 0 AND 65535),
                     PRIMARY KEY (character_id, slot),
                     FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
                 );
@@ -22635,6 +23307,30 @@ class CharacterRepository:
                     remaining_tp INTEGER NOT NULL DEFAULT 0,
                     synced_level INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS character_skill_points_second (
+                    character_id INTEGER PRIMARY KEY,
+                    total_sp INTEGER NOT NULL DEFAULT 0,
+                    remaining_sp INTEGER NOT NULL DEFAULT 0,
+                    total_sfp INTEGER NOT NULL DEFAULT 0,
+                    remaining_sfp INTEGER NOT NULL DEFAULT 0,
+                    total_tp INTEGER NOT NULL DEFAULT 0,
+                    remaining_tp INTEGER NOT NULL DEFAULT 0,
+                    synced_level INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS character_skill_styles (
+                    character_id INTEGER PRIMARY KEY,
+                    unlocked INTEGER NOT NULL DEFAULT 0,
+                    active_page INTEGER NOT NULL DEFAULT 0,
+                    origin TEXT NOT NULL DEFAULT 'new',
+                    paid_cera INTEGER NOT NULL DEFAULT 0,
+                    purchased_at TEXT,
+                    ledger_ready INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
                 );
 
@@ -23186,6 +23882,7 @@ class CharacterRepository:
             "option_value": "INTEGER NOT NULL DEFAULT 0",
             "marker_16": "INTEGER NOT NULL DEFAULT 0",
             "clear_avatar_id": "INTEGER NOT NULL DEFAULT 0",
+            "durability": "INTEGER CHECK(durability BETWEEN 0 AND 65535)",
         }
         for name, ddl in equipped_additions.items():
             if name not in equipped_columns:

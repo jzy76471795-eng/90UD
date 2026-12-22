@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from threading import RLock
+from weakref import WeakValueDictionary
 from login.native_tunnel import authenticated_native_peer
 
 from .runtime import RaidError
@@ -44,6 +45,7 @@ class _Connection:
     sent_generation: int = 0
     pending: dict = field(default_factory=dict)
     selected: object = None
+    closing: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -63,6 +65,9 @@ class NativeConnectionDirectory:
     def __init__(self, server):
         self.server = server
         self._connections = {}
+        # A dead socket can be observed before its owning context reaches
+        # finally. Keep no strong reference or live route while awaiting it.
+        self._retired = WeakValueDictionary()
         self._lock = RLock()
 
     def open_connection(self, session, client, *, identity):
@@ -82,7 +87,10 @@ class NativeConnectionDirectory:
                 or identity is None and (not remote.is_loopback or sid is not None)):
             raise RaidError('authenticated Game connection identity mismatch')
         with self._lock:
-            if id(session) in self._connections:
+            # Do not publish a new route on the old session while its party
+            # and raid bindings still belong to the retiring connection.
+            if (id(session) in self._connections or id(session) in self._retired
+                    or getattr(session, '_native_close_pending', None) is not None):
                 raise RaidError('Game session already owns a routing connection')
             connection = _Connection(session, client, identity, account, sid,
                                      getattr(session, 'selected_channel_id', None))
@@ -100,18 +108,35 @@ class NativeConnectionDirectory:
             if _KEY_OWNERS.get(connection.key) is connection.owner:
                 _KEY_OWNERS.pop(connection.key, None)
 
+    def _retire_locked(self, connection):
+        self._retired[id(connection.session)] = connection
+        self._drop(connection)
+
+    def _begin_close_locked(self, connection):
+        key = id(connection.session)
+        active = self._connections.get(key)
+        if active is connection:
+            self._retire_locked(connection)
+        elif active is not None or self._retired.get(key) is not connection:
+            return 'stale'
+        if connection.closing:
+            return 'duplicate'
+        connection.closing = True
+        return 'owner'
+
     def close_connection(self, connection):
         if type(connection) is not _Connection:
             return
         with self._lock:
-            if self._connections.get(id(connection.session)) is not connection:
-                return
-        # Preserve the captured raid owner before dropping this exact Game
-        # connection. Secondary scene observers cannot prevent the drop.
-        from .local_bindings import close_game_session
-        from game.normal_party import forget
-        from game.town_social import forget as forget_town
+            outcome = self._begin_close_locked(connection)
+        if outcome != 'owner':
+            return
+        # Claim under the directory lock; run observers outside it. Only this
+        # exact session object is reserved, never another login of the actor.
         try:
+          from .local_bindings import close_game_session
+          from game.normal_party import forget
+          from game.town_social import forget as forget_town
           for label, callback in (('raid', lambda: close_game_session(self.server, connection.session)),
                                   ('party', lambda: forget(self.server, connection.session)),
                                   ('town', lambda: forget_town(self.server, connection.session))):
@@ -120,20 +145,32 @@ class NativeConnectionDirectory:
             except Exception as exc:
                 log = getattr(self.server, 'log', None)
                 if callable(log):
-                    try:log('[Raid] Game-close observer deferred component=%s error=%s' % (label, exc))
+                    try:log('[Raid] Game-close observer deferred component=%s error=%s' % (label, type(exc).__name__))
                     except Exception:pass
         finally:
             with self._lock:
-                self._drop(connection)
+                key = id(connection.session)
+                if self._retired.get(key) is connection:
+                    self._retired.pop(key, None)
+                    if getattr(connection.session, '_native_close_pending', None) is connection.owner:
+                        del connection.session._native_close_pending
 
     def _current(self, session, *, sender=False):
         connection = self._connections.get(id(session))
         if connection is None or connection.session is not session:
             raise RaidError('actual owned Game routing connection unavailable')
-        if (getattr(session, 'account_id', None) != connection.account_id
-                or getattr(session, 'login_session_id', None) != connection.login_session_id
-                or connection.client.fileno() < 0):
-            self._drop(connection)
+        try:
+            closed = connection.client.fileno() < 0
+        except (OSError, AttributeError):
+            closed = True
+        if (closed or getattr(session, 'account_id', None) != connection.account_id
+                or getattr(session, 'login_session_id', None) != connection.login_session_id):
+            self._retire_locked(connection)
+            # GameSessionState can outlive this weakly held connection if its
+            # owner never reaches finally. Poison only that exact state until
+            # cleanup, without retaining the connection, client or player.
+            if hasattr(session, '__dict__'):
+                session._native_close_pending = connection.owner
             raise RaidError('Game routing connection identity expired')
         if sender and self.server.account_id != connection.account_id:
             raise RaidError('LOGIN producer requires its owning account thread')
@@ -226,7 +263,12 @@ class NativeConnectionDirectory:
             if (not connection.sent or type(cid) is not int or cid <= 0
                     or not (getattr(session, 'enter_seria_settled', False)
                             or getattr(session, 'in_dungeon_run', False))):
-                raise RaidError('chat requires an entered selected character')
+                # Capture the first failed condition here, under the existing lock.
+                exc = RaidError('chat requires an entered selected character')
+                exc.selection_block = ('login_pending' if not connection.sent
+                                       else 'no_character' if type(cid) is not int or cid <= 0
+                                       else 'not_entered')
+                raise exc
             return (connection, connection.sent_generation, connection.account_id,
                     connection.channel_id, cid, getattr(session, 'chat_selection_generation', 0),
                     getattr(session, '_raid_selected_epoch', None))
@@ -343,15 +385,37 @@ def bind_selected_actor(server, actor):
 
 
 def invalidate_selection(server, session, *, reset_login=False):
-    from game.normal_party import forget
-    forget(server, session)
-    from game.town_social import forget as forget_town
-    forget_town(server, session)
-    from .native_clock import invalidate_start_clock
-    invalidate_start_clock(session)
-    directory = getattr(server, 'native_game_connections', None)
-    if directory is not None:
-        directory.invalidate_selection(session, reset_login=reset_login)
+    # NativeLobby still has to retire its actor and delivery indexes after
+    # this call. Keep independent cleanup failures local, even on a retry.
+    def deferred(component):
+        try:
+            from .local_bindings import _raid_event
+            _raid_event(getattr(server, 'raid_service', None),
+                        'event=cleanup_deferred component=' + component)
+        except Exception:
+            pass  # Diagnostics must not interrupt selection cleanup.
+
+    try:
+        from game.normal_party import forget
+        forget(server, session)
+    except Exception:
+        deferred('selection_party')
+    try:
+        from game.town_social import forget as forget_town
+        forget_town(server, session)
+    except Exception:
+        deferred('selection_town')
+    try:
+        from .native_clock import invalidate_start_clock
+        invalidate_start_clock(session)
+    except Exception:
+        deferred('selection_clock')
+    try:
+        directory = getattr(server, 'native_game_connections', None)
+        if directory is not None:
+            directory.invalidate_selection(session, reset_login=reset_login)
+    except Exception:
+        deferred('selection_routing')
 
 
 @contextmanager

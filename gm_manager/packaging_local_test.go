@@ -148,8 +148,8 @@ func TestOfflineManagerPackageExcludesPrivateNeighbors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer archive.Close()
-	allowed := map[string]bool{"Go管理服务.exe": true, "配置样例_不能直接启动.json": true, "清单.json": true, "先读.txt": true}
-	if len(archive.File) != 4 {
+	allowed := map[string]bool{"Go管理服务.exe": true, "配置样例_不能直接启动.json": true, "MySQL配置样例_不能直接启动.json": true, "清单.json": true, "先读.txt": true}
+	if len(archive.File) != len(allowed) {
 		t.Fatal(len(archive.File))
 	}
 	for _, entry := range archive.File {
@@ -168,12 +168,62 @@ func TestOfflineManagerPackageExcludesPrivateNeighbors(t *testing.T) {
 		if bytes.Contains(raw, []byte("PRIVATE-GM-TOKEN")) {
 			t.Fatal("private token leaked")
 		}
+		if entry.Name == "MySQL配置样例_不能直接启动.json" {
+			var config struct {
+				Token        string            `json:"token"`
+				GameDatabase *string           `json:"game_database"`
+				MySQL        map[string]string `json:"mysql"`
+			}
+			if json.Unmarshal(raw, &config) != nil || config.Token != "" || config.GameDatabase != nil ||
+				config.MySQL["tls_mode"] != "required" || config.MySQL["password_env"] == "" ||
+				config.MySQL["database"] != "" || config.MySQL["user"] != "" || config.MySQL["password"] != "" {
+				t.Fatal("MySQL example has incorrect fields")
+			}
+		}
 		if entry.Name == "清单.json" {
 			var manifest map[string]any
 			if json.Unmarshal(raw, &manifest) != nil || manifest["deployed"] != false {
 				t.Fatal("package marked deployed")
 			}
 		}
+	}
+}
+
+func TestWinRMCandidateStagingAndCredentialTarget(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "candidate.exe")
+	if err := os.WriteFile(source, []byte("MZ"+strings.Repeat("fixture", 10)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := sha256File(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := t.TempDir()
+	staged, err := stageWinRMCandidate(source, backup, sum)
+	if err != nil || filepath.Dir(staged) != backup {
+		t.Fatal(staged, err)
+	}
+	if got, err := sha256File(staged); err != nil || got != sum {
+		t.Fatal(got, err)
+	}
+	if _, err := stageWinRMCandidate(source, backup, strings.Repeat("0", 64)); err == nil {
+		t.Fatal("accepted altered candidate")
+	}
+	entries, err := os.ReadDir(backup)
+	if err != nil || len(entries) != 1 {
+		t.Fatal(entries, err)
+	}
+	file := filepath.Join(t.TempDir(), "existing-winrm.txt")
+	if err := os.WriteFile(file, []byte("服务器：192.0.2.10\r\n账号：fixture\r\n密码：fixture\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("USDOF_GM_WINRM_CREDENTIALS", file)
+	path, err := winRMCredentialPath("")
+	if err != nil || path != file || checkWinRMCredentialTarget(path, "192.0.2.10") != nil {
+		t.Fatal("existing WinRM credential file could not be selected for its host", err)
+	}
+	if checkWinRMCredentialTarget(path, "192.0.2.11") == nil {
+		t.Fatal("accepted a credential file for a different host")
 	}
 }
 

@@ -13,6 +13,8 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from game.normal_party_run import record_member_life
+
 
 class DieCharacter0028Service:
     """Arm a single revive action after the local dungeon character dies."""
@@ -41,8 +43,13 @@ class DieCharacter0028Service:
             )
 
         actor_id = character_id & 0xFFFF
+        was_dead = bool(getattr(session, "dungeon_death_pending", False))
         session.dungeon_death_pending = True
         session.dungeon_death_actor_id = actor_id
+        if not was_dead:
+            revision, _ = getattr(session, "dungeon_life_event", (0, 1))
+            session.dungeon_life_event = (revision + 1, 0)
+        record_member_life(self.server, session, alive=0)
         state_body = struct.pack("<HBB", actor_id, 0, 0)
         packet = self.server._codec_response(0, 0x0020, state_body)
         return [packet], (

@@ -11,22 +11,22 @@ from game.mail_store import MailStore, MailError, number
 
 def install_channels(store):
     from channel import channel_info
-    if getattr(channel_info, '_manager_channel_policy', False):
-        return
-    original = channel_info._filter_and_order_server_channel_rows
-    def filtered(rows):
+
+    def disabled_channels():
         with store.connect() as conn:
-            disabled = {int(r[0]) for r in conn.execute('SELECT channel_id FROM gmkit_channel_policy WHERE enabled=0')}
-        return [row for row in original(rows) if int(row.channel_id) not in disabled]
-    channel_info._filter_and_order_server_channel_rows = filtered
-    channel_info._manager_channel_policy = True
+            return frozenset(int(row[0]) for row in conn.execute('SELECT channel_id FROM gmkit_channel_policy WHERE enabled=0'))
+
+    channel_info.install_channel_policy(disabled_channels)
 
 
 def install_game(game):
     from control.contracts import ControlApiError
     from data import DB_PATH
     # Do not initialize CharacterRepository before lazy PVF wallet limits warm up.
-    store = MailStore(getattr(game, 'db_path', None) or DB_PATH)
+    store = MailStore(
+        getattr(game, 'db_path', None) or DB_PATH,
+        mysql_backend=getattr(game, 'mysql_backend', None),
+    )
     install_channels(store)
     tracked = {}
     tracker_lock = threading.RLock()

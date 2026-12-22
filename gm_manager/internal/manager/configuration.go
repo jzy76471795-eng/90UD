@@ -46,6 +46,15 @@ func (s *Service) getConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fail(404, "unknown_section", "未知配置项"), "")
 		return
 	}
+	if s.config.DirectDatabase && section == "publishing" && s.mysqlPVF != nil {
+		entry, err := s.mysqlPVF.publishingConfig(r.Context())
+		if err != nil {
+			writeError(w, err, "")
+			return
+		}
+		write(w, 200, adminapi.Envelope{OK: true, Data: entry})
+		return
+	}
 	entry, err := readConfig(r.Context(), s.store.db, section)
 	entry.DatabaseCommitted = s.config.DirectDatabase
 	if s.config.DirectDatabase && section == "publishing" {
@@ -59,6 +68,10 @@ func (s *Service) getConfig(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Service) putConfig(w http.ResponseWriter, r *http.Request) {
 	section := r.PathValue("section")
+	if section == "publishing" && s.mysqlPVF != nil && !s.config.usesMySQL() {
+		writeError(w, fail(503, "pvf_registry_publishing_only", "独立 PVF 登记连接只能通过版本登记更新发布配置"), "")
+		return
+	}
 	allowed, ok := sections[section]
 	if !ok {
 		writeError(w, fail(404, "unknown_section", "未知配置项"), "")
@@ -118,6 +131,10 @@ func (s *Service) putConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if key == "update_url" || key == "client_url" {
 			text, ok := value.(string)
+			if s.mysqlPVF != nil && (!ok || !validSharedPVFURL(text)) {
+				writeError(w, fail(400, "invalid_config", "下载地址不符合共用登记库的 HTTPS 地址要求"), "")
+				return
+			}
 			if ok && text == "" {
 				continue
 			}
@@ -155,10 +172,19 @@ func (s *Service) putConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	requiresWorker := strings.HasPrefix(section, "welfare.") || section == "announcement.navigation" || section == "announcement.chat"
+	if requiresWorker && body.Value["enabled"] == true && s.config.usesMySQL() && !s.config.EnableJobs {
+		writeError(w, fail(503, "mysql_rehearsal_jobs_disabled", "当前规则需要启用独立任务调度器"), "")
+		return
+	}
 	if enabled, _ := body.Value["reward_enabled"].(bool); enabled && section == "registration" {
 		reward, err := decodeReward(body.Value["reward"])
 		if err != nil || len(reward.Items) == 0 && reward.Points+reward.Tokens+reward.Gold == 0 {
 			writeError(w, fail(400, "invalid_reward", "启用注册奖励至少需要一项奖励"), "")
+			return
+		}
+		if s.config.usesMySQL() && !s.config.EnableJobs {
+			writeError(w, fail(503, "mysql_rehearsal_jobs_disabled", "注册发奖需要启用独立任务调度器"), "")
 			return
 		}
 	}
@@ -172,7 +198,7 @@ func (s *Service) putConfig(w http.ResponseWriter, r *http.Request) {
 	} else if section == "recharge" {
 		module = "充值设置"
 	}
-	s.mutate(w, r, body, module, section, section, func(tx *sql.Tx) (any, error) {
+	s.mutateGameData(w, r, body, module, section, section, func(tx *sql.Tx) (any, error) {
 		prior, err := readConfig(r.Context(), tx, section)
 		if err != nil {
 			return nil, err
@@ -190,7 +216,12 @@ func (s *Service) putConfig(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		_, err = tx.ExecContext(r.Context(), "INSERT INTO manager_config(section,revision,value_json,updated_at) VALUES(?,?,?,?) ON CONFLICT(section) DO UPDATE SET revision=excluded.revision,value_json=excluded.value_json,updated_at=excluded.updated_at", section, entry.Revision, string(raw), metadataTime(entry.UpdatedAt))
+		updated := metadataTime(entry.UpdatedAt)
+		if s.config.usesMySQL() {
+			_, err = tx.ExecContext(r.Context(), "INSERT INTO manager_config(section,revision,value_json,updated_at) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE revision=?,value_json=?,updated_at=?", section, entry.Revision, string(raw), updated, entry.Revision, string(raw), updated)
+		} else {
+			_, err = tx.ExecContext(r.Context(), "INSERT INTO manager_config(section,revision,value_json,updated_at) VALUES(?,?,?,?) ON CONFLICT(section) DO UPDATE SET revision=excluded.revision,value_json=excluded.value_json,updated_at=excluded.updated_at", section, entry.Revision, string(raw), updated)
+		}
 		return entry, err
 	})
 }
@@ -253,7 +284,13 @@ func (s *Service) createCodes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fail(400, "unsupported_cdk_tokens", "当前游戏兑换协议不支持代币CDK，请通过代币或邮件页面发放"), "")
 		return
 	}
-	if body.Kind == "cdk" && len(body.Reward.Items) == 0 && body.Reward.Points+body.Reward.Tokens+body.Reward.Gold == 0 {
+	emptyReward := len(body.Reward.Items) == 0 && body.Reward.Points+body.Reward.Tokens+body.Reward.Gold == 0
+	if body.AdventureAdvanced {
+		if body.Kind != "cdk" || !s.config.DirectDatabase || !emptyReward {
+			writeError(w, fail(400, "invalid_reward", "探险记专用 CDK 须在游戏数据库中单独生成"), "")
+			return
+		}
+	} else if body.Kind == "cdk" && emptyReward {
 		writeError(w, fail(400, "invalid_reward", "CDK至少需要一项奖励"), "")
 		return
 	}
@@ -266,13 +303,29 @@ func (s *Service) createCodes(w http.ResponseWriter, r *http.Request) {
 	if body.Kind == "registration" {
 		module = "注册管理"
 	}
-	s.mutate(w, r, body, module, "codes.generate", body.Name, func(tx *sql.Tx) (any, error) {
+	s.mutateGameData(w, r, body, module, "codes.generate", body.Name, func(tx *sql.Tx) (any, error) {
+		var adventureSeason int64
+		if body.AdventureAdvanced {
+			adventureSeason = s.config.activeAdventureSeason(time.Now())
+			if adventureSeason == 0 {
+				return nil, fail(409, "adventure_inactive", "当前没有开放的探险记赛季")
+			}
+		}
 		created := make([]adminapi.Code, 0, body.Quantity)
 		rewardJSON, err := json.Marshal(body.Reward)
 		if err != nil {
 			return nil, err
 		}
-		statement, err := tx.PrepareContext(r.Context(), "INSERT OR IGNORE INTO manager_codes(code,name,kind,reward_json,state,created_at) VALUES(?,?,?,?,?,?)")
+		gameRewards := jsonText(nativeRewards(body.Reward))
+		if adventureSeason != 0 {
+			gameRewards = jsonText([]launcherReward{{Kind: adventureAdvancedReward, SeasonStart: adventureSeason}})
+		}
+		insertManagerCode := "INSERT OR IGNORE INTO manager_codes(code,name,kind,reward_json,state,created_at) VALUES(?,?,?,?,?,?)"
+		mysqlMode := s.config.usesMySQL()
+		if mysqlMode {
+			insertManagerCode = "INSERT INTO manager_codes(code,name,kind,reward_json,state,created_at) VALUES(?,?,?,?,?,?)"
+		}
+		statement, err := tx.PrepareContext(r.Context(), insertManagerCode)
 		if err != nil {
 			return nil, err
 		}
@@ -287,7 +340,7 @@ func (s *Service) createCodes(w http.ResponseWriter, r *http.Request) {
 				return nil, err
 			}
 			code := strings.ToUpper(hex.EncodeToString(data))
-			entry := adminapi.Code{Code: code, Name: body.Name, Kind: body.Kind, Reward: body.Reward, State: "managed_not_published", CreatedAt: time.Now().UTC()}
+			entry := adminapi.Code{Code: code, Name: body.Name, Kind: body.Kind, Reward: body.Reward, AdventureSeasonStart: adventureSeason, State: "managed_not_published", CreatedAt: time.Now().UTC()}
 			if s.config.DirectDatabase {
 				entry.State = "active"
 				if body.Kind == "registration" {
@@ -296,6 +349,9 @@ func (s *Service) createCodes(w http.ResponseWriter, r *http.Request) {
 			}
 			result, err := statement.ExecContext(r.Context(), code, body.Name, body.Kind, string(rewardJSON), entry.State, metadataTime(entry.CreatedAt))
 			if err != nil {
+				if mysqlMode && mysqlDuplicateKey(err) {
+					continue
+				}
 				return nil, err
 			}
 			count, _ := result.RowsAffected()
@@ -306,7 +362,7 @@ func (s *Service) createCodes(w http.ResponseWriter, r *http.Request) {
 				if body.Kind == "registration" {
 					_, err = tx.ExecContext(r.Context(), "INSERT INTO gmkit_registration_codes(code,state,created_at) VALUES(?,'unused',?)", code, gameStamp())
 				} else {
-					_, err = tx.ExecContext(r.Context(), "INSERT INTO gmkit_cdks(code,name,points,item_id,item_name,quantity,max_uses,used,enabled,created_at,rewards_json) VALUES(?,?,?,0,'',0,1,0,1,?,?)", code, body.Name, body.Reward.Points, gameStamp(), jsonText(nativeRewards(body.Reward)))
+					_, err = tx.ExecContext(r.Context(), "INSERT INTO gmkit_cdks(code,name,points,item_id,item_name,quantity,max_uses,used,enabled,created_at,rewards_json) VALUES(?,?,?,0,'',0,1,0,1,?,?)", code, body.Name, body.Reward.Points, gameStamp(), gameRewards)
 				}
 				if err != nil {
 					return nil, err
@@ -396,16 +452,21 @@ func (s *Service) audit(w http.ResponseWriter, r *http.Request) {
 		args = append(args, module)
 	}
 	if keyword := q.Get("keyword"); keyword != "" {
-		where += " AND instr(lower(action||target||result||detail),lower(?))>0"
+		expression := "action||target||result||detail"
+		if s.mysqlGMAccounts != nil {
+			expression = "CONCAT(action,target,result,detail)"
+		}
+		where += " AND instr(lower(" + expression + "),lower(?))>0"
 		args = append(args, keyword)
 	}
+	db := s.gmAccountRecordsDatabase()
 	var total int
-	if err = s.store.db.QueryRowContext(r.Context(), "SELECT count(*) FROM manager_audit WHERE "+where, args...).Scan(&total); err != nil {
+	if err = db.QueryRowContext(r.Context(), "SELECT count(*) FROM manager_audit WHERE "+where, args...).Scan(&total); err != nil {
 		writeError(w, err, "")
 		return
 	}
 	pageArgs := append(append([]any{}, args...), size, (p-1)*size)
-	rows, err := s.store.db.QueryContext(r.Context(), "SELECT id,at,actor,module,action,target,result,request_id,detail FROM manager_audit WHERE "+where+" ORDER BY id DESC LIMIT ? OFFSET ?", pageArgs...)
+	rows, err := db.QueryContext(r.Context(), "SELECT id,at,actor,module,action,target,result,request_id,detail FROM manager_audit WHERE "+where+" ORDER BY id DESC LIMIT ? OFFSET ?", pageArgs...)
 	if err != nil {
 		writeError(w, err, "")
 		return
@@ -429,7 +490,7 @@ func (s *Service) audit(w http.ResponseWriter, r *http.Request) {
 	write(w, 200, adminapi.Envelope{OK: true, Data: adminapi.Page[adminapi.Audit]{Items: items, Total: total, Page: p, PageSize: size}})
 }
 func (s *Service) receipt(w http.ResponseWriter, r *http.Request) {
-	entry, ok, err := readRequest(r.Context(), s.store.db, r.PathValue("id"))
+	entry, ok, err := readRequest(r.Context(), s.gmAccountRecordsDatabase(), r.PathValue("id"))
 	if err != nil {
 		writeError(w, err, r.PathValue("id"))
 		return

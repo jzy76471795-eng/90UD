@@ -97,8 +97,9 @@ class GuildRequestJoin015CService:
         self._guild_repository: Optional[GuildRepository] = None
 
     def _repository(self) -> GuildRepository:
-        if self._guild_repository is None:
-            self._guild_repository = GuildRepository(self.server._repo().db_path)
+        self._guild_repository = GuildRepository.for_character_repository(
+            self.server._repo(), self._guild_repository
+        )
         return self._guild_repository
 
     def _failure(

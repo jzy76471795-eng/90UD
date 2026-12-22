@@ -92,12 +92,14 @@ def settle_gift(server, session, npc, slot, item, quantity, event_key):
                 or 0 < int(row.get("expire_time") or 0) <= now):
             raise ValueError("礼物不存在、数量不足、已锁定或过期")
 
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS npc_favor_gift_state (
-               character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
-               npc_id INTEGER NOT NULL, favor INTEGER NOT NULL, day TEXT NOT NULL, gifts INTEGER NOT NULL,
-               PRIMARY KEY(character_id,npc_id))""",
-        )
+        mysql = getattr(conn, "dialect", None) == "mysql"
+        if not mysql:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS npc_favor_gift_state (
+                   character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+                   npc_id INTEGER NOT NULL, favor INTEGER NOT NULL, day TEXT NOT NULL, gifts INTEGER NOT NULL,
+                   PRIMARY KEY(character_id,npc_id))""",
+            )
         state = conn.execute(
             "SELECT favor,day,gifts FROM npc_favor_gift_state WHERE character_id=? AND npc_id=?",
             (cid, npc),
@@ -110,11 +112,13 @@ def settle_gift(server, session, npc, slot, item, quantity, event_key):
         if not accepted or stock["removed"] != quantity:
             raise ValueError("赠礼库存扣除失败")
         favor = min(0xFFFF, (initial if state is None else int(state[0])) + bundle[1])
-        conn.execute(
-            """INSERT INTO npc_favor_gift_state VALUES (?,?,?,?,?)
-               ON CONFLICT(character_id,npc_id) DO UPDATE
-               SET favor=excluded.favor,day=excluded.day,gifts=excluded.gifts""",
-            (cid, npc, favor, day, used + 1),
-        )
+        insert = "INSERT INTO npc_favor_gift_state (character_id,npc_id,favor,day,gifts) VALUES (?,?,?,?,?)"
+        if mysql:
+            conflict = (" AS incoming ON DUPLICATE KEY UPDATE "
+                        "favor=incoming.favor,day=incoming.day,gifts=incoming.gifts")
+        else:
+            conflict = (" ON CONFLICT(character_id,npc_id) DO UPDATE "
+                        "SET favor=excluded.favor,day=excluded.day,gifts=excluded.gifts")
+        conn.execute(insert + conflict, (cid, npc, favor, day, used + 1))
         record_game_actions(conn, session.account_id, "npc_gift", (event_key,), now=now)
         return stock["remaining"], favor

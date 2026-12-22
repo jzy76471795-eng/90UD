@@ -47,16 +47,18 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x02AC,  # authenticated high-value gold-spend confirmation
         0x0004,
         0x0087, 0x01FE,  # native character rename submit / activate
+        0x01F7,  # native character profession change book
         0x0005,
         0x0006,
         0x0007,
         0x0008,
+        0x0009,  # native NPC stamina recovery
         0x000C, 0x000D,  # authenticated ordinary-channel party create/leave
         0x000F,
         0x0010,
         0x0011, 0x0298,  # authenticated native chat and raid notice
         0x007E, 0x0099, 0x009A, 0x009B, 0x0153, 0x0154, 0x0155, 0x0156, 0x015A,
-        0x02E3, 0x02E9, 0x02EB, 0x02EC, 0x02F8, 0x0312, 0x0329,  # guild panel
+        0x02E3, 0x02E9, 0x02EB, 0x02EC, 0x02F8, 0x0312, 0x0329, 0x033D,  # guild panel
         0x02B7,  # authenticated native raid skill request
         0x0308,  # C->S 红色引导进本（无主线时；复用 0010 grant）
         0x0012,
@@ -73,6 +75,7 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x001A,  # C->S DISJOINT_ITEM（与 S->C 副本 UDP host 同号不同向）
         0x001B,  # C->S open PVF [legacy]/[upgradable legacy] lottery item
         0x001C,
+        0x0104,  # CHANGE_ANOTHER_SKILL_TREE
         0x001D,
         0x001E,  # C->S INCREASE_STATUS (Main-slot EXP/SP/TP consumables)
         0x002A,
@@ -113,11 +116,14 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x0102,  # C->S altar map/UI ready; empty body
         0x010B,  # C->S protect one equipment item immediately
         0x010C,  # C->S remove one equipment protection immediately
+        0x0131,  # C->S create the account vault
+        0x0132,  # C->S buy the next account vault tier in the native window
         0x0133,  # C->S account-cargo money deposit; exact u32 amount
         0x0134,  # C->S account-cargo money withdrawal; exact u32 amount
         0x013D,  # C->S ultimate altar selection; u8 value 1=A or 2=B
         0x00A0,  # C->S open direct PVF [booster] item
         0x00BF,  # C->S DUNGEON_EVENT_STORY_PAUSE（剧情对话暂停；回 S0/00AA）
+        0x00C3,  # C->S native PvP channel availability request
         0x00C5,
         0x00C6,  # C->S 热键整表 SAVE_HOTKEY_OPTION（Stage3 文本 Ixx\\tval）
         0x00C9,  # C->S insert avatar emblems into opened sockets
@@ -131,6 +137,7 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x0110,  # C->S bead enchantment (PVF restrictions + replacement)
         0x014B,  # C->S 技能释放命令自定义（全局 codec passthrough 明文）
         0x014C,  # C->S 技能释放命令全部默认
+        0x0152,  # C->S PVF limited-cube conversion
         0x015C,  # C->S guild-join application request
         0x015E,  # C->S approve one pending guild-join application
         0x0160,  # C->S pending guild-join application list
@@ -302,6 +309,11 @@ def _route_dynamic_game_packet(
     if flag != 1:
         return GameRouteResult(False, [], "", pending)
 
+    if opcode == 0x01F7:
+        module = load_chain("opcode01f7-use_class_change_book.py")
+        packets, note = module.handle(server, bytes(plain), session=session)
+        return GameRouteResult(True, packets, note, pending)
+
     if opcode in (0x0087, 0x01FE):
         module = load_chain("opcode0087-change_character_name.py" if opcode == 0x0087
                             else "opcode01fe-use_rename_card.py")
@@ -311,7 +323,7 @@ def _route_dynamic_game_packet(
     if opcode == 0x0004:
         from game.character.character_rename import pending_ids
         repo = server._repo()
-        ids = pending_ids(repo.db_path)
+        ids = pending_ids(repo.db_path, mysql_backend=getattr(repo, "mysql_backend", None))
         if ids:
             from native_core_loader import plan_select_character
             records = repo.list_by_account(server.account_id)
@@ -334,7 +346,7 @@ def _route_dynamic_game_packet(
         return GameRouteResult(True, packets, note, pending)
 
     if opcode in (0x007E, 0x0099, 0x009A, 0x009B, 0x0153, 0x0154, 0x0155, 0x0156, 0x015A,
-                  0x02E3, 0x02E9, 0x02EB, 0x02EC, 0x02F8, 0x0312, 0x0329):
+                  0x02E3, 0x02E9, 0x02EB, 0x02EC, 0x02F8, 0x0312, 0x0329, 0x033D):
         from game.guild.panel import route
         packets, note = route(server, opcode, plain, session)
         return GameRouteResult(True, packets, note, pending)
@@ -567,7 +579,10 @@ def _route_dynamic_game_packet(
             session=session,
         )
     elif opcode == 0x0012:
-        packets, note = server._handle_delete_item_0012(plain, session=session)
+        if packet_sequence is None:
+            packets, note = server._handle_delete_item_0012(plain, session=session)
+        else:
+            packets, note = server._handle_delete_item_0012(plain, session=session, sequence=packet_sequence)
     elif opcode == 0x0013:
         packets, note = server._handle_move_itemspace_0013(plain, session=session)
     elif opcode == 0x0014:
@@ -599,6 +614,9 @@ def _route_dynamic_game_packet(
             plain,
             session=session,
         )
+    elif opcode == 0x0152:
+        limited_cube = load_chain("opcode0152-use_limit_cube.py")
+        packets, note = limited_cube.handle_use_limit_cube(server, plain, session=session)
     elif opcode == 0x001A:
         packets, note = server._handle_disjoint_item_001a(plain, session=session)
     elif opcode == 0x001B:
@@ -646,6 +664,9 @@ def _route_dynamic_game_packet(
         packets, note = _tournament_select.TournamentRewardSelect01CBService(
             server
         ).handle(plain, session=session)
+    elif opcode == 0x0104:
+        switch = load_chain("opcode0104-change_another_skill_tree.py")
+        packets, note = switch.handle(server, plain, session=session)
     elif opcode == 0x001C:
         packets, note = server._handle_change_skillslot_001c(plain, session=session)
     elif opcode == 0x001D:
@@ -746,6 +767,9 @@ def _route_dynamic_game_packet(
         packets, note = server._handle_dungeon_event_story_pause_00bf(
             plain, session=session
         )
+    elif opcode == 0x00C3:
+        _pvp_channel_info = load_chain("opcode00c3-pvp_channel_info.py")
+        packets, note = _pvp_channel_info.handle(server, plain, session=session)
     elif opcode == 0x00C5:
         packets, note = server._handle_save_game_option_00c5(plain, session=session)
     elif opcode == 0x00C6:
@@ -1100,6 +1124,10 @@ def _route_dynamic_game_packet(
             plain,
             session=session,
         )
+    elif opcode in (0x0131, 0x0132):
+        from game.shop.cargo_shop import handle_native_account_cargo
+
+        packets, note = handle_native_account_cargo(server, plain, opcode=opcode, session=session)
     elif opcode == 0x0133:
         _deposit_money = load_chain("opcode0133-deposit_money.py")
         packets, note = _deposit_money.handle_deposit_money_0133(
@@ -1120,6 +1148,10 @@ def _route_dynamic_game_packet(
             pending = True
     elif opcode == 0x0008:
         packets, note = server._handle_get_userinfo(plain, session=session)
+    elif opcode == 0x0009:
+        from game.shop.devil_weakness import handle_npc_recovery
+
+        packets, note = handle_npc_recovery(server, session, plain)
     elif opcode == 0x0006:
         packets, note = server._handle_delete_character(plain)
     elif opcode == 0x0007:

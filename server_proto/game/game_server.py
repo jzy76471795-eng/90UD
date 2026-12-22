@@ -36,7 +36,7 @@ from game.character.character_db import (
     parse_create_character_body,
     parse_delete_character_body,
 )
-from game.character.native_loadout_bridge import note_native_loadout_piv
+from game.character.native_loadout_bridge import abort_native_loadout_plan, note_native_loadout_piv
 from login.session_registry import get_login_registry, is_loopback_address
 from game.game_codec import (
     DecodeResult,
@@ -475,8 +475,11 @@ def _is_native_name_body(opcode: int, body: bytes) -> bool:
         name_end = len(body) if opcode == 0x02B5 else len(body) - 1
         if name_end < 5 or int.from_bytes(body[:4], "little") != name_end - 4:
             return False
-        if opcode == 0x0144 and body[-1] != 0:
-            return False
+        if opcode == 0x0144:
+            from game.player_mail import LOCAL_RECIPIENT_MODES
+
+            if body[-1] not in LOCAL_RECIPIENT_MODES:
+                return False
         parsed = parse_check_name_body(body[:name_end])
         return parsed is not None and parsed[2] == "body"
     if opcode == 0x0005:
@@ -663,7 +666,8 @@ def _is_return_select_userinfo_gate_active(
 def _format_p1_queue_notes(p1_piv_followup_queue: list[tuple[bytes, str]], limit: int = 6) -> str:
     if not p1_piv_followup_queue:
         return "<empty>"
-    notes = [note for _packet, note in p1_piv_followup_queue[:limit]]
+    # Queue notes can each carry the same full character roster diagnostics.
+    notes = [note.partition(";")[0][:160] for _packet, note in p1_piv_followup_queue[:limit]]
     extra = len(p1_piv_followup_queue) - len(notes)
     text = ", ".join(notes)
     if extra > 0:
@@ -754,6 +758,11 @@ def _coalesce_reentry_open_packets(
     return [[item] for item in queue]
 
 
+def _is_native_roster_body(body: bytes) -> bool:
+    raw = bytes(body)
+    return len(raw) in (3, 8, 16) and raw[:3] == b"\xff\xff\x02" and not any(raw[3:])
+
+
 def _is_get_userinfo_roster_request(body: bytes, session: GameSessionState) -> bool:
     """Only the native FFFF/2 request before selection owns charselect gates.
 
@@ -761,13 +770,7 @@ def _is_get_userinfo_roster_request(body: bytes, session: GameSessionState) -> b
     online character inspection and must deliver both appearance and profile
     without changing the caller's cold/reentry USERINFO wait-key or queue.
     """
-    raw = bytes(body)
-    return (
-        getattr(session, "selected_character_id", None) is None
-        and len(raw) in (3, 8, 16)
-        and raw[:3] == b"\xff\xff\x02"
-        and not any(raw[3:])
-    )
+    return getattr(session, "selected_character_id", None) is None and _is_native_roster_body(body)
 
 
 def _advance_cold_charselect_dup_0008_guard(
@@ -796,7 +799,7 @@ def _advance_cold_charselect_dup_0008_guard(
     }:
         return True, False
     if packet_key == (1, 0x0008):
-        return False, bytes(body) == b"\xff\xff\x02"
+        return False, _is_native_roster_body(body)
     return False, False
 
 
@@ -988,6 +991,141 @@ class _ControlGameContext:
     commands: object
 
 
+class _EarlyRead:
+    """Separate early read evidence from terminal, already handled I/O."""
+    def __init__(self, conn=None):
+        self.conn = conn
+        self.kind = self.caught_site = self.caught_kind = "none"
+
+    def retiring(self):
+        try:
+            self.conn._party_close_pending = True
+        except Exception:
+            pass  # this marker is never used by admission, routing or cleanup
+
+    def caught(self, site, error):
+        if self.caught_site == "none":
+            self.caught_site = site if site in (
+                "roster_recovery", "progression", "disjoint_quiet", "tournament", "altar",
+                "cube_tick", "weakness", "disjoint_packet", "response", "enter_0131", "followup"
+            ) else "unknown"
+            self.caught_kind = _party_error_kind(error)
+            self.retiring()
+
+    def note(self, site, error=None):
+        if isinstance(error, TimeoutError):
+            return
+        if error is None or isinstance(error, ConnectionResetError):
+            self.retiring()
+        if self.kind == "none":
+            if site in ("piv_select", "peek_select"):
+                self.kind = site + "_error"
+            elif site in ("peek", "piv"):
+                kind = "eof" if error is None else "reset" if isinstance(error, ConnectionResetError) else "recv_error"
+                self.kind = site + "_" + kind
+            else:
+                self.kind = "unknown"
+
+
+def _party_error_kind(error):
+    if isinstance(error, ConnectionResetError):
+        return "reset"
+    if isinstance(error, BrokenPipeError):
+        return "broken_pipe"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "io"
+    return "other" if error is not None else "none"
+
+
+def _party_same_login_peers(server, conn):
+    """Count other authenticated, selected and still registered transports, never grant rights."""
+    directory = getattr(server, "native_game_connections", None)
+    if directory is None or conn.identity is None or not conn.login_session_id:
+        return -1
+    session = conn.session
+    def attached(c):
+        s = c.session
+        return (c.sent and c.identity is not None and c.account_id == s.account_id == c.identity.account_id
+                and c.login_session_id == s.login_session_id == c.identity.login_session_id
+                and c.channel_id == s.selected_channel_id and type(c.channel_id) is int
+                and type(s.selected_character_id) is int and s.selected_character_id > 0
+                and (getattr(s, "enter_seria_settled", False) or getattr(s, "in_dungeon_run", False)))
+    if not directory._lock.acquire(blocking=False):
+        return -1
+    try:
+        if directory._connections.get(id(session)) is not conn or not attached(conn):
+            return -1
+        # Registration snapshot only. A distinct descriptor is not a liveness proof.
+        closing_fd = conn.client.fileno()
+        seen = set()
+        for other in directory._connections.values():
+            if (other is conn or other.session is session or other.client is conn.client
+                    or getattr(other, "closing", False) or getattr(other, "_party_close_pending", False)
+                    or getattr(other.session, "_party_close_observed", None)
+                    or directory._connections.get(id(other.session)) is not other
+                    or other.account_id != conn.account_id
+                    or other.channel_id != conn.channel_id or other.login_session_id != conn.login_session_id):
+                continue
+            if (getattr(other.session, "selected_character_id", None) == session.selected_character_id
+                    and attached(other)):
+                try:
+                    fd = other.client.fileno()
+                except (OSError, ValueError, AttributeError):
+                    continue
+                if type(fd) is int and fd >= 0 and fd != closing_fd:
+                    seen.add(fd)
+        return len(seen)
+    finally:
+        directory._lock.release()
+
+
+def _party_close_line(server, conn, pending, failure, early):
+    session = conn.session
+    cause = getattr(session, "_party_close_observed", None)
+    known = ("eof", "reset", "recv_error", "idle_timeout", "cmd_0003", "channel_leave")
+    if type(cause) is not str or cause not in known:
+        cause = ("handler_error" if failure is not None else
+                 "caught_io" if early.caught_site != "none" else "other_exit")
+    failure_kind = _party_error_kind(failure) if failure is not None else early.caught_kind
+    if getattr(session, "in_dungeon_run", False):
+        phase = int(getattr(session, "dungeon_clear_phase", 0) or 0)
+        state = "settled" if phase >= 2 else "clearing" if phase == 1 else "playing"
+    elif getattr(session, "in_dungeon_select", False):
+        state = "selecting"
+    elif getattr(session, "enter_seria_settled", False):
+        state = "town"
+    else:
+        state = "pre_town"
+    try:
+        others = _party_same_login_peers(server, conn)
+    except Exception:
+        others = -1
+    return ("[GameClose] at_ms=%d scope=game_tcp observed=%s error=%s phase=%s "
+            "pending_bytes=%d other_bound=%d early_read=%s caught_io=%s caught_error=%s" %
+            (time.time_ns() // 1000000, cause, failure_kind, state, len(pending), others,
+             early.kind, early.caught_site, early.caught_kind))
+
+
+@contextlib.contextmanager
+def _party_close_observer(server, conn, pending):
+    """One terminal summary. No raw exceptions, addresses, tokens or character identifiers."""
+    early = _EarlyRead(conn)
+    failure = None
+    try:
+        yield early
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        early.retiring()
+        try:
+            server.log(_party_close_line(server, conn, pending, failure, early))
+        except Exception:
+            pass  # logging must not interrupt the connection owner's cleanup
+
+
 class GameServer:
     def __init__(
         self,
@@ -1003,6 +1141,7 @@ class GameServer:
         account_id: int = DEFAULT_ACCOUNT_ID,
         account_m_id: str = DEFAULT_ACCOUNT_M_ID,
         userinfo_roster_profile: str = "us-trace-dstr",
+        character_repository: CharacterRepository | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -1016,7 +1155,12 @@ class GameServer:
             "yes",
             "on",
         }
-        self.db_path = db_path or os.environ.get("USDOF_SQLITE_DB")
+        if character_repository is not None:
+            if db_path is not None and Path(db_path).resolve() != Path(character_repository.db_path).resolve():
+                raise ValueError("GameServer database path differs from its injected repository")
+            self.db_path = character_repository.db_path
+        else:
+            self.db_path = db_path or os.environ.get("USDOF_SQLITE_DB")
         self._account_context = threading.local()
         self._default_account_id = int(
             os.environ.get("USDOF_ACCOUNT_ID", str(account_id)), 0
@@ -1036,7 +1180,7 @@ class GameServer:
             "e3210f9193c9558c3638523332a864a2d93222fc94a85a9d966ab135c0125814",
         )
         self.userinfo_roster_profile = os.environ.get("USDOF_USERINFO_ROSTER_PROFILE", userinfo_roster_profile)
-        self._character_repo: CharacterRepository | None = None
+        self._character_repo = character_repository
         if initial_probes is None:
             env_probes = os.environ.get("USDOF_GAME_PROBES")
             if env_probes is not None:
@@ -1157,7 +1301,8 @@ class GameServer:
         self.die_character_0028 = DieCharacter0028Service(self)
         self.use_revive_coin_0029 = UseReviveCoin0029Service(self)
         self.move_map_002d = MoveMap002DService(self)
-        self.set_play_result_002e = SetPlayResult002EService(self)
+        from game.party_reentry_result import ReentryResult
+        self.set_play_result_002e = ReentryResult(self,SetPlayResult002EService(self))
         self.dungeon_scene_uid_01de = DungeonSceneUid01DEService(self)
         self.move_itemspace_0013 = MoveItemspace0013Service(self)
         self.change_deck_info_0292 = ChangeDeckInfo0292Service(self)
@@ -1896,6 +2041,7 @@ class GameServer:
         want_opcode: int,
         timeout_ms: int,
         connection_id: str = "",
+        close_read=None,
     ) -> tuple[bool, str]:
         """等客户端 PIV 回显指定 S->C 包；匹配帧从 buffer 移除，其它完整帧保留。
 
@@ -1949,18 +2095,24 @@ class GameServer:
             try:
                 ready, _, _ = select.select([client], [], [], min(0.05, remaining))
             except (OSError, ValueError) as exc:
-                note = "piv_wait_select_fail %r" % (exc,)
+                if close_read is not None:
+                    close_read.note("piv_select", exc)
+                note = "piv_wait_select_fail %s" % _party_error_kind(exc)
                 self.log("[Game/EnterSeria] %s" % note)
                 return False, note
-            if not ready:
+            if not ready and not (hasattr(client,'profile_pending') and client.profile_pending()):
                 continue
             try:
                 chunk = client.recv(4096)
             except OSError as exc:
-                note = "piv_wait_recv_fail %r" % (exc,)
+                if close_read is not None:
+                    close_read.note("piv", exc)
+                note = "piv_wait_recv_fail %s" % _party_error_kind(exc)
                 self.log("[Game/EnterSeria] %s" % note)
                 return False, note
             if not chunk:
+                if close_read is not None:
+                    close_read.note("piv")
                 note = "piv_wait_client_closed"
                 self.log("[Game/EnterSeria] %s" % note)
                 return False, note
@@ -2095,7 +2247,7 @@ class GameServer:
             self,
             character_id=int(cid),
             account_id=account_id,
-            reason=tag,
+            reason=tag, session=session_state,
         )
         if not packets:
             self.log(f"[Game/EnterSeria] {summary}")
@@ -2513,6 +2665,11 @@ class GameServer:
     def wait_ready(self, timeout: float) -> bool:
         return bool(self._ready.wait(max(0.0, float(timeout))))
 
+    @property
+    def mysql_backend(self):
+        """Read the backend of an explicitly supplied repository without opening SQLite."""
+        return getattr(self._character_repo, "mysql_backend", None)
+
     def _repo(self) -> CharacterRepository:
         if self._character_repo is None:
             self._character_repo = CharacterRepository(self.db_path)
@@ -2545,7 +2702,8 @@ class GameServer:
                 f"backfill changed={changed} total={total} list_param16="
                 f"{self._character_repo.MAX_AVATAR_LIST_PARAM16}"
             )
-        return self._character_repo
+        from game.character.pvp_skill_profile import connection_repository
+        return connection_repository(self._character_repo)
 
     def _log_plain_wire_packet(self, direction: str, packet: bytes) -> None:
         if not self.diagnostic_trace or not self.protocol_traffic_log:
@@ -2672,12 +2830,14 @@ class GameServer:
         template = repo.load_userinfo_template()
         characters = repo.list_by_account(self.account_id)
         from game.character.character_rename import pending_ids
+        from game.character.pvp_skill_profile import duel_roster_quest_finished_ids
         plain = build_userinfo_type2_roster_plaintext(
             characters,
             template=template,
             profile=self.userinfo_roster_profile,
             padded=True,
-            rename_pending_ids=pending_ids(repo.db_path),
+            rename_pending_ids=pending_ids(repo.db_path, mysql_backend=getattr(repo, "mysql_backend", None)),
+            pvp_entry_quest_finished_ids=duel_roster_quest_finished_ids(repo, characters),
         )
         encoded = plain if _s2c_plain_wire_enabled() else codec2_seed0_encode(plain)
         names = ", ".join(
@@ -3673,8 +3833,9 @@ class GameServer:
         body: bytes,
         *,
         session: GameSessionState | None = None,
+        sequence: int | None = None,
     ) -> tuple[list[bytes], str]:
-        return self.delete_item_0012.handle_delete_item_0012(body, session=session)
+        return self.delete_item_0012.handle_delete_item_0012(body, session=session, sequence=sequence)
 
     def _handle_buy_item_0015(
         self,
@@ -4077,8 +4238,14 @@ class GameServer:
 
     def handle_client(self, client: socket.socket, addr, local_port: int | None = None) -> None:
         from login.native_tunnel import identify, enter_tunnel, leave_tunnel
-        try:identity,tunneled=identify(client,addr[0],get_login_registry())
-        except (ValueError,OSError):
+        from game.profile_stream import wrap_game, ProfileSocket
+        try:
+            client=wrap_game(client)
+            identity,tunneled=identify(client,addr[0],get_login_registry())
+            if isinstance(client,ProfileSocket):
+                if identity is None or not tunneled:raise ValueError('verified native tunnel required')
+                client.start_records()
+        except (ValueError,OSError,KeyError):
             client.close()
             return
         require_external = _env_bool("USDOF_LOGIN_REQUIRE_EXTERNAL_SESSION", True)
@@ -4134,7 +4301,8 @@ class GameServer:
         # Keep the ownership lifetime outside the large protocol loop. Every
         # return/exception, including an early connection rejection, clears it.
         try:
-            with self._delayed_response_connection(session_state, prefix):
+            from game.character.pvp_skill_profile import skill_connection
+            with skill_connection(session_state), self._delayed_response_connection(session_state, prefix):
                 self._handle_client_connection(
                     client, addr, local_port, identity=identity,
                     session_state=session_state, prefix=prefix,
@@ -4142,7 +4310,14 @@ class GameServer:
         finally:
             # Match this socket's registration on every exit, including policy
             # rejection and exceptions before the protocol loop is entered.
-            self.force_exp_notify.unregister_client(client)
+            try:
+                native_loadout_note = abort_native_loadout_plan(session_state, reason="game_connection_closed")
+                if native_loadout_note:
+                    self.log(f"[Game] connection close {prefix}; {native_loadout_note}")
+            except OSError as exc:
+                self.log(f"[Game] connection close {prefix}; native loadout cleanup error: {type(exc).__name__}")
+            finally:
+                self.force_exp_notify.unregister_client(client)
 
     def _handle_client_connection(
         self, client: socket.socket, addr, local_port: int | None = None,
@@ -4262,7 +4437,8 @@ class GameServer:
         p1_queue_step_mode = os.environ.get("USDOF_GAME_FOLLOWUP_QUEUE_STEP_MODE", "delay").strip().lower().replace("_", "-")
         with self._cleanup_death_tower_items_on_game_close(
                 session_state, connection_id=prefix
-        ), native_game_connection(self, session_state, client, identity=identity), \
+        ), native_game_connection(self, session_state, client, identity=identity) as game_owner, \
+                _party_close_observer(self, game_owner, buffer) as close_read, \
                 native_udp_connection(self, session_state, addr[0]), client, self._repo().game_connection_scope(), \
                 open_stream_capture(capture_path) as capture, \
                 self.hotpath_metrics.connection(prefix):
@@ -4331,7 +4507,8 @@ class GameServer:
                             connection_id=prefix, step_mode=p1_queue_step_mode,
                         )
                     except OSError as exc:
-                        self.log(f"[Game/ColdCharselect] recovery send failed: {exc!r}; closing client")
+                        close_read.caught("roster_recovery", exc)
+                        self.log(f"[Game/ColdCharselect] recovery send failed: {close_read.caught_kind}; closing client")
                         break
                     p1_piv_followup_queue = remaining + p1_piv_followup_queue
                     p1_waiting_for_piv_after = wait_key
@@ -4350,9 +4527,12 @@ class GameServer:
                     pump_collectbox_expiry(self, session_state, client)
                     from game.quest.daily_rollover import pump as pump_daily_rollover
                     pump_daily_rollover(self, session_state, client)
+                    from game.character.pet_progression import pump as pump_pet_progression
+                    pump_pet_progression(self, session_state, client)
                     pump_local_raid(self, session_state, client)
                 except OSError as exc:
-                    self.log('[Raid] progression send failed: %r; closing client' % (exc,))
+                    close_read.caught("progression", exc)
+                    self.log('[Raid] progression send failed: %r; closing client' % (close_read.caught_kind,))
                     break
                 disjoint_deadline = (
                     self.disjoint_item_001a.pending_batch_deadline(session_state)
@@ -4369,28 +4549,59 @@ class GameServer:
                             reason="quiet_window",
                         )
                     except OSError as exc:
+                        close_read.caught("disjoint_quiet", exc)
                         self.log(
                             "[Game] disjoint batch send failed: %s; closing client"
-                            % exc
+                            % close_read.caught_kind
                         )
                         break
                 self._drain_control_commands(control_context)
                 try:
                     self._drain_tournament_reward_manual_refresh(control_context)
                 except OSError as exc:
+                    close_read.caught("tournament", exc)
                     self.log(
                         "[Tournament] manual refresh send failed: %r; closing client"
-                        % (exc,)
+                        % (close_read.caught_kind,)
                     )
                     break
                 try:
                     self._drain_altar_due_packets(control_context)
                 except OSError as exc:
+                    close_read.caught("altar", exc)
                     self.log(
                         "[Altar] due packet send failed: %r; closing client"
-                        % (exc,)
+                        % (close_read.caught_kind,)
                     )
                     break
+                if getattr(session_state, '_cube_contract_due', None) is not None:
+                    from game.shop.cube_contract_dungeon import due_packets as cube_contract_packets
+                    try:
+                        packets = cube_contract_packets(self, session_state)
+                        if packets:
+                            self._send_control_packets(
+                                control_context, packets, command='cube.contract_tick', note='shared cube balance',
+                            )
+                    except OSError as exc:
+                        close_read.caught("cube_tick", exc)
+                        self.log(f"[CubeContract] refresh send failed: {close_read.caught_kind}; closing client")
+                        break
+                    except (ValueError, RuntimeError) as exc:
+                        self.log(f"[CubeContract] periodic debit failed: {exc}")
+                        session_state._cube_contract_due = None
+                if getattr(session_state, '_devil_weakness_withdrawal', None) is not None:
+                    from game.shop.devil_weakness import natural_recovery_packet
+                    try:
+                        packet = natural_recovery_packet(self, session_state)
+                        if packet is not None:
+                            self._send_control_packets(
+                                control_context, [packet], command='ordinary.weakness_tick',
+                                note='ordinary withdrawal vitality',
+                            )
+                    except OSError as exc:
+                        close_read.caught("weakness", exc)
+                        self.log(f"[Weakness] refresh send failed: {close_read.caught_kind}; closing client")
+                        break
                 poll_timeout = control_poll_seconds
                 disjoint_deadline = (
                     self.disjoint_item_001a.pending_batch_deadline(session_state)
@@ -4403,9 +4614,13 @@ class GameServer:
                 if idle_timeout > 0:
                     poll_timeout = min(poll_timeout, idle_timeout)
                 try:
-                    chunk = recv_game_chunk(client, poll_timeout)
+                    chunk = client.poll_game(poll_timeout) if hasattr(client,"poll_game") else recv_game_chunk(client, poll_timeout)
                 except socket.timeout:
                     if idle_timeout > 0 and (time.monotonic() - last_client_receive_at) >= idle_timeout:
+                        try:
+                            session_state._party_close_observed = 'idle_timeout'
+                        except Exception:
+                            pass  # Diagnostic only.
                         self.log(
                             "[Game] recv timeout; closing client "
                             "(idle USDOF_GAME_CLIENT_TIMEOUT; client may show channel full)"
@@ -4413,9 +4628,17 @@ class GameServer:
                         break
                     continue
                 except OSError as exc:
-                    self.log(f"[Game] recv failed: {exc}; closing client")
+                    try:
+                        session_state._party_close_observed = 'reset' if isinstance(exc, ConnectionResetError) else 'recv_error'
+                    except Exception:
+                        pass  # Diagnostic only, never used for reentry.
+                    self.log("[Game] receive error; closing client")
                     break
                 if not chunk:
+                    try:
+                        session_state._party_close_observed = 'eof'
+                    except Exception:
+                        pass  # Diagnostic only, never used for reentry.
                     self.log("[Game] client closed")
                     break
                 last_client_receive_at = time.monotonic()
@@ -4467,9 +4690,10 @@ class GameServer:
                                 ),
                             )
                         except OSError as exc:
+                            close_read.caught("disjoint_packet", exc)
                             self.log(
                                 "[Game] disjoint batch send failed: %s; closing client"
-                                % exc
+                                % close_read.caught_kind
                             )
                             return
                     hotpath_request = self.hotpath_metrics.begin_request(
@@ -4650,6 +4874,10 @@ class GameServer:
                             f" last_057f_profile={last_profile!r}"
                             f" channel_leave={int(channel_leave)}"
                         )
+                        try:
+                            session_state._party_close_observed = 'channel_leave' if channel_leave else 'cmd_0003'
+                        except Exception:
+                            pass  # Diagnostic only, never used for reentry.
                         if channel_leave and _env_bool("USDOF_GAME_CHANNEL_LEAVE_SEND_0007", False):
                             # Residual-full A/B only.
                             # Opcode 7 is RETURN_SELECT_CHARACTER in enum, NOT "return to channel list".
@@ -5723,6 +5951,10 @@ class GameServer:
                                 )
                             ):
                                 close_after_packet = True
+                                try:
+                                    session_state._party_close_observed = 'channel_leave'
+                                except Exception:
+                                    pass  # Diagnostic only, never used for reentry.
                                 decision_note += "; CHANNEL-LEAVE close after 0x057F settle"
                             # Cold S1/0001 原生发送 ff ff 02 的 C1/0008；首份 roster 已由
                             # real 0004 PIV 放行时，不再用同一请求重灌第二份完整 USERINFO。
@@ -5992,8 +6224,9 @@ class GameServer:
                                 )
                             previous_response_packet = response
                         except OSError as exc:
+                            close_read.caught("response", exc)
                             self.hotpath_metrics.finish_request()
-                            self.log(f"[Game] send response failed: {exc}; closing client handler")
+                            self.log(f"[Game] send response failed: {close_read.caught_kind}; closing client handler")
                             return
                     self.hotpath_metrics.finish_request()
                     # Channel page → character select (cold first entry OR Select Channel reentry).
@@ -6067,15 +6300,18 @@ class GameServer:
                                         ready, _, _ = select.select(
                                             [client], [], [], min(0.05, remaining)
                                         )
-                                    except (OSError, ValueError):
+                                    except (OSError, ValueError) as exc:
+                                        close_read.note("peek_select", exc)
                                         break
-                                    if not ready:
+                                    if not ready and not (hasattr(client,'profile_pending') and client.profile_pending()):
                                         continue
                                     try:
                                         peek = client.recv(4096)
-                                    except OSError:
+                                    except OSError as exc:
+                                        close_read.note("peek", exc)
                                         break
                                     if not peek:
+                                        close_read.note("peek")
                                         break
                                     buffer.extend(peek)
                                     capture.write(peek)
@@ -6400,7 +6636,7 @@ class GameServer:
                                                 capture,
                                                 want_flag=0,
                                                 want_opcode=0x0131,
-                                                timeout_ms=piv_timeout_ms,
+                                                timeout_ms=piv_timeout_ms, close_read=close_read,
                                                 connection_id=prefix,
                                             )
                                             if not piv_ok and not _env_bool(
@@ -6442,11 +6678,13 @@ class GameServer:
                                                 session_state=session_state,
                                             )
                                             previous_response_packet = equip_rest[-1][0]
-                                except OSError:
+                                except OSError as exc:
+                                    close_read.caught("enter_0131", exc)
                                     return
                                 # timed burst 完成：标记进房 settled，保证回页前无残留 wait
                                 try:
                                     session_state.enter_seria_in_progress = False
+                                    session_state.enter_game_pending = False
                                     session_state.enter_seria_settled = True
                                     session_state.enter_seria_post_settle_000e_sent = False
                                 except Exception:
@@ -6538,7 +6776,8 @@ class GameServer:
                                             + response.hex(" ")
                                         )
                                 except OSError as exc:
-                                    self.log("[Game/P1Gate] delayed followup send failed: " + str(exc) + "; closing client handler")
+                                    close_read.caught("followup", exc)
+                                    self.log("[Game/P1Gate] delayed followup send failed: " + close_read.caught_kind + "; closing client handler")
                                     return
                                 if index + 1 < len(delayed_response_packets):
                                     next_pkt, next_note = delayed_response_packets[index + 1]
@@ -6565,6 +6804,7 @@ class GameServer:
                             if enter_seria_after_0131:
                                 try:
                                     session_state.enter_seria_in_progress = False
+                                    session_state.enter_game_pending = False
                                     session_state.enter_seria_settled = True
                                 except Exception:
                                     pass

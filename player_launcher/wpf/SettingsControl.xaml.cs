@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -11,8 +11,33 @@ namespace DNFLogin {public partial class SettingsControl : UserControl {
 public SettingsControl(){InitializeComponent();AboutVersionText.Text=LauncherVersion.DisplayText;
  NavBase.Checked+=SubNav_Checked;NavAbout.Checked+=SubNav_Checked;
 
+ var settings=AppConfig.Settings;
+ if(!PartyPeerPolicy.NeedsChoice(settings.PartyPeerMode,settings.PartyPeerChoiceConfirmed,settings.PartyPeerIPv6Confirmed))
+     PeerRadio(settings.PartyPeerMode).IsChecked=true;
+ PeerAuto.Checked+=PeerModeChanged; PeerDual.Checked+=PeerModeChanged; PeerLocal.Checked+=PeerModeChanged; PeerPublic.Checked+=PeerModeChanged; PeerLan.Checked+=PeerModeChanged;
  ToggleExitPopup.IsChecked=AppConfig.Settings.ExitGamePopup;ToggleExitPopup.Checked+=ToggleExitPopup_Changed;ToggleExitPopup.Unchecked+=ToggleExitPopup_Changed;
  if(AppConfig.CloseAction==CloseAction.MinimizeToTray)RadioTray.IsChecked=true;else RadioExit.IsChecked=true; }
+private RadioButton PeerRadio(string mode)=>mode switch {
+    "auto4"=>PeerAuto, "auto46"=>PeerDual, "wan4"=>PeerPublic, "exactLAN"=>PeerLan, _=>PeerLocal };
+private bool syncingPeerMode;
+private void PeerModeChanged(object sender,RoutedEventArgs e)
+{
+    if (syncingPeerMode) return;
+    ConfirmPeerMode(ReferenceEquals(sender,PeerDual)?"auto46":ReferenceEquals(sender,PeerAuto)?"auto4":ReferenceEquals(sender,PeerPublic)?"wan4":ReferenceEquals(sender,PeerLan)?"exactLAN":"local");
+}
+internal void ConfirmPeerMode(string mode)
+{
+    if (PartyPeerPolicy.NeedsChoice(mode,true,mode=="auto46")) throw new ArgumentException(nameof(mode));
+    syncingPeerMode=true;
+    try { PeerRadio(mode).IsChecked=true; }
+    finally { syncingPeerMode=false; }
+    AppConfig.Settings.PartyPeerMode=mode;
+    AppConfig.Settings.PartyPeerChoiceConfirmed=true;
+    AppConfig.Settings.PartyPeerIPv6Confirmed=mode=="auto46";
+    if (!AppConfig.TrySave())
+        MessageBox.Show(Window.GetWindow(this),"选择仅在本次使用登录器时生效。配置保存失败，下次打开时请重新核对组队方式。",
+            "组队设置未保存",MessageBoxButton.OK,MessageBoxImage.Warning);
+}
 public void SaveState(){AppConfig.Save();}
 private void SubNav_Checked(object sender,RoutedEventArgs e){if(sender is not RadioButton rb)return;PageSettings.Visibility=ReferenceEquals(rb,NavBase)?Visibility.Visible:Visibility.Collapsed;PageAbout.Visibility=ReferenceEquals(rb,NavAbout)?Visibility.Visible:Visibility.Collapsed;}
 

@@ -98,6 +98,10 @@ def _match_selection_rewards(
             request.category_b,
         )
 
+    if not category.rewards:
+        return None, "empty_selection_category"
+    if any(item_id not in request.selected_item_ids for item_id in category.required_item_ids):
+        return None, "mandatory_selection_missing"
     reward_pool = list(category.rewards)
     def take_reward(
         pool: list[BoosterSelectionReward],
@@ -469,6 +473,12 @@ def build_selection_booster_grants(
     return grants, "ok"
 
 
+LEGACY_FAIRY_TAIL_BAG_IDS = frozenset((2682802, 2682806))
+LUNAR_2018_SUPREME_BOX_II = 490701791
+LUNAR_2018_SWORDSMAN_AVATAR_BOX = 490701779
+LUNAR_2018_EPIC_WEAPON_STONE = 490701769
+
+
 class UseBoosterItem00A0Service:
     def __init__(self, server: Any) -> None:
         self.server = server
@@ -515,6 +525,8 @@ class UseBoosterItem00A0Service:
             character_level = repo.get_character_level_job(character_id)
             if character_level is None or not resolve_item_metadata(source_item_id).is_level_allowed(character_level[0]):
                 return self._failure("attendance_box_level_required item=%d" % source_item_id)
+        if source_item_id in LEGACY_FAIRY_TAIL_BAG_IDS:
+            return self._failure("fairy_tail_historical_material_source_unavailable")
         direct_definition = resolve_booster_item(source_item_id)
         selection_definition = (
             None
@@ -584,6 +596,20 @@ class UseBoosterItem00A0Service:
             )
 
         source_metadata = resolve_item_metadata(source_item_id)
+        # The CN outer box opens on any job. The account-bound avatar box
+        # retains its own job restriction when it is opened.
+        grants_original_supreme_bundle = (
+            source_item_id == LUNAR_2018_SUPREME_BOX_II
+            and len(grants) == 2
+            and {grant.item_id for grant in grants}
+            == {LUNAR_2018_SWORDSMAN_AVATAR_BOX, LUNAR_2018_EPIC_WEAPON_STONE}
+            and all(
+                grant.count == 1 and grant.metadata.is_stackable
+                and grant.metadata.normalized_attach_type() == "account"
+                for grant in grants
+            )
+        )
+        exchange_material = selection_definition.exchange_material if selection_definition is not None else None
         ok, settlement_note, detail = repo.open_cera_package(
             account_id=account_id,
             character_id=character_id,
@@ -592,6 +618,9 @@ class UseBoosterItem00A0Service:
             grants=grants,
             source_metadata=source_metadata,
             allowed_source_types=allowed_source_types,
+            expected_material_item_id=exchange_material[0] if exchange_material else 0,
+            material_count=exchange_material[1] if exchange_material else 0,
+            enforce_reward_job_restrictions=not grants_original_supreme_bundle,
             now_unix=now_unix,
         )
         if not ok:

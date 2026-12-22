@@ -24,6 +24,7 @@ Phase A enter-select S2C (friend DFOUSServer / 副本实现A.md):
 
   S0/0x02FD LICENSE_DUNGEON_PERMISSION u16 count + (u32 dungeon_id, u32 license_level, u32 field3) [codec9]
   S0/0x02FE LICENSE_DUNGEON_CLEAR_INFO u8 schedule key (Dark Elf Ruins only) [codec10]
+  S0/0x0301 Dark Elf Ruins remaining daily entries (u8) [codec13]
   S0/0x0005 DUNGEON_PERMISSION  u16 count + (u32 id + u8 state)*  [codec5]
   S0/0x0017 USER_AREA           area forced 0xFF                  [codec9]
   S0/0x0003 USER_STATE          count=1, userId, state=1          [codec3]
@@ -79,6 +80,7 @@ import time
 from typing import Any
 
 from game.character.payloads import build_user_area
+from game.dungeon import day_of_dungeon
 from game.character.adventure_group import is_recommended_dungeon_level
 from game.chain_loader import load_chain
 from game.drop.room_drop_preload import preload_room_drops_before_visibility
@@ -217,7 +219,6 @@ validate_another_arad_selection = _another_arad.validate_another_arad_selection
 _hundred_floor_progress = load_chain("helper-hundred_floor_tower_progress.py")
 tower_kind_for_dungeon = _hundred_floor_progress.tower_kind_for_dungeon
 correct_stale_dungeon_request = _hundred_floor_progress.correct_stale_dungeon_request
-build_grief_progress_050e = _hundred_floor_progress.build_grief_progress_050e
 TowerEnterFlow = load_chain("flow-tower_enter.py").TowerEnterFlow
 _altar_random = load_chain("flow-altar-random.py")
 AltarRandomFlow = _altar_random.AltarRandomFlow
@@ -506,6 +507,15 @@ def build_enter_select_dungeon_001b(user_id: int) -> bytes:
     if layout in {"s4", "s4a12", "s4_legacy", "legacy19"}:
         return build_enter_select_dungeon_001b_s4_legacy(user_id)
     return build_enter_select_dungeon_001b_us(user_id)
+
+
+
+class _ArenaEntryRejected(Exception):
+    """Carry native refusal packets out of the rolled-back SQLite scope."""
+
+    def __init__(self, packets: list[bytes], note: str):
+        self.packets = packets
+        self.note = note
 
 
 class DungeonEnter000F0010Service:
@@ -964,6 +974,12 @@ class DungeonEnter000F0010Service:
             if not ids:
                 ids = list(range(1, 21))
 
+        if day_of_dungeon.is_activity_area(tid_i, aid_i):
+            open_ids = set(day_of_dungeon.open_dungeon_ids())
+            ids = [dungeon_id for dungeon_id in area_ids if dungeon_id in open_ids]
+        else:
+            ids = [dungeon_id for dungeon_id in ids if dungeon_id not in day_of_dungeon.DUNGEON_IDS]
+
         if max_n and len(ids) > max_n:
             ids = ids[:max_n]
         rows = [(int(i), _state_for_dungeon(int(i))) for i in ids]
@@ -1011,6 +1027,8 @@ class DungeonEnter000F0010Service:
 
         town_id = pick("pre_select_town_id", "town_id", 1) & 0xFF
         area_id = pick("pre_select_area_id", "area_id", 0) & 0xFF
+        if day_of_dungeon.is_activity_area(town_id, area_id):
+            return "dungeon_login_recovery=skip day_of_dungeon_town"
         if area_id == 0xFF:
             return "dungeon_login_recovery=skip area=ff"
         pos_x = pick("pre_select_pos_x", "pos_x", 474)
@@ -1143,7 +1161,12 @@ class DungeonEnter000F0010Service:
             except Exception as exc:
                 notes.append("S0/0164 skip err=%r tag=%s" % (exc, tag))
                 return
-            body_0164 = build_clear_quest_list_0164(finished_ids)
+            if day_of_dungeon.is_activity_area(perm_town, perm_area):
+                visible_ids = [dungeon_id for dungeon_id, _ in entries]
+                body_0164 = day_of_dungeon.selector_quest_snapshot(finished_ids, visible_ids)
+                notes.append(f"day_of_dungeon selector_dungeons={visible_ids}")
+            else:
+                body_0164 = build_clear_quest_list_0164(finished_ids)
             flag = _env_int("USDOF_GAME_DUNGEON_ENTER_0164_FLAG", 0) & 0xFF
             mode = os.environ.get("USDOF_GAME_DUNGEON_ENTER_0164_MODE", "codec")
             pkt, used = self._emit(flag, 0x0164, body_0164, mode)
@@ -1300,6 +1323,15 @@ class DungeonEnter000F0010Service:
         ):
             _append_license_dungeon_02fe(tag="pre_ui")
 
+        if select_worldmap_id == LICENSE_DUNGEON_WORLDMAP_ID and character_id:
+            remaining = _license_dungeon.license_dungeon_remaining_entries(
+                self.server._repo(), int(character_id)
+            )
+            if remaining is not None:
+                packet, mode = self._emit(0, 0x0301, bytes([remaining]), "codec")
+                packets.append(packet)
+                notes.append("S0/0301 mode=%s license_dungeon_remaining=%d" % (mode, remaining))
+
         # GuildDungeon.wdm evaluates its purification table while painting.
         if (
             select_worldmap_id == GUILD_DUNGEON_WORLDMAP_ID
@@ -1381,11 +1413,11 @@ class DungeonEnter000F0010Service:
                 % (flag, used, len(body_0003), len(pkt), user_id, user_state)
             )
 
-        # 3) UDP host unavailable
+        # 3) Native party host slot
         if _env_bool("USDOF_GAME_DUNGEON_ENTER_SEND_001A", True):
-            # Preserve the existing solo slot; 00 is not a UDP-disable flag.
-            # Native multiplayer requires its actual party/endpoint producer.
-            body_001a = build_party_host_slot(0)
+            selection = getattr(session, "_normal_party_selector", None)
+            host_slot = selection.host_slot if selection is not None else 0
+            body_001a = build_party_host_slot(host_slot)
             flag = _env_int("USDOF_GAME_DUNGEON_ENTER_001A_FLAG", 0) & 0xFF
             mode = os.environ.get("USDOF_GAME_DUNGEON_ENTER_001A_MODE", "codec")
             pkt, used = self._emit(flag, 0x001A, body_001a, mode)
@@ -1394,34 +1426,6 @@ class DungeonEnter000F0010Service:
                 "S%d/001A mode=%s plain=%d wire=%d"
                 % (flag, used, len(body_001a), len(pkt))
             )
-
-        # Stage3 S0/050E stores the account's cleared Grief Tower floor before
-        # 001B creates the select UI. Restrict it to gates whose permission set
-        # actually contains the Grief Tower entry.
-        if any(
-            tower_kind_for_dungeon(int(dungeon_id)) == "grief"
-            for dungeon_id, _state in entries
-        ):
-            try:
-                repo = self.server._repo()
-                account_id = int(getattr(character, "account_id", 0) or 0)
-                if account_id <= 0 and character_id is not None:
-                    account_id = int(
-                        repo.get_account_id_for_character(int(character_id)) or 0
-                    )
-                progress = repo.get_hundred_floor_tower_progress(
-                    account_id,
-                    "grief",
-                )
-                body_050e = build_grief_progress_050e(progress)
-                pkt, used = self._emit(0, 0x050E, body_050e, "codec")
-                packets.append(pkt)
-                notes.append(
-                    "S0/050E mode=%s plain=%d wire=%d grief_cleared_floor=%d tag=pre_ui"
-                    % (used, len(body_050e), len(pkt), progress)
-                )
-            except Exception as exc:
-                notes.append("S0/050E skip grief_progress err=%r" % (exc,))
 
         # 4) ENTER_SELECT US long body
         if _env_bool("USDOF_GAME_DUNGEON_ENTER_SEND_001B", True):
@@ -1460,13 +1464,13 @@ class DungeonEnter000F0010Service:
                 0x0164: 0,
                 0x02FD: 1,
                 0x02FE: 2,
+                0x0301: 2,
                 0x02E6: 3,
                 0x0005: 4,
                 0x0017: 5,
                 0x0002: 6,
                 0x0003: 7,
                 0x001A: 8,
-                0x050E: 9,
                 0x001B: 10,
                 0x0009: 11,
             }
@@ -1585,6 +1589,12 @@ class DungeonEnter000F0010Service:
             )
             return [], note
 
+        from game.imperial_arena_select import at_arena_selector_gate
+        from game.imperial_arena_channel import is_arena_channel
+
+        if is_arena_channel(session) and not at_arena_selector_gate(session):
+            return [], f"{base}; reject=arena_selector_requires_48_1"
+
         # Soft preselect: already in select UI and non-zero id -> cache only.
         if (
             session is not None
@@ -1625,12 +1635,136 @@ class DungeonEnter000F0010Service:
         session: Any = None,
         another_arad_selection: Any = None,
     ) -> tuple[list[bytes], str]:
-        if another_arad_selection is None:
-            clear_another_arad_session(session)
-        parsed = parse_0010_plain(body)
+        if (
+            _env_bool("USDOF_IMPERIAL_ARENA_ADMISSION", False)
+            and _env_bool("USDOF_GAME_DUNGEON_ENTER_HANDLE", True)
+            and _env_bool("USDOF_GAME_DUNGEON_ENTER_GRANT", False)
+        ):
+            from game.imperial_arena_select import at_arena_selector_gate
+
+            if (
+                at_arena_selector_gate(session)
+                and session.in_dungeon_select
+                and session.dungeon_select_active
+            ):
+                return self._handle_arena_admission_0010(
+                    body, session=session, another_arad_selection=another_arad_selection
+                )
+        return self._prepare_0010(
+            body, session=session, another_arad_selection=another_arad_selection
+        )
+
+    def _handle_arena_admission_0010(
+        self, body: bytes, *, session: Any, another_arad_selection: Any,
+    ) -> tuple[list[bytes], str]:
+        from copy import deepcopy
+        from datetime import datetime, timezone
+
+        from game.imperial_arena_admission import AdmissionDenied, admit_prepared, service_day_id
+        from game.imperial_arena_lobby import enabled as arena_lobby_enabled
+        from game.normal_party import current as current_normal_party
+
+        def refuse(reason: str) -> tuple[list[bytes], str]:
+            packet, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+            return [packet], f"C1/0010; reject={reason}"
+
+        if not _env_bool("USDOF_IMPERIAL_ARENA_DAILY_PLAN", False):
+            return refuse("arena_admission_requires_daily_plan")
+        if another_arad_selection is not None or current_normal_party(self.server, session) is not None:
+            return refuse("arena_admission_requires_own_paired_roster")
+
+        account = int(session.account_id or 0)
+        character = int(session.selected_character_id or 0)
+        if character <= 0 or account <= 0 or account != int(self.server.account_id or 0):
+            return refuse("arena_admission_owner_unavailable")
+
+        repo = self.server._repo()
+        try:
+            with repo.inventory_transaction_scope() as conn:
+                if getattr(conn, "dialect", None) != "mysql" and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='imperial_arena_rosters'"
+                ).fetchone() is None:
+                    raise AdmissionDenied("arena_roster_not_registered")
+                roster = conn.execute(
+                    "SELECT first_character_id, second_character_id "
+                    "FROM imperial_arena_rosters WHERE account_id=?",
+                    (account,),
+                ).fetchone()
+                if roster is None:
+                    raise AdmissionDenied("arena_roster_not_registered")
+                if character not in roster:
+                    raise AdmissionDenied("arena_selected_character_not_in_roster")
+
+                draft = deepcopy(session)
+                prepared_at = datetime.now(timezone.utc)
+                packets, note = self._prepare_0010(body, session=draft, arena_clock=prepared_at)
+                expected = [b"\x00\x1c\x00", b"\x00\x1d\x00"]
+                frames = [packet[:3] for packet in packets if packet[:3] in expected]
+                if not frames:
+                    raise _ArenaEntryRejected(packets, note)
+                binding = draft.imperial_arena_room_binding
+                if (
+                    frames != expected or not draft.in_dungeon_run or binding is None
+                    or binding.character_id != character
+                    or binding.channel_id != session.selected_channel_id
+                    or binding.run_started != draft.dungeon_run_started_monotonic
+                    or binding.start_map_id != draft.dungeon_map_index
+                    or binding.schedule.dungeon_id != draft.selected_dungeon_id
+                ):
+                    raise AdmissionDenied("arena_native_entry_incomplete")
+
+                committed_at = datetime.now(timezone.utc)
+                if binding.schedule.day != service_day_id(committed_at):
+                    raise AdmissionDenied("arena_entry_crossed_day_boundary")
+
+                # Neither packets nor the newly prepared session escape before this commit.
+                # The native 0010 and ledger share this repository transaction.
+                admission = admit_prepared(
+                    repo, account, character, tuple(roster), binding.schedule.dungeon_id,
+                    minimum_level=90, configuration_sha256=binding.schedule.fingerprint,
+                    now=committed_at, paid_only=arena_lobby_enabled(),
+                )
+                draft.imperial_arena_run_id = admission.run_id
+                if _env_bool("USDOF_IMPERIAL_ARENA_ROUND_REWARD", False):
+                    from game.imperial_arena_settlement import ArenaSettlementCursor
+
+                    draft.imperial_arena_settlement_cursor = ArenaSettlementCursor(
+                        binding, account, character, admission.roster, admission.run_id,
+                        draft.dungeon_run_generation,
+                    )
+                result = (packets, f"{note}; arena_admission_charged={admission.charged}")
+        except _ArenaEntryRejected as exc:
+            return exc.packets, exc.note
+        except AdmissionDenied as exc:
+            return refuse(str(exc))
+
+        session.__dict__ = draft.__dict__
+        return result
+
+    def _prepare_0010(
+        self,
+        body: bytes,
+        *,
+        session: Any = None,
+        another_arad_selection: Any = None,
+        arena_clock: Any = None,
+    ) -> tuple[list[bytes], str]:
         handle_on = _env_bool("USDOF_GAME_DUNGEON_ENTER_HANDLE", True)
         grant_on = _env_bool("USDOF_GAME_DUNGEON_ENTER_GRANT", False)
         cid = self._cid(session)
+        fatigue_run = getattr(session, "_ordinary_fatigue_run", None)
+        if (
+            handle_on and grant_on and another_arad_selection is None and arena_clock is None
+            and fatigue_run is not None and getattr(session, "in_dungeon_run", False)
+            and not getattr(session, "in_dungeon_select", False)
+            and getattr(session, "dungeon_clear_phase", 0) < 2
+            and getattr(session, "_ordinary_select_request", None) == (fatigue_run[0], cid, body)
+        ):
+            # Rebuilding the first room would assign a new fatigue operation key.
+            return [], "C1/0010 SELECT_DUNGEON ignored=ordinary_select_replay"
+        if another_arad_selection is None:
+            clear_another_arad_session(session)
+        parsed = parse_0010_plain(body)
         if cid is not None and int(cid) > 0:
             try:
                 from game.quest.default_unlocks import apply_default_unlocks
@@ -1722,6 +1856,20 @@ class DungeonEnter000F0010Service:
                 "chain_file=game/chains/flow-dungeon_enter.py"
                 % base
             )
+        from game.imperial_arena_select import ARENA_DUNGEONS, can_enter_arena_dungeon
+        from game.imperial_arena_channel import is_arena_channel
+
+        if is_arena_channel(session) or int(dungeon_id) in ARENA_DUNGEONS:
+            if not can_enter_arena_dungeon(session, int(dungeon_id), character_level):
+                refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                return [refused], f"{base}; reject=arena_entry_outside_48_1_selector"
+        if int(dungeon_id) in day_of_dungeon.DUNGEON_IDS:
+            reason = day_of_dungeon.entry_denial(
+                int(dungeon_id), self.server._repo(), int(cid or 0), session
+            )
+            if reason:
+                refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                return [refused], f"{base}; reject=day_of_dungeon_{reason}"
         license_limit = _license_dungeon.license_dungeon_entry_limit(int(dungeon_id))
         if license_limit is not None and (
             session is None or not getattr(session, "selected_character_id", None)
@@ -1867,6 +2015,7 @@ class DungeonEnter000F0010Service:
             # the new snapshot after its final MAP is bound below.
             clear_pending_weapon_avatar_render(session)
 
+        from game.character.collectbox_buff_panel import refresh_dungeon_skills
         tower_handled, tower_packets, tower_note = (
             self.tower_enter.try_enter_death_tower(
                 dungeon_id=int(dungeon_id),
@@ -1877,6 +2026,7 @@ class DungeonEnter000F0010Service:
         )
         if tower_handled:
             clear_altar_session(session)
+            tower_packets[:0] = refresh_dungeon_skills(self.server, session, cid)
             recovery_note = self._persist_dungeon_login_recovery(
                 character_id=cid,
                 session=session,
@@ -1895,6 +2045,7 @@ class DungeonEnter000F0010Service:
             session=session,
         )
         if altar_handled:
+            altar_packets[:0] = refresh_dungeon_skills(self.server, session, cid)
             recovery_note = self._persist_dungeon_login_recovery(
                 character_id=cid,
                 session=session,
@@ -2041,6 +2192,27 @@ class DungeonEnter000F0010Service:
                     start.get("path") or "",
                 )
             )
+        arena_schedule = None
+        if int(dungeon_id) in ARENA_DUNGEONS and _env_bool("USDOF_IMPERIAL_ARENA_DAILY_PLAN", False):
+            from datetime import datetime, timezone
+            from pvf.pvf_runtime import get_or_open_shared_reader
+            from game.dungeon.imperial_arena_day import ArenaRoomBinding, build_schedule, validate_round_room
+
+            try:
+                arena_schedule = build_schedule(
+                    get_or_open_shared_reader(), arena_clock or datetime.now(timezone.utc), int(dungeon_id)
+                )
+                arena_maze = _dungeon_start_room._load_maze_details(int(dungeon_id), int(start.get("maze_index") or 0))
+                arena_start = validate_round_room(
+                    arena_schedule, arena_maze, _dungeon_start_room.resolve_map_id_for_cell,
+                    load_map_monsters, int(start.get("basis_level") or 0),
+                )
+                if arena_start != map_index:
+                    raise ValueError("daily layout does not match validated entry map")
+            except (KeyError, ValueError, FileNotFoundError) as exc:
+                refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                return [refused], f"{base}; reject=arena_daily_plan_invalid:{exc}"
+        hatchery_transition = raid_hooks is not None and raid_hooks.begin_hatchery_transition(session)
         # Tournament MAPs own their one-cell arena and cannot be overlaid with
         # a random Hell Party room.
         hell_requested = (
@@ -2162,7 +2334,17 @@ class DungeonEnter000F0010Service:
             actor_first_seq = raid_plan.actor_base
         # Use the resolved dungeon's PVF fatigue flags. Raid/tower paths keep
         # their own entry budgets; ordinary loading ACKs debit new rooms.
-        if session is not None and (raid_plan is None or ordinary_plan):
+        if arena_clock is not None and session is not None:
+            from game.character.fatigue_flow import dungeon_rule
+
+            # The two arena PVF entries are fatigue-free. The generic fatigue
+            # initializer requires a separate SQLite write transaction.
+            if arena_schedule is None or dungeon_rule(int(dungeon_id)) != (0, True):
+                refused, _ = self._emit(1, 0x0010, b'\x00\x13\x00', 'codec')
+                return [refused], f'{base}; reject=arena_admission_requires_fatigue_free_pvf'
+            session._ordinary_fatigue_run = None
+            session._ordinary_fatigue_room_costs = None
+        elif session is not None and (raid_plan is None or ordinary_plan):
             from game.character.fatigue_flow import prepare_run, login_balance, native_body
             if not prepare_run(self.server, session, int(dungeon_id)):
                 balance = login_balance(self.server._repo(), int(cid))
@@ -2325,6 +2507,17 @@ class DungeonEnter000F0010Service:
         if tower_kind is not None and session is not None:
             from pvf.adventure_group_index import cn_adventure_traits_enabled
 
+            # Never consume a tower attempt on a MySQL installation awaiting
+            # the settlement migration. SQLite creates the table transactionally.
+            repo = self.server._repo()
+            if getattr(repo, "mysql_backend", None) is not None:
+                try:
+                    with repo.open(read_snapshot=True) as db:
+                        db.execute("SELECT character_id, run_id, account_id, dungeon_id, floor_no, elapsed_ms,"
+                                   " item_id, item_count, gold, mail_id FROM hundred_floor_tower_settlements LIMIT 0")
+                except Exception as exc:
+                    refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                    return [refused], "%s; reject=tower_receipt_schema error=%s" % (base, type(exc).__name__)
             if cn_adventure_traits_enabled():
                 from game.quest.quest_index import daily_quest_day_key
 
@@ -2395,6 +2588,8 @@ class DungeonEnter000F0010Service:
             session.dungeon_run_generation = (
                 int(getattr(session, "dungeon_run_generation", 0) or 0) + 1
             )
+            from game.dungeon.hundred_floor_result import begin as begin_tower_challenge
+            begin_tower_challenge(session, cid, int(dungeon_id))
             if cn_tower_admitted:
                 session.tower_entry_display_generation = session.dungeon_run_generation
             session.dungeon_death_pending = False
@@ -2477,6 +2672,14 @@ class DungeonEnter000F0010Service:
             # complete.  It is monotonic so wall-clock changes cannot alter a
             # player's recorded dungeon duration.
             session.dungeon_run_started_monotonic = time.monotonic()
+            session.imperial_arena_room_binding = None
+            session.imperial_arena_run_id = None
+            session.imperial_arena_settlement_cursor = None
+            if arena_schedule is not None:
+                session.imperial_arena_room_binding = ArenaRoomBinding(
+                    arena_schedule, session.selected_channel_id, int(cid),
+                    session.dungeon_run_started_monotonic, map_index,
+                )
             session.dungeon_run_play_time_ms = None
             session.license_settlement = None
             session.dungeon_run_best_time_ms = None
@@ -2519,7 +2722,7 @@ class DungeonEnter000F0010Service:
             )
             begin_weekly_attendance_run(
                 session, str(start.get("path") or ""),
-                recommended=recommended_dungeon, raid=raid_plan is not None,
+                recommended=recommended_dungeon, raid=raid_plan is not None and not ordinary_plan,
             )
             # 房间掉落 LCG / 场景槽：每局重新 seed（时间熵），避免多次进本掉落序列固定。
             # maze 拓扑仍用上面的 deterministic `seed`；掉落流必须独立随机化。
@@ -2632,6 +2835,7 @@ class DungeonEnter000F0010Service:
                 if bindings:
                     passive_extra = generate_passive_object_item_entries(
                         session, spo_items, passive_objects=room_passive_objects,
+                        room_cell=(int(session.dungeon_cell_x), int(session.dungeon_cell_y)),
                     )
                 preview = [
                     "object%d<-group%d:%d@%d" % (
@@ -2703,6 +2907,24 @@ class DungeonEnter000F0010Service:
                     )
                 )
             )
+        if hatchery_transition:
+            leave = load_chain("flow-dungeon_leave_select.py").DungeonLeaveSelectService(self.server)
+            exit_packets, snap = leave.build_hatchery_scene_exit(session, character)
+            user_id = int(cid) & 0xFFFF
+            selection_area = build_user_area(
+                character_id=user_id, town_id=snap["town_id"], area_id=0xFF,
+                pos_x=snap["pos_x"], pos_y=snap["pos_y"],
+                direction=snap["direction"], state=snap["state"],
+            )
+            selection_state = _env_int("USDOF_GAME_DUNGEON_ENTER_USER_STATE", 0x01) & 0xFF
+            packets.extend(exit_packets)
+            packets.extend([
+                self._emit(0, 0x0017, selection_area, "codec")[0],
+                self._emit(0, 0x0003, build_enter_select_user_state(user_id, selection_state), "codec")[0],
+                self._emit(0, 0x001B, build_enter_select_dungeon_001b(user_id), "codec")[0],
+            ])
+            notes.append("hatchery_scene_exit=0003/0017/0018/00CA before_select=0017/0003/001B")
+
         # Install the solo actor only for an accepted dungeon. The body is
         # still the selector-era dungeon_id=0 roster, before the real 001C/001D.
         from game.normal_party import current as current_normal_party
@@ -2757,19 +2979,11 @@ class DungeonEnter000F0010Service:
                     int(another_arad_selection.crack_quest_id),
                 )
             )
-        if cid is not None and session is not None and not is_tournament_run:
-            from game.character.collectbox_buff import FeatureError
-            from game.character.collectbox_buff_panel import dungeon_skill_projection, enabled
-            if enabled() and int(getattr(session, "account_id", 0) or 0) > 0:
-                try:
-                    skill_body = dungeon_skill_projection(
-                        self.server._repo(), (int(cid), int(session.account_id)))
-                except FeatureError:
-                    skill_body = None
-                if skill_body:
-                    packets.append(self.server._codec_response(0, 0x0013, skill_body))
-                    session.buff_projected_character_id = int(cid)
-                    notes.append("BUFF registered skill projection")
+        if not is_tournament_run:
+            registered = refresh_dungeon_skills(self.server, session, cid)
+            if registered:
+                packets.extend(registered)
+                notes.append("BUFF registered skill projection")
         pkt_c, mode_c = self._emit(0, 0x001C, body_001c, "codec")
         packets.append(pkt_c)
         notes.append(
@@ -2958,4 +3172,13 @@ class DungeonEnter000F0010Service:
                 ", ".join(notes + [recovery_note]),
             )
         )
+        fatigue_run = getattr(session, "_ordinary_fatigue_run", None)
+        if (
+            fatigue_run is not None and raid_plan is None and another_arad_selection is None
+            and arena_clock is None and not is_arena_channel(session) and not cn_tower_admitted
+            and not is_tournament_run and license_limit is None and not is_special_dungeon(int(dungeon_id))
+            and int(dungeon_id) not in day_of_dungeon.DUNGEON_IDS
+            and current_normal_party(self.server, session) is None
+        ):
+            session._ordinary_select_request = (fatigue_run[0], cid, body)
         return packets, note

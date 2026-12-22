@@ -17,6 +17,7 @@ import re
 import threading
 from typing import Dict, List, Optional, Tuple
 
+from game.content_blocking import UNAVAILABLE_JOB_CONTAINERS, unavailable_job_equipment_ids
 from game.drop.dnf_lcg import DnfLcg
 from game.drop.monster_drop_config import get_monster_drop_config
 from game.drop.pvf_section import parse_lst_entries
@@ -235,7 +236,11 @@ class EquipStackablePools:
             grade = int(monster_level) + int(offset)
             if grade < 1 or grade > 200:
                 continue
-            result.extend(self.stackable_pool.get(_pool_key(grade, rarity), []))
+            result.extend(
+                (item_id, weight)
+                for item_id, weight in self.stackable_pool.get(_pool_key(grade, rarity), ())
+                if item_id not in UNAVAILABLE_JOB_CONTAINERS
+            )
         return result
 
     def _collect_equips(
@@ -244,11 +249,16 @@ class EquipStackablePools:
         result: List[Tuple[int, int]] = []
         if down < 0 or up <= 0:
             return result
+        unavailable = unavailable_job_equipment_ids()
         for offset in range(-int(down), int(up)):
             grade = int(monster_level) + int(offset)
             if grade < 1 or grade > 200:
                 continue
-            result.extend(self.equip_pool.get(_pool_key(grade, rarity), []))
+            result.extend(
+                (item_id, weight)
+                for item_id, weight in self.equip_pool.get(_pool_key(grade, rarity), ())
+                if item_id not in unavailable
+            )
         return result
 
     def choose_stackable(self, lcg: DnfLcg, monster_level: int, rarity: int) -> int:

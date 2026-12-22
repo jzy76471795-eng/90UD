@@ -1,4 +1,4 @@
-"""Historical achievement completion supports replay without reward duplication."""
+"""Historical achievement access and one-time rewarded replay."""
 from __future__ import annotations
 
 import sqlite3
@@ -6,6 +6,7 @@ import sqlite3
 
 ARCHIVE_TABLE = "character_achievement_refresh_archive"
 REFRESH_KEY = "achievement-reopen-20261202"
+REWARDED_REFRESH_KEY = "achievement-reopen-with-rewards-20261202"
 
 
 def is_player_achievement(meta) -> bool:
@@ -30,6 +31,21 @@ def archived_achievement_flags_in_db(conn, character_id: int) -> dict[int, int]:
 def archived_achievement_flags(repo, character_id: int) -> dict[int, int]:
     read = getattr(repo, "read_archived_achievement_flags", None)
     return read(character_id) if callable(read) else {}
+
+
+
+def rewarded_achievement_replay_enabled(repo) -> bool:
+    with repo.open() as conn:
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM character_achievement_refresh_batches WHERE refresh_key = ?",
+                (REWARDED_REFRESH_KEY,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table: character_achievement_refresh_batches" not in str(exc):
+                raise
+            return False
+        return row is not None
 
 
 def finished_quest_access_rows(repo, character_id: int) -> list[tuple[int, int]]:

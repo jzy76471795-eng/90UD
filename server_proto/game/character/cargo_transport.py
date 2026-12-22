@@ -2,6 +2,7 @@
 from functools import lru_cache
 import re
 import struct
+import time
 
 from game.character.inventory_item_view import InventoryItemView
 from game.character.item_metadata import resolve_item_metadata
@@ -14,8 +15,15 @@ OPCODE = 0x022E
 REQUEST = struct.Struct("<HHBI")
 ACK = struct.Struct("<BHHHHB")
 STONE_ACTION = "[cargo transport stone]"
-SUPPORTED_RULES = frozenset({4000, 4001, 4006, 4007, 4028})
+SUPPORTED_RULES = frozenset({4000, 4001, 4006, 4007, 4017, 4018, 4024, 4025, 4027, 4028, 4031})
 UNTRADABLE_SPECIAL_EQUIPMENT_RULE = 4006
+SUMMER_TITLE_RULE = 4017
+SUMMER_EQUIPMENT_RULE = 4018
+TIMED_STONE_ITEMS = {
+    490700206: SUMMER_EQUIPMENT_RULE, 490700207: SUMMER_TITLE_RULE,
+    490701769: 4024, 490701770: 4025,
+    490702373: 4027, 490740001: 4031,
+}
 ITEM_FIELDS = (
     "item_template_id", "item_kind", "stack_count", "instance_value", "durability",
     "seal_flag", "option_value", "expire_time", "marker_16", "extra_json",
@@ -36,9 +44,13 @@ def _stone_rule(rule_id):
         "cargo transport stone grade", "cargo transport stone rarity weight",
         "cargo transport stone enable equip type", "cargo transport stone except index",
         "cargo transport stone include index", "cargo transport stone except etc", "ui index",
-    } or fields["cargo transport stone include index"]:
+    }:
         raise ValueError("unexpected cargo transport rule fields")
-    if set(fields["cargo transport stone except etc"]) != {"growthType", "periodEquipment"}:
+    includes = frozenset(map(int, fields["cargo transport stone include index"]))
+    if bool(includes) != (rule_id == SUMMER_TITLE_RULE):
+        raise ValueError("unexpected cargo transport include list")
+    expected_exceptions = set() if rule_id == SUMMER_TITLE_RULE else {"growthType", "periodEquipment"}
+    if set(fields["cargo transport stone except etc"]) != expected_exceptions:
         raise ValueError("unexpected cargo transport exceptions")
     grades = tuple(map(int, fields["cargo transport stone grade"]))
     if not grades or len(grades) % 3 or any(cost != 1 for cost in grades[2::3]):
@@ -51,20 +63,27 @@ def _stone_rule(rule_id):
     if not types or any(low > high for low, high in bands):
         raise ValueError("invalid cargo transport eligibility")
     exclusions = frozenset(map(int, fields["cargo transport stone except index"]))
-    return bands, frozenset(weights[::2]), types, exclusions
+    if includes & exclusions:
+        raise ValueError("conflicting cargo transport lists")
+    return bands, frozenset(weights[::2]), types, exclusions, includes
 
 
 def _eligible_equipment(row, rule_id):
     meta = resolve_item_metadata(row["item_template_id"])
-    bands, rarities, equip_types, exclusions = _stone_rule(rule_id)
+    bands, rarities, equip_types, exclusions, includes = _stone_rule(rule_id)
+    # The Lunar Festival cap is the required equipment level, as in the NPC transfer.
+    level = meta.minimum_level if rule_id in (4024, 4025) else meta.grade
     if (not meta.is_equipment or meta.is_avatar or meta.rarity not in rarities
             or meta.item_id in exclusions
             or f"[{meta.equipment_type.strip('[]')}]" not in equip_types
-            or not any(low <= meta.grade <= high for low, high in bands)
+            or not any(low <= level <= high for low, high in bands)
             or row["item_kind"] != "equipment" or row["stack_count"] != 1
             or row["equipment_lock_id"] or row["sort_lock_flag"] or row["pet_serial_or_handle"]
             or row["expire_time"] or meta.usable_period_days or meta.expiration_timestamp
             or meta.daily_delete):
+        return False
+    if rule_id == SUMMER_TITLE_RULE and (meta.item_id not in includes
+            or meta.normalized_attach_type() != "sealing" or row["seal_flag"]):
         return False
     if rule_id == UNTRADABLE_SPECIAL_EQUIPMENT_RULE and meta.is_tradable_instance(row["seal_flag"]):
         return False
@@ -74,6 +93,14 @@ def _eligible_equipment(row, rule_id):
         r"(?m)^\[(?:grow(?:th)?(?: type| equipment| level)?|growtype|growthtype)\]", script
     )
 
+def _valid_stone_expiry(meta, row, rule_id):
+    expire_time = int(row["expire_time"] or 0)
+    if rule_id not in TIMED_STONE_ITEMS.values():
+        return expire_time == 0
+    return (TIMED_STONE_ITEMS.get(meta.item_id) == rule_id
+            and expire_time == meta.expiration_timestamp and expire_time > int(time.time()))
+
+
 def handle_cargo_transport(server, body, session):
     def reject(reason, code=0x07):
         return [server._codec_response(1, OPCODE, bytes((0, code)))], f"cargo_transport reject={reason}"
@@ -81,6 +108,9 @@ def handle_cargo_transport(server, body, session):
     if len(body) < REQUEST.size or any(body[REQUEST.size:]):
         return reject("layout")
     stone_slot, equip_slot, mode, request_key = REQUEST.unpack_from(body)
+    if mode == 2:
+        from game.character.npc_equipment_transfer import handle_npc_transfer
+        return handle_npc_transfer(server, session, stone_slot, equip_slot, request_key)
     if mode != 0 or not stone_slot or not equip_slot or stone_slot == equip_slot:
         return reject("mode_or_slots")
     cid = getattr(session, "selected_character_id", None)
@@ -122,7 +152,8 @@ def handle_cargo_transport(server, body, session):
         if (meta.action_type != STONE_ACTION or len(meta.action_values) != 1
                 or meta.action_values[0] not in SUPPORTED_RULES
                 or not meta.is_stackable or stone["item_kind"] != "stackable"
-                or stone["expire_time"] or stone["sort_lock_flag"] or stone["equipment_lock_id"]
+                or not _valid_stone_expiry(meta, stone, meta.action_values[0])
+                or stone["sort_lock_flag"] or stone["equipment_lock_id"]
                 or not 0 <= remaining <= 0xFFFF or character[0] < meta.minimum_level):
             return reject("stone")
         try:

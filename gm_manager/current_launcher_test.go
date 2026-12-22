@@ -85,6 +85,47 @@ func TestCurrentTemplateRequiresMatchingProtection(t *testing.T) {
 		})
 	}
 }
+func TestLauncherOnlyProofRequiresEncryptedHostAndNoGameProtection(t *testing.T) {
+	dir := t.TempDir()
+	template := &LauncherTemplate{Path: filepath.Join(dir, "player.exe"), SHA256: strings.Repeat("a", 64)}
+	encryptedHost := []byte("PY90_HOST_AESGCM_V1\n" + strings.Repeat("a", 35))
+
+	for _, tc := range []struct {
+		name       string
+		host       []byte
+		game       int
+		protected  string
+		keyID      string
+		wantAccept bool
+	}{
+		{name: "launcher only", host: encryptedHost, wantAccept: true},
+		{name: "plaintext host", host: []byte("MZ legacy")},
+		{name: "legacy game version", host: encryptedHost, game: 2},
+		{name: "stale protected game hash", host: encryptedHost, protected: strings.Repeat("b", 64)},
+		{name: "stale game key ID", host: encryptedHost, keyID: strings.Repeat("c", 32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hostHash := sha256.Sum256(tc.host)
+			proof := launcherProtectionReceipt{
+				Schema: 1, Method: "obfuscar+host-aesgcm-v1", TemplateSHA: template.SHA256,
+				HostSHA: hex.EncodeToString(hostHash[:]), AssemblySHA: strings.Repeat("b", 64),
+				Renamed: 1, GameVersion: tc.game, OriginalGameSHA: strings.Repeat("c", 64),
+				ProtectedGameSHA: tc.protected, KeyID: tc.keyID,
+			}
+			data, err := json.Marshal(proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(dir, "保护证明.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err = verifyLauncherProtection(template, tc.host); (err == nil) != tc.wantAccept {
+				t.Fatalf("verifyLauncherProtection error = %v, want accept = %v", err, tc.wantAccept)
+			}
+		})
+	}
+}
+
 func TestCurrentTemplateRejectsNativeOrUnpairedPlayer(t *testing.T) {
 	o := fixturePackage(t)
 	base := publishCurrentFixture(t, o)

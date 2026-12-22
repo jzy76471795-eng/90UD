@@ -12,7 +12,11 @@ from typing import Any
 from game.chain_loader import load_chain
 from game.character.item_metadata import resolve_item_metadata
 from game.character.random_container_index import RANDOM_BOX_TYPE, merge_random_rewards, resolve_random_box
-from game.character.seria_luck_index import resolve_seria_luck_exempt_items, resolve_seria_luck_max
+from game.character.seria_luck_index import (
+    is_seria_mall_pet_egg,
+    resolve_seria_luck_fixed_reward_items,
+    resolve_seria_luck_max,
+)
 
 OPCODE = 0x0468
 REQUEST = struct.Struct("<BHIHIH")
@@ -23,11 +27,19 @@ _helpers = load_chain("helper-random_container.py")
 _activation = load_chain("helper-system_reward_activation.py")
 
 
-def _reward_list(rows: Counter[tuple[int, int]]) -> bytes:
+def _reward_list(
+    rows: Counter[tuple[int, int]],
+    equipment: dict[tuple[int, int], tuple[int, int, int]],
+) -> bytes:
     body = bytearray(struct.pack("<H", len(rows)))
     for (slot, item_id), count in rows.items():
         row = bytearray(ENTRY_BYTES)
         struct.pack_into("<HII", row, 0, slot, item_id, count)
+        instance = equipment.get((slot, item_id))
+        if instance is not None:
+            seed, durability, seal = instance
+            struct.pack_into("<I", row, 0x06, seed)
+            struct.pack_into("<HB", row, 0x0B, durability, seal)
         body.extend(row)
     return bytes(body)
 
@@ -35,10 +47,12 @@ def _reward_list(rows: Counter[tuple[int, int]]) -> bytes:
 def build_seria_batch_ack(
     box_slot: int, normal: Counter[tuple[int, int]], bonus: Counter[tuple[int, int]],
     *, material_slot: int = 0xFFFF,
+    equipment: dict[tuple[int, int], tuple[int, int, int]] | None = None,
 ) -> bytes:
     # The right column shows a single copy under the stock ×2 heading.
     header = struct.pack("<BBBHHH", 4, 4, bool(bonus), OPEN_COUNT, box_slot, material_slot)
-    return header + _reward_list(normal) + b"\x00\x00" + _reward_list(bonus)
+    instances = equipment or {}
+    return header + _reward_list(normal, instances) + b"\x00\x00" + _reward_list(bonus, instances)
 
 
 def handle_use_randombox_item_expand(
@@ -64,7 +78,7 @@ def handle_use_randombox_item_expand(
             return failure("unexpected_material")
     elif material_slot > 0x7FFF or material_slot == box_slot or material_id != material.item_id:
         return failure("invalid_material_slot_or_id")
-    exempt = frozenset(resolve_seria_luck_exempt_items(box_id))
+    fixed_reward_items = resolve_seria_luck_fixed_reward_items(box_id)
     character_id = _helpers.selected_character_id(session)
     if character_id is None:
         return failure("selected_character_missing")
@@ -77,6 +91,7 @@ def handle_use_randombox_item_expand(
     now_unix = int(time.time())
     normal: Counter[tuple[int, int]] = Counter()
     bonus: Counter[tuple[int, int]] = Counter()
+    equipment: dict[tuple[int, int], tuple[int, int, int]] = {}
     changed: dict[int, set[int]] = defaultdict(set)
     activations: list[dict[str, Any]] = []
     luck_before = luck_after = 0
@@ -99,8 +114,16 @@ def handle_use_randombox_item_expand(
                     return failure("material_stack_changed_or_insufficient")
             for opening in range(1, OPEN_COUNT + 1):
                 rewards = merge_random_rewards(definition.roll(now=rolled_at, randbelow=secrets.randbelow))
-                grants, _metadata = _helpers.build_random_reward_grants(rewards, now_unix=now_unix)
-                if any(grant.metadata.item_kind != "stackable" for grant in grants):
+                grants, _metadata = _helpers.build_random_reward_grants(
+                    rewards, now_unix=now_unix, source_box_id=box_id,
+                )
+                if any(
+                    grant.metadata.item_kind != "stackable"
+                    and not (grant.metadata.is_equipment and not grant.metadata.is_avatar
+                             and grant.metadata.inventory_list_type() == 0)
+                    and not is_seria_mall_pet_egg(box_id, grant.metadata)
+                    for grant in grants
+                ):
                     raise ValueError("unsupported_batch_equipment_reward")
                 okay, note, detail = repo.open_cera_package(
                     account_id=account_id,
@@ -117,7 +140,7 @@ def handle_use_randombox_item_expand(
                     activate_system_rewards=True,
                     now_unix=now_unix,
                     seria_luck_max=maximum,
-                    seria_luck_exempt_item_ids=exempt,
+                    seria_luck_double_only_item_ids=fixed_reward_items,
                     seria_luck_bonus_copies=BONUS_COPIES,
                 )
                 if not okay:
@@ -129,20 +152,46 @@ def handle_use_randombox_item_expand(
                 if multiplier > 1:
                     doubled_opens.append(opening)
                 granted = tuple(
-                    replace(reward, count=reward.count * (1 if reward.item_id in exempt else multiplier))
+                    replace(reward, count=reward.count * (
+                        min(multiplier, 2) if reward.item_id in fixed_reward_items else multiplier
+                    ))
                     for reward in rewards
                 )
                 slots, _refresh = _helpers.resolve_random_box_display_slots(detail, granted)
-                for slot, reward in zip(slots, rewards):
+                for slot, reward, awarded, grant in zip(slots, rewards, granted, detail["grants"], strict=True):
+                    instances = grant.get("equipment_instances", ())
+                    if instances:
+                        if len(instances) != awarded.count:
+                            raise ValueError("incomplete_batch_equipment_grant")
+                        # Each equipment row represents a distinct committed slot. The right
+                        # column shows one of the two extra copies for each base reward.
+                        base_count = reward.count
+                        for index, (equip_slot, seed, durability, seal) in enumerate(instances[:2 * base_count]):
+                            key = (equip_slot, reward.item_id)
+                            equipment[key] = (seed, durability, seal)
+                            (normal if index < base_count else bonus)[key] = 1
+                        continue
+                    if is_seria_mall_pet_egg(box_id, _metadata[reward.item_id]):
+                        pet_slots = grant["slots"]
+                        if len(pet_slots) != awarded.count:
+                            raise ValueError("incomplete_batch_pet_egg_grant")
+                        for index, pet_slot in enumerate(pet_slots[:2 * reward.count]):
+                            (normal if index < reward.count else bonus)[(pet_slot, reward.item_id)] = 1
+                        continue
                     key = (slot, reward.item_id)
-                    normal[key] += reward.count
-                    if multiplier > 1 and reward.item_id not in exempt:
-                        bonus[key] += reward.count
+                    if reward.item_id in fixed_reward_items:
+                        normal[key] += awarded.count
+                    else:
+                        normal[key] += reward.count
+                        if multiplier > 1:
+                            bonus[key] += reward.count
                 for kind, indices in detail["changed_slots"].items():
                     changed[kind].update(indices)
                 activations.extend(detail["premium_activations"])
 
-            ack = server._codec_response(1, OPCODE, build_seria_batch_ack(box_slot, normal, bonus, material_slot=material_slot))
+            ack = server._codec_response(1, OPCODE, build_seria_batch_ack(
+                box_slot, normal, bonus, material_slot=material_slot, equipment=equipment,
+            ))
             aggregate = {
                 "changed_slots": changed,
                 "changed_list_types": sorted(changed),

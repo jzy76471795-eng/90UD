@@ -1,6 +1,7 @@
 """Authenticated ordinary-channel party creation/edit/leave, outside raids."""
 from dataclasses import dataclass, field
 from threading import RLock
+from collections import deque
 import sqlite3
 import struct
 import time
@@ -10,6 +11,12 @@ from game.raid.runtime import RaidError
 from game.normal_party_udp import UdpUnavailable, UdpWaits
 
 _LOCK = RLock()
+
+class VisibilityPending(RaidError):
+    def __init__(self, target, sender_sees_target):
+        super().__init__('party peer is not mutually visible in this public town area')
+        self.target=target
+        self.sender_sees_target=sender_sees_target
 
 
 @dataclass
@@ -33,6 +40,11 @@ class Invitation:
     mode: int
     expires: float
     delivered: bool = False
+    serial: int = 0
+    visibility_deadline: float = 0.
+    reminder_context: tuple | None = None
+    first_write: float | None = None
+    reminded: bool = False
 
 
 def parse_request(body):
@@ -62,10 +74,40 @@ def parse_request(body):
 
 
 class NormalParties:
+    manual_reminder = False
+
+    def _reminder_context(self, owner, recipient, raw):
+        def token(selected):
+            party = self._parties.get(id(selected[0].session))
+            return (party.party_id, party.revision) if party is not None else None
+        return (token(owner), token(recipient), bytes(raw))
+
+    def _manual_reminder(self, old, owner, recipient, raw, party, leader, joiner):
+        # Never reissue, rebind, extend, or accept the invitation. A second
+        # explicit request may only queue the same notification once.
+        now = self.clock()
+        if (not self.manual_reminder or old.reminded or old.mode != 0
+                or old.sender != owner or old.recipient != recipient
+                or old.party is not party or old.leader != leader or old.joiner != joiner
+                or old.reminder_context is None or not old.delivered
+                or old.first_write is None or now-old.first_write < 2 or old.expires-now < 5
+                or getattr(old, '_town_return', None) is not None
+                or not self._live(owner) or not self._live(recipient)
+                or self._reminder_context(owner, recipient, raw) != old.reminder_context
+                or any(getattr(wait, 'invite', None) is old for wait in self.udp.pending.values())
+                or any(row[4] is old for row in self._current_queue(recipient))):
+            raise RaidError('peer already has a pending invitation')
+        self._queue(recipient,0,7,raw,invite=old)
+        old.reminded = True
+        self._delivery_event(old,'reminder_queued')
+        return [self.server._codec_response(1,10,b'\x01')], 'ordinary party reminder queued'
+
     def __init__(self, server):
         self.server, self._parties, self._sequence = server, {}, 0
         self._lock = RLock()
+        self._party_exit_events = deque(maxlen=256)
         self._invites, self._queues = {}, {}
+        self._visibility_requests = {}
         self.clock = time.monotonic
         from game.normal_party_select import PartySelectors
         self.selectors = PartySelectors(self)
@@ -243,13 +285,82 @@ class NormalParties:
     def _cancel_invite(self, invite, value=1):
         if self._invites.get(invite.recipient[0]) is not invite:
             return
+        self._delivery_event(invite, 'expired' if self.clock()>=invite.expires else 'cancelled')
         self._invites.pop(invite.recipient[0], None)
         if self._live(invite.sender) and len(self._current_queue(invite.sender)) < 128:
             # Frozen016757F0 consumes H,B,I. Mode0's decline branch needs
             # no extra fields and completes the sender's native request UI.
             self._queue(invite.sender,0,8,struct.pack('<HBI',invite.recipient[4],invite.mode,value))
 
-    def _remove(self, selection, *, refresh_peers=True):
+    def _delivery_event(self, invite, result):
+        self._party_exit_events.append(
+            '[PartyInvite] stage=dispatch result=%s serial=%d direction=%s' % (
+                result, getattr(invite,'serial',0), 'application' if getattr(invite,'leader',None)==invite.recipient else 'invite'))
+
+    def _wait_visible(self, owner, invite, exc):
+        # Retry an already queued notice only for a transient social snapshot.
+        # This does not grant visibility or extend either invitation deadline.
+        if (not isinstance(exc,VisibilityPending) or exc.target!=invite.sender
+                or invite.delivered or invite.recipient!=owner or invite.mode!=0):
+            return False
+        from game.town_social import scope
+        area=scope(owner[0].session)
+        now=self.clock()
+        if area is None or area!=scope(invite.sender[0].session) or now>=invite.expires:
+            return False
+        for selected in (owner,invite.sender):
+            s=selected[0].session
+            if (not self._live(selected) or not getattr(s,'enter_seria_settled',False)
+                    or getattr(s,'in_dungeon_run',False) or getattr(s,'in_dungeon_select',False)):
+                return False
+        if not invite.visibility_deadline:
+            invite.visibility_deadline=min(now+1.25,invite.expires)
+            self._delivery_event(invite,'visibility_wait')
+        return now<invite.visibility_deadline and len(self._current_queue(owner))<128
+
+    def _note_exit(self, selection, event, cause):
+        # Under the party lock, snapshot only fixed labels and anonymous counts.
+        # The caller supplies a literal cause or a whitelisted relay state.
+        try:
+            session = selection[0].session
+            party = self._parties.get(id(session))
+            size = len(party.members) if party else 0
+            role = ('leader' if party.owner == selection else 'member') if party else 'none'
+            if getattr(session, 'in_dungeon_run', False):
+                phase = int(getattr(session, 'dungeon_clear_phase', 0) or 0)
+                stage = 'settled' if phase >= 2 else 'clearing' if phase == 1 else 'playing'
+            else:
+                stage = 'selecting' if getattr(session, 'in_dungeon_select', False) else 'town'
+            suffix = ''
+            if event == 'removed' and cause == 'session_forget':
+                observed = getattr(session, '_party_close_observed', None)
+                if type(observed) is not str or observed not in (
+                        'eof', 'reset', 'recv_error', 'idle_timeout', 'cmd_0003', 'channel_leave'):
+                    observed = 'unknown'
+                suffix = ' observed_close=' + observed
+            self._party_exit_events.append(
+                '[PartyExit] at_ms=%d event=%s cause=%s phase=%s role=%s size=%d'
+                % (time.time_ns() // 1000000, event, cause, stage, role, size) + suffix)
+        except Exception:
+            pass  # Diagnostics never prevent cleanup.
+
+    def _flush_exit_events(self):
+        if not self._party_exit_events:
+            return
+        logger = getattr(self.server, 'log', None)
+        if callable(logger):
+            for _ in range(16):
+                try:
+                    line = self._party_exit_events.popleft()
+                except IndexError:
+                    return
+                try:
+                    logger(line)
+                except Exception:
+                    return
+
+    def _remove(self, selection, *, refresh_peers=True, exit_reason='unspecified'):
+        self._visibility_requests.pop(selection[0],None)
         self.udp.forget(selection)
         party = self._parties.get(id(selection[0].session))
         for key, invite in tuple(self._invites.items()):
@@ -262,6 +373,7 @@ class NormalParties:
         self.cards.forget(selection[0].session)
         self.returns.forget(selection[0].session)
         self.selectors.abort(party)
+        self._note_exit(selection, 'removed', exit_reason)
         self._parties.pop(id(selection[0].session), None)
         party.members = {slot:s for slot,s in party.members.items() if s != selection}
         party.host_pending.discard(selection[0])
@@ -281,7 +393,7 @@ class NormalParties:
         for party in tuple({id(p):p for p in self._parties.values()}.values()):
             for selection in tuple(party.members.values()):
                 if not self._live(selection):
-                    self._remove(selection)
+                    self._remove(selection, exit_reason='stale_selection')
         for key, invite in tuple(self._invites.items()):
             if self.clock() >= invite.expires or not self._live(invite.sender) or not self._live(invite.recipient):
                 self._cancel_invite(invite)
@@ -322,9 +434,11 @@ class NormalParties:
             raise RaidError('ordinary party peer must be settled in town')
         from game.town_social import service_for, scope
         social = service_for(self.server)
-        if (scope(owner[0].session) is None or scope(owner[0].session) != scope(target[0].session)
-                or not social.visible(owner,target) or not social.visible(target,owner)):
+        if scope(owner[0].session) is None or scope(owner[0].session) != scope(target[0].session):
             raise RaidError('party peer is not mutually visible in this public town area')
+        visible=social.visible(owner,target)
+        if not visible or not social.visible(target,owner):
+            raise VisibilityPending(target,visible)
         return target
 
     @staticmethod
@@ -336,21 +450,121 @@ class NormalParties:
             raise ValueError('truncated ordinary peer request')
         return raw[:size]
 
-    def _invite(self, owner, body):
-        if self.udp.repeat(owner, 10, body):
-            return [], 'ordinary party UDP refresh already pending'
-        try:
-            return self._invite_ready(owner, body)
-        except UdpUnavailable as exc:
-            return self.udp.defer(owner, 10, body, exc)
+    def _visibility_current(self, row):
+        from game.town_social import scope
+        _, _, place, context, deadline, _ = row
+        if self.clock() >= deadline or place is None:
+            return False
+        for selected, party, revision in context:
+            session = selected[0].session
+            if (not self._live(selected) or scope(session) != place
+                    or not getattr(session, 'enter_seria_settled', False)
+                    or getattr(session, 'in_dungeon_run', False)
+                    or getattr(session, 'in_dungeon_select', False)
+                    or self._parties.get(id(session)) is not party
+                    or (party is not None and party.revision != revision)):
+                return False
+        return True
 
-    def _invite_ready(self, owner, body):
+    def _invite(self, owner, body):
+        # Normalize only valid C000A packets, before any wait state changes.
+        # C000B acceptance/decline is a separate protocol.
+        body = self._fixed(body, 13)
+        waiting = self._visibility_requests.get(owner[0])
+        previous_deadline = None
+        # An explicit retry can use the new scene. A timer alone must never
+        # carry the invitation across a move, roster change or new selection.
+        if waiting is not None and waiting[0] == owner and waiting[1][:3] == body[:3]:
+            if self._visibility_current(waiting):
+                return self._retry_visibility(owner, body, waiting)
+            if self.clock() < waiting[-2] and self._live(waiting[3][1][0]):
+                previous_deadline = waiting[-2]
+            self._visibility_requests.pop(owner[0], None)
+            waiting = None
+        # handle() has already pruned changed selections under the party lock.
+        # Keep the existing UDP wait even when the notice fields are refreshed.
+        pending = self.udp.pending.get(self.udp._key(owner, 10, body))
+        if pending is not None and pending.owner == owner:
+            pending.body = body
+            return [], 'ordinary party UDP refresh already pending'
+        if pending is not None:
+            self.udp.repeat(owner, 10, body)  # drop the old selection's entry
+        try:
+            result=self._invite_ready(owner, body)
+        except VisibilityPending as exc:
+            # Only when the requester already sees the target. No peer
+            # addresses or probes are requested until reciprocal visibility.
+            if (body[2]!=0 or not exc.sender_sees_target or waiting is not None
+                    or len(self._visibility_requests)>=128):raise
+            from game.town_social import scope
+            context=[]
+            for selected in (owner,exc.target):
+                party=self._parties.get(id(selected[0].session))
+                context.append((selected,party,party.revision if party else None))
+            now=self.clock()
+            deadline = previous_deadline if previous_deadline is not None else now + 1.25
+            self._visibility_requests[owner[0]] = (owner, bytes(body), scope(owner[0].session),
+                                                    context, deadline, now + .1)
+            self._party_exit_events.append('[PartyInvite] stage=request result=visibility_wait')
+            return [],'ordinary party awaits reciprocal town visibility'
+        except UdpUnavailable as exc:
+            result=self.udp.defer(owner, 10, body, exc)
+        return result
+
+    def _retry_visibility(self, owner, body, row):
+        # Same selection, target and mode. A changed auxiliary value updates
+        # the notice, not the deadline, next poll or number of replies.
+        target = row[3][1][0]
+        try:
+            try:
+                result = self._invite_ready(owner, body, expected=target)
+            except VisibilityPending as exc:
+                if exc.target == target and exc.sender_sees_target and body != row[1]:
+                    self._visibility_requests[owner[0]] = (owner, body) + row[2:]
+                return [], 'ordinary visibility refresh already pending'
+            except UdpUnavailable as exc:
+                result = self.udp.defer(owner, 10, body, exc)
+        except (RaidError, ValueError):
+            # A failed attempt must not send a negative reply and then let
+            # the retained wait send a second result on its own pump.
+            return [], 'ordinary visibility retry deferred to existing wait'
+        if self._visibility_requests.get(owner[0]) is row:
+            self._visibility_requests.pop(owner[0], None)
+        return result
+
+    def _resume_visibility(self, owner):
+        if not self._visibility_requests:return []
+        row=self._visibility_requests.get(owner[0])
+        if not row or self.clock()<row[-1]:return []
+        self._visibility_requests.pop(owner[0],None)
+        if owner!=row[0]:return []
+        _,body,_,context,_,_=row
+        try:
+            if not self._visibility_current(row):
+                raise RaidError('visibility wait expired or changed')
+            try:
+                return self._invite_ready(owner,body,expected=context[1][0])[0]
+            except VisibilityPending as exc:
+                if exc.target!=context[1][0] or not exc.sender_sees_target:raise
+                self._visibility_requests[owner[0]]=row[:-1]+(self.clock()+.1,)
+                return []
+            except UdpUnavailable as exc:
+                return self.udp.defer(owner,10,body,exc)[0]
+        except (RaidError,ValueError):
+            self._party_exit_events.append('[PartyInvite] stage=request result=visibility_rejected')
+            return [self.server._codec_response(1,10,b'\x00\x13\x00')]
+
+    def _invite_ready(self, owner, body, *, expected=None):
         # Pinned US writer01E83F20: H B I H I. N01675300 mode0/12:
         # H B I H H H I. Other modes are separate trade/duel protocols.
         cid, mode, value, aux, value2 = struct.unpack('<HBIHI',self._fixed(body,13))
         if mode not in (0,12):
             raise ValueError('unsupported ordinary party invitation mode')
         recipient = self._peer(owner,cid)
+        if getattr(recipient[0].session,'_room_offer',None):
+            raise RaidError('room return prompt pending')
+        if expected is not None and recipient!=expected:
+            raise RaidError('reciprocal visibility target changed')
         own_party, target_party = self.current(owner[0].session), self.current(recipient[0].session)
         if own_party is not None and target_party is not None:
             if own_party.owner != owner or target_party.owner != recipient:
@@ -375,13 +589,21 @@ class NormalParties:
         if party is not None and len(party.members) >= parse_request(party.request)[2]:
             raise RaidError('ordinary party is full')
         previous = self._invites.get(recipient[0])
-        if previous is not None or self.udp.reserved(recipient, owner):
+        notice = struct.pack('<HBIHHHI',owner[4],mode,value,aux,0,0,value2)
+        if self.udp.reserved(recipient, owner):
             raise RaidError('peer already has a pending invitation')
+        if previous is not None:
+            return self._manual_reminder(previous,owner,recipient,notice,party,leader,joiner)
         members = tuple(party.members.values()) if party is not None else (leader,)
         self._peer_addresses(members + (joiner,))
         invite = Invitation(owner,recipient,leader,joiner,party,mode,self.clock()+30)
-        self._queue(recipient,0,7,struct.pack('<HBIHHHI',owner[4],mode,value,aux,0,0,value2),invite=invite)
+        self._invite_serial=getattr(self,'_invite_serial',0)+1
+        invite.serial=self._invite_serial
+        if self.manual_reminder and mode == 0:
+            invite.reminder_context = self._reminder_context(owner, recipient, notice)
+        self._queue(recipient,0,7,notice,invite=invite)
         self._invites[recipient[0]] = invite
+        self._delivery_event(invite,'queued')
         return [self.server._codec_response(1,10,b'\x01')], 'ordinary party invitation queued'
 
     def _accept(self, owner, body):
@@ -404,6 +626,7 @@ class NormalParties:
         self._peer(owner,cid)
         ack = self.server._codec_response(1,11,b'\x01'+struct.pack('<HB',cid,mode))
         if value != 0:
+            self._delivery_event(invite,'declined')
             self._cancel_invite(invite,value)
             return [ack], 'ordinary party invitation declined'
         party = self.current(invite.leader[0].session)
@@ -421,7 +644,7 @@ class NormalParties:
         peers = self._peer_addresses(members + (invite.joiner,))
         self._invites.pop(owner[0],None)
         if joiner_party is not None:
-            self._remove(invite.joiner)
+            self._remove(invite.joiner, exit_reason='join_transfer')
         created = party is None
         if created:
             party = self._create(invite.leader)
@@ -440,6 +663,7 @@ class NormalParties:
         self._parties[id(invite.joiner[0].session)] = party
         self._notify(party, peers=peers)
         self.udp.joined(invite.leader, party, created=created)
+        self._delivery_event(invite,'accepted')
         return [ack], 'ordinary party invitation accepted'
 
     def _leave_party(self, body, session):
@@ -466,7 +690,7 @@ class NormalParties:
         with self._lock:
             if not self._live(owner) or self._parties.get(id(session)) is not previous:
                 raise RaidError('ordinary party changed during its native leave')
-            self._remove(owner)
+            self._remove(owner, exit_reason='opcode_000d')
             if previous is not None:
                 self._queues[owner[0]] = [r for r in self._queues.get(owner[0],()) if r[2] != 9]
         helper = load_chain('helper-party_info.py')
@@ -507,7 +731,7 @@ class NormalParties:
                 slot = self._fixed(body,1)[0]
                 if previous is None or previous.owner != owner or slot not in previous.members or previous.members[slot] == owner:
                     raise RaidError('party kick requires current leader and member slot')
-                self._remove(previous.members[slot])
+                self._remove(previous.members[slot], exit_reason='leader_kick')
                 return [self.server._codec_response(1,14,b'\x01')], 'ordinary party member removed'
             raw, name, maximum, info, difficulty, dungeon, aux, aux2 = parse_request(body)
             if previous is not None and previous.owner != owner:
@@ -554,6 +778,7 @@ class NormalParties:
             if owner[0].client is not client:
                 raise RaidError('party delivery socket ownership mismatch')
             resumed = self.udp.resume(owner)
+            resumed.extend(self._resume_visibility(owner))
             rows = self._queues.pop(owner[0],())
         for packet in resumed:
             if not self._live(owner):
@@ -573,9 +798,21 @@ class NormalParties:
                 if invite is not None:
                     if self._invites.get(owner[0]) is not invite:
                         continue
+                    if invite.reminded and (invite.expires-self.clock() < 5
+                            or not self._live(invite.sender)
+                            or self._reminder_context(invite.sender,owner,body) != invite.reminder_context
+                            or any(getattr(wait, 'invite', None) is invite for wait in self.udp.pending.values())):
+                        self._delivery_event(invite,'reminder_dropped')
+                        continue
                     try:
-                        self._peer(owner,invite.sender[4])
-                    except RaidError:
+                        if (self.clock()>=invite.expires or self._peer(owner,invite.sender[4])!=invite.sender
+                                or self._parties.get(id(invite.leader[0].session)) is not invite.party):
+                            self._cancel_invite(invite)
+                            continue
+                    except RaidError as exc:
+                        if self._wait_visible(owner,invite,exc):
+                            self._queue(target,flag,opcode,body,invite=invite)
+                            continue
                         self._cancel_invite(invite)
                         continue
             if party is not None and opcode == 11:
@@ -588,6 +825,10 @@ class NormalParties:
                             self._queue(target,flag,opcode,body,invite=invite,party=party,revision=revision)
                     continue
             with self._lock:
+                if invite is not None and (self._invites.get(owner[0]) is not invite
+                        or self.clock()>=invite.expires or not self._live(invite.sender)):
+                    self._cancel_invite(invite)
+                    continue
                 if (not self._live(owner) or (party is not None and
                         (party.revision != revision or self._parties.get(id(session)) is not party))):
                     continue
@@ -600,7 +841,10 @@ class NormalParties:
             if invite is not None:
                 with self._lock:
                     if self._invites.get(owner[0]) is invite:
+                        if not invite.delivered:
+                            invite.first_write = self.clock()
                         invite.delivered = True
+                        self._delivery_event(invite,'reminded' if invite.reminded else 'written')
         self.selectors.pump(owner, client)
         self.guides.pump(owner, client)
         self.returns.pump(owner, client)
@@ -609,6 +853,8 @@ class NormalParties:
 
     def forget(self, session):
         with self._lock:
+            for key in tuple(self._visibility_requests):
+                if key.session is session:self._visibility_requests.pop(key,None)
             for pending in tuple(self.udp.pending.values()):
                 for selection in pending.selections:
                     if selection[0].session is session:
@@ -621,7 +867,7 @@ class NormalParties:
             if party is not None:
                 for s in tuple(party.members.values()):
                     if s[0].session is session:
-                        self._remove(s)
+                        self._remove(s, exit_reason='session_forget')
             for key in tuple(self._queues):
                 if key.session is session:
                     self._queues.pop(key,None)
@@ -647,10 +893,15 @@ def current(server, session):
 
 def forget(server, session):
     from game.player_exchange import forget as forget_exchange
-    forget_exchange(server, session)
-    service = getattr(server, 'normal_parties', None)
-    if service is not None:
-        service.forget(session)
+    try:
+        forget_exchange(server, session)
+    finally:
+        # A deferred exchange must not leave this session on the party roster.
+        service = getattr(server, 'normal_parties', None)
+        if service is not None:
+            service.forget(session)
+            if hasattr(service, '_flush_exit_events'):
+                service._flush_exit_events()
 
 
 def retire_for_raid(server, session):
@@ -669,7 +920,7 @@ def retire_for_raid(server, session):
         owner = server.native_game_connections.chat_selection(session, sender=True)
         if owner not in previous.members.values():
             raise RaidError('raid join cannot retire another ordinary party owner')
-        service._remove(owner)
+        service._remove(owner, exit_reason='raid_transition')
         service._queues.pop(owner[0], None)
         session.dungeon_party_preloaded = False
         session.dungeon_solo_party_owner = None
@@ -680,6 +931,9 @@ def retire_for_raid(server, session):
 
 
 def route(server, opcode, body, session):
+    if opcode in (0x02e0,0x02e1):
+        from .party_native_return import route as respond
+        return respond(server,opcode,body,session)
     from game.player_exchange import route as route_exchange
     exchange_result = route_exchange(server, opcode, body, session)
     if exchange_result is not None:
@@ -724,7 +978,14 @@ def route(server, opcode, body, session):
         # consume the mode byte after the generic result/error prefix.
         suffix = bytes([body[2] if len(body) >= 3 else 0]) if opcode in (10,11) else (b'\0' if opcode == 16 else b'')
         note = 'ordinary party rejected: ' + str(exc)
-        _log_route(server, session, opcode, note)
+        block = getattr(exc, 'selection_block', None) if opcode == 13 else None
+        if block in ('login_pending', 'no_character', 'not_entered'):
+            # Metadata only. Preserve the original rejection and wire response.
+            logger = getattr(server, 'log', None)
+            if callable(logger):
+                logger('[Party] opcode=000D ordinary party rejected: chat requires an entered selected character selection_block=' + block)
+        else:
+            _log_route(server, session, opcode, note)
         return ([] if opcode in (15, 37, 39, 45, 42, 0x45, 0x47, 0x48, 132) else [server._codec_response(1, opcode, b'\x00\x13'+suffix)]), note
 
 
@@ -752,3 +1013,5 @@ def pump(server, session, client):
     service = getattr(server,'normal_parties',None)
     if service is not None:
         service.pump(session,client)
+        if hasattr(service, '_flush_exit_events'):
+            service._flush_exit_events()

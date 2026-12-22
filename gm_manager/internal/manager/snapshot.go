@@ -64,6 +64,10 @@ func (s *Service) snapshotBytes(ctx context.Context) ([]byte, error) {
 	return raw, nil
 }
 func (s *Service) downloadSnapshot(w http.ResponseWriter, r *http.Request) {
+	if s.config.usesMySQL() {
+		s.downloadMySQLSnapshot(w, r)
+		return
+	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2 * time.Minute))
 	raw, err := s.snapshotBytes(r.Context())
 	if err != nil {

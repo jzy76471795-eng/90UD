@@ -200,6 +200,7 @@ def dungeon_display_name(dungeon):
 def save_run(game, run, cleared, left_monotonic, left_at):
     if run is None:
         return
+    errors = (OSError, sqlite3.Error, ValueError)
     try:
         elapsed_ms = min(0xFFFFFFFF, max(1, int((left_monotonic - run.start) * 1000)))
         try:
@@ -207,18 +208,27 @@ def save_run(game, run, cleared, left_monotonic, left_at):
         except (ImportError, LookupError, OSError, RuntimeError, ValueError):
             name = f"副本 {run.dungeon_id}"
         repo = game._repo()
+        if getattr(repo, "mysql_backend", None) is not None:
+            from mysql_backend import MySQLWriteGateUnavailable
+            from pymysql import MySQLError
+
+            errors += (MySQLError, MySQLWriteGateUnavailable)
         with repo.inventory_transaction_scope() as db:
             # The internal key only deduplicates the connection's authoritative run.
             key = f"{run.connection}:{run.start.hex()}"
-            db.execute("""
-                INSERT OR IGNORE INTO supervision_dungeon_runs(
+            mysql = getattr(db, "dialect", None) == "mysql"
+            insert = "INSERT" if mysql else "INSERT OR IGNORE"
+            deduplicate = "ON DUPLICATE KEY UPDATE id=supervision_dungeon_runs.id" if mysql else ""
+            db.execute(f"""
+                {insert} INTO supervision_dungeon_runs(
                     character_id,account_id,character_name,dungeon_id,dungeon_name,
                     difficulty,cleared,rooms,duration_ms,ended_at,run_key,exit_verified)
                 SELECT character_id,account_id,name,?,?,?,?,?,?,?,?,1
                 FROM characters WHERE character_id=? AND delete_flag=0
+                {deduplicate}
             """, (run.dungeon_id, name, run.difficulty, int(cleared), run.rooms, elapsed_ms,
                   left_at, key, run.character_id))
-    except (OSError, sqlite3.Error, ValueError) as err:
+    except errors as err:
         # Losing an observation does not undo an already settled game transaction.
         LOG.warning("dungeon supervision write failed (%s)", type(err).__name__)
 

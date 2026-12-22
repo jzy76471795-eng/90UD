@@ -24,7 +24,7 @@ from config import (
 )
 from channel.channel_crypto import build_encrypted_packed_payload
 from channel.channel_diary import ChannelConnectionDiary
-from channel.channel_info import advertise_game_ports, build_channelinfo_plaintext_by_profile
+from channel.channel_info import advertise_game_ports, build_channelinfo_plaintext_by_profile, disabled_channel_ids
 from channel.channel_script import build_script_plaintext
 from channel.channel_wire import (
     ChannelHeader,
@@ -52,6 +52,7 @@ CHANNELINFO_ENV_CACHE_KEYS = (
     "USDOF_CHANNELINFO_CHANNEL_NAME",
     "USDOF_CHANNELINFO_USER_FIELD_ORDER",
     "USDOF_CHANNELINFO_FIRST_CHANNEL_ID",
+    "USDOF_CHANNELINFO_PINNED_IDS",
     "USDOF_CHANNELINFO_INCLUDE_KINDS",
     "USDOF_CHANNELINFO_EXCLUDE_KINDS",
     "USDOF_CHANNELINFO_INCLUDE_GROUPS",
@@ -145,6 +146,7 @@ class ChannelServer:
         self._stopped = threading.Event()
         self.legacy_game_ports: dict[int, int] = {}
         self._channelinfo_plain_cache: dict[tuple, bytes] = {}
+        self._channelinfo_policy: frozenset[int] = frozenset()
         self._cache_lock = threading.Lock()
         self._login_identity = threading.local()
 
@@ -210,11 +212,15 @@ class ChannelServer:
         mapping = self.legacy_game_ports if identity is not None and not identity.device_id else None
         key = (profile, envelope, game_host, int(self.game_port), str(self.pvf_path), env_sig,
                tuple(mapping.items()) if mapping is not None else None)
+        policy = disabled_channel_ids()
         with self._cache_lock:
+            if policy != self._channelinfo_policy:
+                self._channelinfo_plain_cache.clear()
+                self._channelinfo_policy = policy
             cached = self._channelinfo_plain_cache.get(key)
         if cached is not None:
             return cached
-        with advertise_game_ports(mapping, game_host):
+        with advertise_game_ports(mapping, game_host, disabled_channels=policy):
             plain = build_channelinfo_plaintext_by_profile(
                 game_ip_text=game_host,
                 game_port=self.game_port,
@@ -223,7 +229,8 @@ class ChannelServer:
                 envelope=self.channelinfo_envelope,
             )
         with self._cache_lock:
-            self._channelinfo_plain_cache[key] = plain
+            if self._channelinfo_policy == policy:
+                self._channelinfo_plain_cache[key] = plain
         return plain
 
     def _preload_script_pvf(self) -> None:

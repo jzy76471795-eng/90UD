@@ -23,7 +23,7 @@ internal sealed record PlayerNotice(string Title, string NoticeDate, string Body
         }
 
         var inferred = title.Contains("指南", StringComparison.Ordinal) ? NoticeCategory.Guide
-            : title.Contains("更新", StringComparison.Ordinal) ? NoticeCategory.Update : NoticeCategory.General;
+            : title.Contains("更新", StringComparison.Ordinal) || title.Contains("修复", StringComparison.Ordinal) ? NoticeCategory.Update : NoticeCategory.General;
         return new PlayerNotice(title, date, body, inferred);
     }
 }

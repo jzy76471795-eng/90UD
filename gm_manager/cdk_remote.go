@@ -9,17 +9,33 @@ import (
 	"newadmin/internal/adminapi"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
 
 func (c *cdkUI) generateManaged() {
-	if c.generating {
-		return
-	}
 	req, err := parseManualCDK(c.manual.Text())
 	if err != nil {
-		c.output.SetText(err.Error())
+		c.generationStatus.SetText(err.Error())
+		return
+	}
+	c.generateCodes(req)
+}
+
+func (c *cdkUI) generateAdventure() {
+	quantity, err := strconv.Atoi(strings.TrimSpace(c.adventureQuantity.Text()))
+	if err != nil || quantity < 1 || quantity > 10000 {
+		c.generationStatus.SetText("探险记专用 CDK 数量须为 1 到 10000 的整数。")
+		return
+	}
+	c.generateCodes(adminapi.CodeRequest{
+		Kind: "cdk", Name: "阿拉德探险记高级探险家", Quantity: quantity, AdventureAdvanced: true,
+	})
+}
+
+func (c *cdkUI) generateCodes(req adminapi.CodeRequest) {
+	if c.generating {
 		return
 	}
 	c.generating = true
@@ -30,7 +46,7 @@ func (c *cdkUI) generateManaged() {
 	}, func(err error) {
 		c.generating = false
 		if err != nil {
-			c.output.SetText(err.Error())
+			c.generationStatus.SetText(err.Error())
 			return
 		}
 		c.generatedCodes = generatedCodeStrings(codes)
@@ -39,10 +55,28 @@ func (c *cdkUI) generateManaged() {
 		c.search.SetText("")
 		c.status.SetCurrentIndex(0)
 		c.query()
-		c.output.SetText(fmt.Sprintf("已保存 %d 个CDK，可点击“复制本批CDK”。\r\n每码可兑换一次。每份奖励\r\n%s", len(codes), readReward(reward).description()))
+		var seasonStart int64
+		if len(codes) > 0 {
+			seasonStart = codes[0].AdventureSeasonStart
+		}
+		c.renderGeneratedCodes()
+		c.generationStatus.SetText(fmt.Sprintf("已保存 %d 个 CDK，每码可兑换一次。", len(c.generatedCodes)))
+		c.generationStatus.SetToolTipText(cdkRewardDescription(readReward(reward), seasonStart))
+		if c.output.Visible() && len(c.generatedCodes) > 0 {
+			c.output.SetFocus()
+			c.output.SetTextSelection(0, -1)
+		}
 		logUIAction("CDK管理", "生成管理码", name, fmt.Sprintf("已提交数据库%d个", len(codes)))
 	})
 }
+
+func cdkRewardDescription(reward rewardBundle, seasonStart int64) string {
+	if seasonStart > 0 {
+		return "高级探险家资格，账号共享。赛季开始时间 " + time.Unix(seasonStart, 0).In(chinaTime).Format("2006-01-02 15:04")
+	}
+	return reward.description()
+}
+
 func (c *cdkUI) queryManaged() {
 	c.sequence++
 	sequence := c.sequence
@@ -76,7 +110,7 @@ func (c *cdkUI) queryManaged() {
 			return
 		}
 		for _, code := range result.Items {
-			c.model.rows = append(c.model.rows, cdkRow{Name: code.Name, Code: code.Code, Reward: readReward(code.Reward), State: code.State})
+			c.model.rows = append(c.model.rows, cdkRow{Name: code.Name, Code: code.Code, Reward: readReward(code.Reward), State: code.State, AdventureSeasonStart: code.AdventureSeasonStart})
 		}
 		c.model.PublishRowsReset()
 		c.total = result.Total

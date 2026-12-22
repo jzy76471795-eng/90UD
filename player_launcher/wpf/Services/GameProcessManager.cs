@@ -4,7 +4,7 @@ using System.Diagnostics;
 namespace DNFLogin
 {
     /// <summary>
-    /// 游戏进程托管：主/副两个槽位，各自记录 DNF 进程与账号；
+    /// 游戏进程托管：仅主槽记录 DNF 进程与账号。
     /// 进程退出事件恢复登录状态，全部退出触发弹回登录器；退出登录器时结束所有 DNF 进程。
     /// </summary>
     public static class GameProcessManager
@@ -20,13 +20,12 @@ namespace DNFLogin
             public bool Running => Process is not null && !Process.HasExited;
         }
 
-        // TEMP-8BOX：多开槽位数组扩到 8 项（主/副 + 3 号~8 号），删功能时缩回两项。
         private static readonly SlotState[] Slots =
         {
             new() { Slot = MainSlot },
         };
 
-        /// <summary>槽位总数（含临时多开槽位）。调用方用它做"槽位号是否合法"的边界判断。</summary>
+        /// <summary>正式版仅一个游戏槽位。调用方用它做"槽位号是否合法"的边界判断。</summary>
         public static int SlotCount => Slots.Length;
 
         /// <summary>游戏进程退出（参数：槽位）</summary>
@@ -40,8 +39,6 @@ namespace DNFLogin
             return slot >= 0 && slot < Slots.Length && Slots[slot].Running;
         }
 
-        // TEMP-8BOX：原来只判断主/副两个槽位，扩到 8 槽后必须整体遍历，
-        // 否则"只剩 3 号~8 号还在跑"会被误判成全部退出（登录器会提前弹回前台并释放会话）。
         public static bool AnyRunning
         {
             get

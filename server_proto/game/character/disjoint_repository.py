@@ -119,7 +119,7 @@ def apply_disjoint_batch(
     try:
         with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
-                "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
+                "SELECT account_id FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
             ).fetchone()
             if owner is None:
@@ -269,6 +269,9 @@ def apply_disjoint_batch(
                     }
                 )
 
+            from game.quest.adventure_season1 import record_game_actions
+
+            record_game_actions(conn, int(owner[0]), "disjoint_equipment", (row[0] for _, row in target_rows))
             detail = {
                 "removed_targets": removed_targets,
                 "consumed_tools": consumed_tools,

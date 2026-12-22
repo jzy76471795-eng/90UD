@@ -457,7 +457,8 @@ class RaidRunBridge:
                 if (previous.binding.owner == owner and previous.binding.run_generation == generation
                         and previous.binding.ticket.dungeon_id == dungeon):
                     raise BridgeError("ordinary entry already has a binding")
-                self._retire_record(previous, "replaced_run")
+                if hatchery_source is None:
+                    self._retire_record(previous, "replaced_run")
             if ticket is None:
                 ticket = (raid.bind_run(owner.character_id, dungeon, ids, self._clock(), ordinary_authority=authority)
                           if authority is not None else raid.bind_run(owner.character_id, dungeon, ids, self._clock()))
@@ -478,9 +479,11 @@ class RaidRunBridge:
             record = _Record(binding, session, raid)
             writes = tuple(getattr(raid.progression, 'symbol_writes', ()))
             record.failure_cursor = writes[-1].sequence if writes else 0
+            self._check(record)
+            if hatchery_source is not None:
+                self._retire_record(source, "replaced_run")
             self._records[id(session)] = record
             group.records[owner.character_id] = record
-            self._check(record)
             return binding
 
     def pending_hatchery_participants(self, ticket):
@@ -883,10 +886,14 @@ class RaidRunBridge:
 
     def expired_run(self, session):
         """Owned loaded combat invalidated by total timeout or a PVF reset."""
+        return bool(self.expired_run_reason(session))
+
+    def expired_run_reason(self, session):
+        # Single pass: inspecting PVF failure writes also advances a cursor.
         with self._lock:
             record = self._records.get(id(session))
             if record is None or record.session is not session or record.retired:
-                return False
+                return None
             binding, raid = record.binding, record.raid
             ticket, battle = binding.ticket, raid.battle
             if (self._owner(session) != binding.owner
@@ -895,26 +902,33 @@ class RaidRunBridge:
                     or getattr(session, 'selected_dungeon_id', None) != ticket.dungeon_id
                     or battle is None or battle.instance_id != ticket.instance_id
                     or battle.phase != ticket.phase):
-                return False
+                return None
             # A phase-one failure write cannot force a player out of a
             # successfully settled Luke room while the result is being closed.
             group = self._groups.get(ticket.run_id)
             if (raid.family == 'luke' and ticket.phase == 0 and battle.status == 'completed'
                     and group is not None and group.cleared):
-                return False
+                return None
             progress = raid.progression
-            if battle.status == 'timed_out' or (progress is not None and ticket.attempt != progress.epoch):
-                return True
-            # Naval and Luke energy failures issue this authored command
-            # without necessarily changing the phase/attempt. Observe each
-            # new write, including repeated value1, only for pre-existing runs.
+            if battle.status == 'timed_out':
+                return 'total_timeout'
+            if progress is not None and ticket.attempt != progress.epoch:
+                return 'attempt_reset'
+            # A throne clear and an energy failure emit the same PVF
+            # symbol. Only unfinished groups can be failed by this write
+            # while cleared groups may still be sending personal results.
+            if (raid.family == 'luke' and ticket.phase == 1
+                    and group is not None and group.cleared):
+                return None
+            # Naval and Luke energy failures can repeat the same symbol
+            # value without changing the phase or attempt.
             writes = tuple(getattr(progress, 'symbol_writes', ()))
             if any(w.sequence > record.failure_cursor and w.name == 'KILL ALL CHARACTER' and w.value == 1
                    for w in writes):
-                return True
+                return 'pvf_reset'
             if writes:
                 record.failure_cursor = writes[-1].sequence
-            return False
+            return None
 
     def retire(self, session, binding, *, reason):
         """2A/84/rebind/TCP-close cleanup; frozen identity survives ordinary reset."""

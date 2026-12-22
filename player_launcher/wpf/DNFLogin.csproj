@@ -31,11 +31,15 @@
   <Compile Include="Services/ClientImages.cs" />
   <Compile Include="Services/ClientDiagnostics.cs" />
   <Compile Include="Services/PythonAnnouncementOverlay.cs" />
+  <Compile Include="Services/PythonAnnouncementStream.cs" />
   <Compile Include="Services/PythonChannelRoute.cs" />
   <Compile Include="Services/PythonClientLauncher.cs" />
   <Compile Include="Services/PythonAdventurePipe.cs" />
   <Compile Include="Services/PythonGameAssist.cs" />
   <Compile Include="Services/PythonPartyRelay.cs" />
+  <Compile Include="Services/NativeEventChannel.cs" />
+  <Compile Include="Services/ProfileStream.cs" />
+  <Compile Include="Services/LocalNativeAckMarker.cs" />
   <Compile Include="Services/NativeRelayProofRecovery.cs" />
   <Compile Include="Services/ClientCodeProtection.cs" />
   <Compile Include="$(ClientProtectionSecretsSource)" Condition="'$(ClientProtectionSecretsSource)' != ''" />
@@ -49,6 +53,8 @@
   <Compile Include="Services/PythonPatchUpdater.cs" />
   <Compile Include="Services/PythonRememberedLogin.cs" />
   <Compile Include="Services/PythonResourceUpdater.cs" />
+  <Compile Include="Services/PythonLauncherSelfUpdate.cs" />
+  <Compile Include="Services/PythonManagedRelease.cs" />
   <Compile Include="Services/PythonUpdateTrust.cs" />
   <Compile Include="Services/PythonUpdateTransaction.cs" />
   <Page Include="MainWindow.xaml" />

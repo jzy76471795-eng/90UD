@@ -31,12 +31,17 @@ def stage(ledger,conn,entitlement,plan):
     if old:
         if tuple(old)!=(aid,digest):raise LedgerError('completion checkpoint outcome or owner changed')
         return
-    conn.execute('INSERT INTO raid_reward_checkpoints VALUES(?,?,?,?,?,?,?)',key+(aid,raw,digest))
+    conn.execute(
+        'INSERT INTO raid_reward_checkpoints '
+        '(instance_id,phase,kind,character_id,account_id,payload_json,payload_sha256) VALUES(?,?,?,?,?,?,?)',
+        key+(aid,raw,digest),
+    )
 
 
 def batch(ledger,cursor,limit=16):
     ledger.ensure_schema()
-    with ledger.repo.open() as conn:
+    # Recovery polls under the raid lock. This read must not wait for the MySQL write gate.
+    with ledger.repo.open(read_snapshot=True) as conn:
         return tuple(tuple(row) for row in conn.execute(
             'SELECT b.rowid,b.instance_id,b.phase,b.kind,b.character_id,b.account_id,b.payload_json,b.payload_sha256 '
             'FROM raid_reward_checkpoints b WHERE b.rowid>? AND NOT EXISTS('
@@ -73,3 +78,22 @@ def bind_choice(ledger,entitlement,plan):
         if row[7]==digest:return
         conn.execute('UPDATE raid_reward_checkpoints SET payload_json=?,payload_sha256=? WHERE rowid=? AND payload_sha256=?',
                      (raw,digest,row[0],row[7]))
+
+
+def complete_recovered(ledger, row, entitlement, plan):
+    """Remove an unchanged recovery backup once its committed receipt is verified."""
+    from .settlement_pending import delivered
+
+    _, digest = _payload(entitlement, plan)
+    key = (entitlement.instance_id, entitlement.phase, entitlement.kind,
+           entitlement.character_id, int(entitlement.account_id))
+    if row[7] != digest or tuple(row[1:6]) != key:
+        raise LedgerError('checkpoint cleanup identity changed')
+    with ledger.repo.inventory_transaction_scope() as conn:
+        if not delivered(ledger, entitlement, plan, conn=conn, allow_legacy_card=True):
+            raise LedgerError('checkpoint cleanup requires its committed reward receipt')
+        return conn.execute(
+            'DELETE FROM raid_reward_checkpoints WHERE rowid=? AND payload_sha256=? '
+            'AND instance_id=? AND phase=? AND kind=? AND character_id=? AND account_id=?',
+            (row[0], digest, *key),
+        ).rowcount == 1

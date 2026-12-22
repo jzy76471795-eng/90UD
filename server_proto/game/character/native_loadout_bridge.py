@@ -16,6 +16,7 @@ import struct
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import RLock
 from typing import Any, Mapping
 
 from game.client_toast_bridge import (
@@ -43,6 +44,7 @@ SESSION_COOLDOWN_UNTIL_ATTR = "_usdof_native_loadout_cooldown_until_monotonic"
 DEFAULT_TIMEOUT_SECONDS = 20.0
 DUNGEON_LOADOUT_COOLDOWN_SECONDS = 10.0
 MAX_ACTION_COUNT = 256
+_SIDECHANNEL_LOCK = RLock()
 
 
 class NativeLoadoutBridgeError(ValueError):
@@ -304,6 +306,21 @@ def read_native_loadout_ack(path: Path | None = None) -> NativeLoadoutAck:
     return NativeLoadoutAck.unpack(source.read_bytes())
 
 
+def _sidechannel_matches_plan(plan_id: int) -> bool:
+    try:
+        published = read_native_loadout_plan()
+    except FileNotFoundError:
+        try:
+            published = read_native_loadout_ack()
+        except FileNotFoundError:
+            return True
+        except NativeLoadoutBridgeError:
+            return False
+    except NativeLoadoutBridgeError:
+        return False
+    return published.plan_id == plan_id
+
+
 def _clear_state(session: Any) -> None:
     try:
         delattr(session, SESSION_STATE_ATTR)
@@ -359,9 +376,11 @@ def active_native_loadout_state(
         return None
     elapsed = time.monotonic() - float(state.last_progress_monotonic)
     if elapsed > max(1.0, float(timeout_seconds)):
-        _clear_state(session)
-        _remove_file(native_loadout_plan_path())
-        _remove_file(native_loadout_ack_path())
+        with _SIDECHANNEL_LOCK:
+            if _sidechannel_matches_plan(state.plan.plan_id):
+                _remove_file(native_loadout_plan_path())
+                _remove_file(native_loadout_ack_path())
+            _clear_state(session)
         return None
     return state
 
@@ -384,9 +403,10 @@ def queue_native_loadout_plan(
     )
     # Validate before replacing an existing file or attaching mutable state.
     plan.pack()
-    _remove_file(native_loadout_ack_path())
-    write_native_loadout_plan(plan)
-    setattr(session, SESSION_STATE_ATTR, NativeLoadoutSessionState(plan=plan))
+    with _SIDECHANNEL_LOCK:
+        _remove_file(native_loadout_ack_path())
+        write_native_loadout_plan(plan)
+        setattr(session, SESSION_STATE_ATTR, NativeLoadoutSessionState(plan=plan))
     return plan
 
 
@@ -419,19 +439,22 @@ def abort_native_loadout_plan(session: Any, *, reason: str) -> str:
         max(0, int(state.next_action_index)),
         max(0, action_count - 1),
     )
-    _remove_file(native_loadout_plan_path())
-    _remove_file(native_loadout_ack_path())
-    try:
-        write_native_loadout_ack(
-            NativeLoadoutAck(
-                plan_id=state.plan.plan_id,
-                action_index=action_index,
-                action_count=action_count,
-                status=ACK_FAILED,
+    with _SIDECHANNEL_LOCK:
+        try:
+            if not _sidechannel_matches_plan(state.plan.plan_id):
+                return "native_loadout superseded action=%s reason=%s" % (action_index, reason)
+            _remove_file(native_loadout_plan_path())
+            _remove_file(native_loadout_ack_path())
+            write_native_loadout_ack(
+                NativeLoadoutAck(
+                    plan_id=state.plan.plan_id,
+                    action_index=action_index,
+                    action_count=action_count,
+                    status=ACK_FAILED,
+                )
             )
-        )
-    finally:
-        _clear_state(session)
+        finally:
+            _clear_state(session)
     return "native_loadout abort action=%s reason=%s" % (
         action_index,
         str(reason or "unspecified"),
@@ -501,14 +524,18 @@ def note_native_loadout_move_result(
             session,
             reason="repository_move_rejected",
         )
-    write_native_loadout_ack(
-        NativeLoadoutAck(
-            plan_id=state.plan.plan_id,
-            action_index=action_index,
-            action_count=len(state.plan.actions),
-            status=ACK_OK,
+    with _SIDECHANNEL_LOCK:
+        if not _sidechannel_matches_plan(state.plan.plan_id):
+            _clear_state(session)
+            return "native_loadout superseded action=%s" % action_index
+        write_native_loadout_ack(
+            NativeLoadoutAck(
+                plan_id=state.plan.plan_id,
+                action_index=action_index,
+                action_count=len(state.plan.actions),
+                status=ACK_OK,
+            )
         )
-    )
     state.next_action_index = action_index + 1
     state.last_progress_monotonic = time.monotonic()
     if state.next_action_index >= len(state.plan.actions):

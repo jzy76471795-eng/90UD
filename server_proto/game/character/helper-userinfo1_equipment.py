@@ -19,12 +19,13 @@ from __future__ import annotations
 import struct
 from typing import Any
 
-from game.character.character_db import EQUIP_TOP_QUALITY_SEED
+from game.character.character_db import EQUIP_TOP_QUALITY_SEED, current_equipment_durability
 from game.character.item_metadata import (
     AURA_ATTRIBUTE_EQUIP_SLOT,
     AURA_SKIN_EQUIP_SLOT,
     resolve_item_metadata,
 )
+from game.character.random_title_enchant import random_title_keys
 from game.chain_loader import load_chain
 
 
@@ -35,6 +36,7 @@ _avatar_socket = load_chain("helper-avatar_socket.py")
 USERINFO1_EQUIP_ENTRY_MIN_SIZE = 53
 USERINFO1_AVATAR_ENTRY_MIN_SIZE = 61
 USERINFO1_CREATURE_ENTRY_MIN_SIZE = 57
+_USERINFO1_EMPTY_BLOB_SUFFIX_SIZE = 13
 
 
 def pack_userinfo1_equip_entry_166aed0(
@@ -74,7 +76,8 @@ def pack_userinfo1_equip_entry_166aed0(
       u32 trailing              # v76
       u8  seal_count            # 1570E00；0
       10B fixed zeros           # v89,v65,v87,v67,v88,v58,v64,v66,v68
-      u32 rawA_len=0
+      u32 rawA_len             # 4 for a random title result, otherwise 0
+      bytes rawA               # random title table ID and row ID, u16 each
       u32 rawB_len=0
       u8  mid=0                 # v72
       u32 rawC_len=0
@@ -126,8 +129,13 @@ def pack_userinfo1_equip_entry_166aed0(
     body += b"\x00"
     # 10 fixed scalar zeros
     body += b"\x00" * 10
-    # three empty length-prefixed blobs with mid u8 between 2nd and 3rd
-    body += struct.pack("<II", 0, 0)
+    table_id, row_id = random_title_keys(extra_json)
+    if table_id:
+        body += struct.pack("<IHH", 4, table_id, row_id)
+    else:
+        body += struct.pack("<I", 0)
+    # Two empty blobs with a u8 between them.
+    body += struct.pack("<I", 0)
     body += b"\x00"
     body += struct.pack("<I", 0)
     if is_avatar:
@@ -136,6 +144,8 @@ def pack_userinfo1_equip_entry_166aed0(
         expected_size = USERINFO1_CREATURE_ENTRY_MIN_SIZE
     else:
         expected_size = USERINFO1_EQUIP_ENTRY_MIN_SIZE
+    if table_id:
+        expected_size += 4
     if len(body) != expected_size:
         raise ValueError(
             "USERINFO1 equip entry size %s != %s"
@@ -144,7 +154,7 @@ def pack_userinfo1_equip_entry_166aed0(
     return bytes(body)
 
 
-def encode_userinfo1_equipment_list(entries: Any) -> tuple[bytes, int, str]:
+def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tuple[bytes, int, str]:
     """u8 count + sub_166AED0 rows。Returns (blob, count, note)."""
     try:
         from game.chain_loader import load_chain
@@ -159,7 +169,7 @@ def encode_userinfo1_equipment_list(entries: Any) -> tuple[bytes, int, str]:
         if isinstance(entry, dict):
             slot = int(entry.get("slot", 0) or 0) & 0xFF
             item_id = int(entry.get("item_id", 0) or 0) & 0xFFFFFFFF
-            dura = int(entry.get("durability", 0) or 0) & 0xFFFF
+            stored_durability = entry.get("durability")
             option_value = int(entry.get("option_value", 0) or 0) & 0xFF
             expire_time = int(entry.get("expire_time", 0) or 0) & 0xFFFFFFFF
             clear_avatar_id = int(entry.get("clear_avatar_id", 0) or 0) & 0xFFFFFFFF
@@ -168,7 +178,7 @@ def encode_userinfo1_equipment_list(entries: Any) -> tuple[bytes, int, str]:
         else:
             slot = int(getattr(entry, "slot", 0) or 0) & 0xFF
             item_id = int(getattr(entry, "item_id", 0) or 0) & 0xFFFFFFFF
-            dura = int(getattr(entry, "durability", 0) or 0) & 0xFFFF
+            stored_durability = getattr(entry, "durability", None)
             option_value = int(getattr(entry, "option_value", 0) or 0) & 0xFF
             expire_time = int(getattr(entry, "expire_time", 0) or 0) & 0xFFFFFFFF
             clear_avatar_id = int(getattr(entry, "clear_avatar_id", 0) or 0) & 0xFFFFFFFF
@@ -187,13 +197,14 @@ def encode_userinfo1_equipment_list(entries: Any) -> tuple[bytes, int, str]:
             is_creature = bool(getattr(meta, "is_creature", False))
         except Exception:
             meta = None
-        if dura <= 0:
-            try:
-                if meta is None:
-                    meta = resolve_item_metadata(item_id)
-                dura = int(getattr(meta, "durability", 0) or 0) & 0xFFFF
-            except Exception:
-                dura = 0
+        maximum = getattr(meta, "durability", 0)
+        if is_avatar:
+            # Avatar rows reuse this field for ability, not combat wear.
+            dura = int(stored_durability or maximum or 0) & 0xFFFF
+        elif meta is None:
+            dura = max(0, int(stored_durability or 0)) & 0xFFFF
+        else:
+            dura = current_equipment_durability(stored_durability, maximum)
         value = EQUIP_TOP_QUALITY_SEED
         if is_creature:
             # Type 26 uses the common Value field as its instance handle.
@@ -292,6 +303,49 @@ def encode_userinfo1_equipment_list(entries: Any) -> tuple[bytes, int, str]:
             )
         )
     out = pack_userinfo1_rows(wire_rows)
+    random_keys = [random_title_keys(row[-2]) for row in rows]
+    if any(table_id for table_id, _ in random_keys):
+        rebuilt = bytearray(out[:1])
+        cursor = 1
+        for row, (table_id, row_id) in zip(wire_rows, random_keys, strict=True):
+            kind, avatar_extra = row[-2:]
+            if kind == 1:
+                size = USERINFO1_EQUIP_ENTRY_MIN_SIZE + len(avatar_extra)
+            elif kind == 2:
+                size = USERINFO1_CREATURE_ENTRY_MIN_SIZE
+            else:
+                size = USERINFO1_EQUIP_ENTRY_MIN_SIZE
+            end = cursor + size
+            if table_id:
+                raw_a = end - _USERINFO1_EMPTY_BLOB_SUFFIX_SIZE
+                if out[raw_a:raw_a + 4] != b"\x00" * 4:
+                    raise ValueError("USERINFO1 random title requires an empty rawA field")
+                rebuilt += out[cursor:raw_a]
+                rebuilt += struct.pack("<IHH", 4, table_id, row_id)
+                rebuilt += out[raw_a + 4:end]
+            else:
+                rebuilt += out[cursor:end]
+            cursor = end
+        if cursor != len(out):
+            raise ValueError("USERINFO1 equipment rows do not match the native layout")
+        out = rebuilt
+    if record_layout is not None:
+        layout = []
+        offset = 1  # The first byte is the native total row count.
+        for row, (table_id, _) in zip(wire_rows, random_keys, strict=True):
+            slot, kind = row[0], row[11]
+            length = USERINFO1_EQUIP_ENTRY_MIN_SIZE
+            if kind == 1:
+                length += len(row[12])
+            elif kind == 2:
+                length = USERINFO1_CREATURE_ENTRY_MIN_SIZE
+            if table_id:
+                length += 4  # Include the emitted random title result.
+            layout.append((slot, offset, offset + length))
+            offset += length
+        if offset == len(out) and len({slot for slot, _, _ in layout}) == len(layout) and all(
+                out[start] == slot for slot, start, _ in layout):
+            record_layout(tuple(layout))
     slots = ",".join("%s:%s" % (s, i) for s, i, *_rest in rows)
     note = "userinfo1_166aed0 n=%s avatar=%s creature=%s clone=%s slots=%s body_entry=%sB avatar_entry=%sB creature_entry=%sB" % (
         len(rows),

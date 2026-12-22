@@ -438,7 +438,9 @@ def _build_userinfo_equipment_entry(entry: tuple[int, int, int, int, int, int]) 
     )
 
 
-def _build_userinfo_post_equipment_tail(*, rename_required: bool | None = None) -> bytes:
+def _build_userinfo_post_equipment_tail(
+    *, rename_required: bool | None = None, pvp_entry_quest_completed: bool | None = None,
+) -> bytes:
     """Build the scalar tail consumed by current USDOF ``0x018D2000``.
 
     The render flag byte must be the byte read by ``0x018CDC90``.  x32dbg
@@ -485,6 +487,9 @@ def _build_userinfo_post_equipment_tail(*, rename_required: bool | None = None) 
     body.extend(post_18d02d0_u32.to_bytes(4, "little"))  # 0x018D22E5 u32
     body.extend(bytes([render_flags]))  # 0x018CDC90 u8
     body.extend(extra_u8s)  # remaining u8 fields before vfunc_788 commit
+    if pvp_entry_quest_completed is not None:
+        # 018D2000 reads tail[29] into native roster entry flag +0x3C0.
+        body[29] = int(pvp_entry_quest_completed)
     if len(body) != USERINFO_POST_EQUIPMENT_TAIL_LEN:
         raise AssertionError(f"USERINFO post-equipment tail length changed: {len(body)}")
     return bytes(body)
@@ -579,6 +584,7 @@ def build_userinfo_type2_character_entry_dxf_style(
     equipment_entries: Any = None,
     base_character_id: int | None = None,
     rename_required: bool | None = None,
+    pvp_entry_quest_completed: bool | None = None,
 ) -> bytes:
     """Build a current-USDOF DSTR account roster character entry.
 
@@ -701,7 +707,9 @@ def build_userinfo_type2_character_entry_dxf_style(
     for entry in equipment:
         tail_prefix.extend(_build_userinfo_equipment_entry(entry))
     body.extend(tail_prefix)
-    body.extend(_build_userinfo_post_equipment_tail(rename_required=rename_required))
+    body.extend(_build_userinfo_post_equipment_tail(
+        rename_required=rename_required, pvp_entry_quest_completed=pvp_entry_quest_completed,
+    ))
     return bytes(body)
 
 
@@ -716,6 +724,7 @@ def build_userinfo_type2_roster_plaintext(
     ui_value_a: int | None = None,
     ui_value_b: int | None = None,
     rename_pending_ids: frozenset[int] | None = None,
+    pvp_entry_quest_finished_ids: frozenset[int] | None = None,
 ) -> bytes:
     """Build a database-backed ``ENUM_NOTIPACKET_USERINFO`` type=2 body.
 
@@ -959,6 +968,9 @@ def build_userinfo_type2_roster_plaintext(
             from game.character.character_rename import pending_ids
             rename_pending_ids = pending_ids()
         for index, record in enumerate(rows[:entry_count]):
+            character_id = int(_record_attr(record, "character_id", 0))
+            pvp_entry_quest_completed = (None if pvp_entry_quest_finished_ids is None
+                                         else character_id in pvp_entry_quest_finished_ids)
             body.extend(
                 build_userinfo_type2_character_entry_dxf_style(
                     slot_index=int(_record_attr(record, "slot_index", index)),
@@ -968,7 +980,8 @@ def build_userinfo_type2_roster_plaintext(
                     sub_grow_type=_record_sub_grow_type(record),
                     level=int(_record_attr(record, "level", 1)),
                     equipment_entries=_record_attr(record, "equipped_entries", ()),
-                    rename_required=int(_record_attr(record, "character_id", 0)) in rename_pending_ids,
+                    rename_required=character_id in rename_pending_ids,
+                    pvp_entry_quest_completed=pvp_entry_quest_completed,
                 )
             )
     else:

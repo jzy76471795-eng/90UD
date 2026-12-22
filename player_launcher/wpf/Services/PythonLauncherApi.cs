@@ -3,13 +3,14 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Security;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace DNFLogin.Services;
-public sealed record PythonPvfRelease(string Version,string FileSha256,string DownloadUrl,string ClientDownloadUrl);
+public sealed record PythonPvfRelease(string Version,string FileSha256,string DownloadUrl,string ClientDownloadUrl,string? LauncherSha256=null);
 
 // This client deliberately has no dependency on the original Go/LANA authentication.
 public sealed class PythonStage3
@@ -45,7 +46,7 @@ public sealed class PythonLauncherApi : IDisposable
         ["childhood_book"] = "我小时候最喜欢的一本书叫什么？",
         ["favorite_teacher"] = "我印象最深的一位老师叫什么？"
     };
-    public const string FrozenExeSha256 = "14b85f7e4325ef2d3c7a420740a88ef16bdd1c8f5bcda97044cc630139a56634";
+    public const string FrozenExeSha256 = "b55ad6f3d004da6732431fa4afc495ce8aad4828fb51f193bc98504fa702462c";
     private readonly HttpClient http;
     private readonly bool ownsClient;
     private readonly Uri endpoint;
@@ -160,14 +161,29 @@ public sealed class PythonLauncherApi : IDisposable
         return new PythonStage3 {Patches=new PythonPatchManifest(0,[]),NativeTunnelVersion=tunnel,PartyRelayVersion=relay,GamePorts=ports,ExeSha256=exe,PvfSha256=pvf,PvfProfile=profile,ChannelHost=host,LaunchArgument=$"9?{host}?7001?{account}?{token}?{string.Join("?",Tail)}"};
     }
 
-    private async Task<JsonElement> RequestAsync(HttpMethod method, string path, object? body=null, string? token=null)
+    private static string LauncherUpdateRequired =>
+        $"服务器要求更新登录器，当前版本 {LauncherVersion.Current}。请退出游戏和登录器后重新打开。仍有提示时，请使用服主提供的最新完整更新包。";
+
+    private HttpRequestMessage LauncherRequest(HttpMethod method, string path)
     {
-        using var request = new HttpRequestMessage(method, new Uri(endpoint, path));
+        // Scope this header to the launcher API. Download clients are separate.
+        var request = new HttpRequestMessage(method, new Uri(endpoint, path));
+        request.Headers.Add("X-Launcher-Version", LauncherVersion.Current);
+        return request;
+    }
+
+    private async Task<JsonElement> RequestAsync(HttpMethod method, string path, object? body=null, string? token=null,
+                                                 CancellationToken cancellation=default,bool allowMissing=false)
+    {
+        using var request = LauncherRequest(method, path);
         if (token is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (body is not null) request.Content = new StringContent(JsonSerializer.Serialize(body),Encoding.UTF8,"application/json");
         try
         {
-            using var response = await http.SendAsync(request).ConfigureAwait(false);
+            using var response = await http.SendAsync(request, cancellation).ConfigureAwait(false);
+            if (allowMissing && response.StatusCode == HttpStatusCode.NotFound) return default;
+            if (response.StatusCode == HttpStatusCode.UpgradeRequired)
+                throw new InvalidOperationException(LauncherUpdateRequired);
             if (!response.IsSuccessStatusCode)
             {
                 var message = $"登录服务返回 HTTP {(int)response.StatusCode}。";
@@ -181,6 +197,8 @@ public sealed class PythonLauncherApi : IDisposable
                     RecordConnectionFailure($"HTTP status={(int)response.StatusCode} code={PythonSessionErrors.SafeCode(code)} reason={PythonSessionErrors.SafeCode(reason)}");
                     message = code switch
                     {
+                        "UPDATE_REQUIRED" => LauncherUpdateRequired,
+                        "PVF_UPDATE_REQUIRED" => "游戏资源已更新。请先退出游戏，重新打开登录器检查更新。",
                         "ACCOUNT_EXISTS" => "账号已存在，请更换账号。",
                         "AUTH_FAILED" => path.StartsWith("/launcher/v1/cdk/",StringComparison.Ordinal) ? "登录已失效，请先进行账号登录，再进行兑换。" : "账号或密码错误，请重新登录。",
                         "INVALID_REQUEST" => "输入格式不正确，请检查账号、密码或兑换码。",
@@ -312,18 +330,44 @@ public sealed class PythonLauncherApi : IDisposable
         return (Text(doc, "account"), Text(doc, "recovery_code"));
     }
 
-    internal Task<JsonElement> AdventureOperationAsync(PythonSession session, object body) =>
-        RequestAsync(HttpMethod.Post, "/launcher/v1/adventure/operation", body, session.AccessToken);
+    internal Task<JsonElement> AdventureOperationAsync(PythonSession session, object body, CancellationToken cancellation=default) =>
+        RequestAsync(HttpMethod.Post, "/launcher/v1/adventure/operation", body, session.AccessToken, cancellation);
 
     internal Task<JsonElement> AdventureCollectionAsync(PythonSession session, object body) =>
         RequestAsync(HttpMethod.Post, "/launcher/v1/adventure/collection", body, session.AccessToken);
 
-    public Task<JsonElement> NoticesAsync() => RequestAsync(HttpMethod.Get, "/launcher/v1/notices");
+    public Task<JsonElement> NoticesAsync(CancellationToken cancellation=default) =>
+        RequestAsync(HttpMethod.Get, "/launcher/v1/notices", cancellation:cancellation);
+
     public Task<JsonElement> AssistAsync(PythonSession session, object body) =>
         RequestAsync(HttpMethod.Post, "/launcher/v1/assist", body, session.AccessToken);
-    public Task<JsonElement> AnnouncementsAsync(string token,long since) => RequestAsync(HttpMethod.Get, "/launcher/v1/announcements?since="+since.ToString(System.Globalization.CultureInfo.InvariantCulture), token:token);
-    public Task<JsonElement> AcknowledgeAnnouncementAsync(string token,long id) => RequestAsync(HttpMethod.Post, "/launcher/v1/announcements/receipt", new { id }, token);
+    internal async IAsyncEnumerable<JsonElement> StreamAnnouncementsAsync(string token, long since,
+        [EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        var path = "/launcher/v1/announcements/live?since=" + since.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        using var request = LauncherRequest(HttpMethod.Get, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("滚屏公告连接格式无效。");
+        using var stream = await response.Content.ReadAsStreamAsync(cancellation).ConfigureAwait(false);
+        await foreach (var item in PythonAnnouncementStream.ReadAsync(stream, cancellation).ConfigureAwait(false))
+            yield return item;
+    }
+
+    public Task<JsonElement> AcknowledgeAnnouncementAsync(string token, long id, CancellationToken cancellation = default) =>
+        RequestAsync(HttpMethod.Post, "/launcher/v1/announcements/receipt", new { id }, token, cancellation);
     public Task<JsonElement> RegistrationPolicyAsync() => RequestAsync(HttpMethod.Get, "/launcher/v1/registration");
+    internal async Task<PythonManagedRelease?> CurrentClientReleaseAsync(PythonStage3 stage, string? after = null)
+    {
+        var path = "/launcher/v1/client-release";
+        if (!string.IsNullOrEmpty(after)) path += "?after=" + Uri.EscapeDataString(after);
+        var result = await RequestAsync(HttpMethod.Get, path, allowMissing: true).ConfigureAwait(false);
+        return PythonManagedRelease.Read(result, UpdateCertificatePem, stage);
+    }
+
     public async Task<PythonPvfRelease> PvfLatestAsync()
     {
         var result=await RequestAsync(HttpMethod.Get,"/launcher/v1/pvf/latest").ConfigureAwait(false);
@@ -331,7 +375,15 @@ public sealed class PythonLauncherApi : IDisposable
         var version=Text(data,"pvf_version");var hash=Text(data,"file_sha256").ToLowerInvariant();
         if(!IsHex(hash,64))throw new InvalidOperationException("数据库中的 PVF 指纹无效。");
         string Url(string name){if(!data.TryGetProperty(name,out var field)||field.ValueKind!=JsonValueKind.String)throw new InvalidOperationException("数据库中的下载地址字段不完整。");var value=field.GetString()??"";if(value!=""&&(!Uri.TryCreate(value,UriKind.Absolute,out var uri)||uri.Scheme!="https"||uri.UserInfo.Length!=0||uri.Fragment.Length!=0||value.Any(char.IsControl)))throw new InvalidOperationException("数据库中的下载地址无效。");return value;}
-        return new PythonPvfRelease(version,hash,Url("download_url"),Url("client_download_url"));
+        string? launcher = null;
+        if (data.TryGetProperty("launcher_sha256", out var launcherHash))
+        {
+            launcher = launcherHash.ValueKind == JsonValueKind.String ? launcherHash.GetString() : null;
+            if (launcher is null || !IsHex(launcher, 64))
+                throw new InvalidOperationException("数据库中的登录器指纹无效。");
+            launcher = launcher.ToLowerInvariant();
+        }
+        return new PythonPvfRelease(version,hash,Url("download_url"),Url("client_download_url"),launcher);
     }
     public Task<JsonElement> CdkCharactersAsync(string token) => RequestAsync(HttpMethod.Get, "/launcher/v1/cdk/characters", token: token);
     public Task<JsonElement> CdkHistoryAsync(string token) => RequestAsync(HttpMethod.Get, "/launcher/v1/cdk/redemptions", token: token);

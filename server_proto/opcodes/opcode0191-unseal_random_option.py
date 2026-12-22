@@ -23,6 +23,7 @@ import json
 import struct
 from typing import Any
 
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.chain_loader import load_chain
 from game.character.inventory_item_view import InventoryItemView
 from game.character.item_metadata import resolve_item_metadata
@@ -343,6 +344,9 @@ class UnsealRandomOption0191Service:
         )
         pkt_d, mode_d = self._emit(0, 0x000D, body_d)
         packets.append(pkt_d)
+        append_inventory_refresh_locks(
+            self.server, repo, cid, 0, packets, notes,
+        )
         notes.append(
             "000D/%s entries=%d place_ro=%s" % (mode_d, len(items), opt_note)
         )

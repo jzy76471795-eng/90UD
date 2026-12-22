@@ -202,9 +202,73 @@ func TestRecordsMixedSourcesUnicodeAndStablePages(t *testing.T) {
 	}
 	h := httptest.NewServer(s.Handler())
 	defer h.Close()
-	for _, removed := range []string{"token", "gold", "cdk", "revive", "item", "raid", "best", "dungeon"} {
+	for _, removed := range []string{"token", "gold", "revive", "item", "raid", "best", "dungeon"} {
 		if status, _ := call(t, h, "GET", "/manage/v1/records?kind="+removed, "", nil); status != 400 {
 			t.Fatal("retired kind accessible", removed, status)
 		}
+	}
+}
+
+func TestRecordsCDKRedemptions(t *testing.T) {
+	s, path := recordsFixture(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO gmkit_cdks VALUES
+ (1,'合成兑换%_','TEST-COMPOUND',0,0,0,'[{"kind":"points","amount":4},{"kind":"gold","amount":5},{"kind":"item","itemId":100,"quantity":2}]'),
+ (2,'旧版兑换','TEST-LEGACY',12,100,3,NULL),
+ (3,'未知奖励','TEST-INVALID',0,0,0,'{'),
+ (4,'未兑换','TEST-UNUSED',10,0,0,NULL);
+ INSERT INTO gmkit_redemptions VALUES
+ (1,1,1,7,'2026-01-01T00:00:00Z'),
+ (2,2,2,999,'2026-01-02T00:00:00Z'),
+ (3,3,1,7,'2026-01-03T00:00:00Z'),
+ (4,999,1,7,'2026-01-04T00:00:00Z');`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(path)
+
+	first := recordsPage(t, s, "kind=cdk&page=1&page_size=2")
+	if rows := first["items"].([]any); first["total"] != float64(4) || len(rows) != 2 {
+		t.Fatal(first)
+	} else {
+		orphan, broken := rows[0].(map[string]any), rows[1].(map[string]any)
+		if orphan["code"] != nil || orphan["reward"] != nil || broken["code"] != "TEST-INVALID" || broken["reward"] != nil {
+			t.Fatal("historical records with unavailable schemes must remain visible", rows)
+		}
+	}
+	rows := recordsPage(t, s, "kind=cdk&page=2&page_size=2")["items"].([]any)
+	legacy := rows[0].(map[string]any)
+	if legacy["code"] != "TEST-LEGACY" || legacy["character"] != "" {
+		t.Fatal("old rewards or deleted character misreported", legacy)
+	}
+	legacyReward := legacy["reward"].(map[string]any)
+	if legacyReward["points"] != float64(12) || legacyReward["items"].([]any)[0].(map[string]any)["quantity"] != float64(3) {
+		t.Fatal(legacyReward)
+	}
+	rich := recordsPage(t, s, "kind=cdk&account="+url.QueryEscape("角色甲")+"&keyword="+url.QueryEscape("%_"))
+	if rich["total"] != float64(1) {
+		t.Fatal(rich)
+	}
+	row := rich["items"].([]any)[0].(map[string]any)
+	if row["name"] != "合成兑换%_" || row["code"] != "TEST-COMPOUND" || row["account"] != "账号甲" || row["character"] != "角色甲" {
+		t.Fatal("desktop fields missing", row)
+	}
+	reward := row["reward"].(map[string]any)
+	if reward["points"] != float64(4) || reward["gold"] != float64(5) || reward["items"].([]any)[0].(map[string]any)["id"] != float64(100) {
+		t.Fatal(reward)
+	}
+	if page := recordsPage(t, s, "kind=cdk&account=7&keyword=TEST-COMPOUND&from=2026-01-01&to=2026-01-01"); page["total"] != float64(1) {
+		t.Fatal(page)
+	}
+	if page := recordsPage(t, s, "kind=cdk&keyword=TEST-UNUSED"); page["total"] != float64(0) {
+		t.Fatal("a created, unredeemed code is not a redemption", page)
+	}
+	after, _ := os.ReadFile(path)
+	if sha256.Sum256(before) != sha256.Sum256(after) {
+		t.Fatal("CDK redemption history changed the game database")
 	}
 }

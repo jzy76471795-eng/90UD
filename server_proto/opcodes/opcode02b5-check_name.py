@@ -73,7 +73,9 @@ class CharCheckNameService:
         name, _name_raw, source = parsed
         repo = self.server._repo()
         from game.character.character_rename import is_name_reserved
-        if repo.get_by_name(name) is not None or is_name_reserved(repo.db_path, name):
+        if repo.get_by_name(name) is not None or is_name_reserved(
+            repo.db_path, name, mysql_backend=getattr(repo, "mysql_backend", None)
+        ):
             st = _dup_status()
             packet = self.server._codec_response(1, 0x02B5, bytes([0x00, st]))
             return [packet], (

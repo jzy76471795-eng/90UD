@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -34,30 +36,116 @@ type gameSession struct {
 	Connections []gameConnection `json:"connections"`
 }
 type gameControl struct {
-	endpointFile string
-	client       *http.Client
+	endpointFile     string
+	client           *http.Client
+	endpointPin      *[sha256.Size]byte
+	mysqlIdentity    *mysqlStorageIdentity
+	endpointMu       sync.Mutex
+	verifiedEndpoint *[sha256.Size]byte
+}
+
+type mysqlStorageIdentity struct {
+	Backend    string `json:"backend"`
+	Schema     string `json:"schema"`
+	ServerUUID string `json:"server_uuid"`
+}
+
+func (expected mysqlStorageIdentity) matches(actual mysqlStorageIdentity) bool {
+	return expected.Backend == actual.Backend && expected.Schema == actual.Schema && strings.EqualFold(expected.ServerUUID, actual.ServerUUID)
+}
+
+type gameEndpoint struct {
+	Version int    `json:"api_version"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	Token   string `json:"token"`
+}
+
+func (endpoint gameEndpoint) address() string {
+	return "http://" + net.JoinHostPort(endpoint.Host, strconv.Itoa(endpoint.Port))
+}
+
+func (g *gameControl) readEndpoint(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fail(503, "game_unavailable", "游戏控制接口文件不可用")
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 16385))
+	if err != nil || len(raw) > 16384 {
+		return nil, fail(503, "game_unavailable", "游戏控制接口文件不可读")
+	}
+	if g.endpointPin != nil && sha256.Sum256(raw) != *g.endpointPin {
+		return nil, fail(503, "game_endpoint_changed", "隔离控制端点已变化，请重启隔离网关以重新校验")
+	}
+	return raw, nil
+}
+
+func (g *gameControl) resolveEndpoint(ctx context.Context, minimumToken int, recheck bool) (gameEndpoint, error) {
+	var endpoint gameEndpoint
+	if g.endpointFile == "" {
+		return endpoint, fail(503, "game_unconfigured", "尚未配置游戏控制接口")
+	}
+	raw, err := g.readEndpoint(g.endpointFile)
+	if err != nil {
+		return endpoint, err
+	}
+	if g.mysqlIdentity != nil {
+		minimumToken = max(minimumToken, 16)
+	}
+	if json.Unmarshal(raw, &endpoint) != nil || endpoint.Version != 1 || endpoint.Port < 1 || endpoint.Port > 65535 || len(endpoint.Token) < minimumToken || strings.ContainsAny(endpoint.Token, "\r\n\x00") {
+		return gameEndpoint{}, fail(503, "game_endpoint_invalid", "游戏控制接口配置无效")
+	}
+	if g.mysqlIdentity == nil {
+		if endpoint.Host != "127.0.0.1" && endpoint.Host != "0.0.0.0" && endpoint.Host != "localhost" {
+			return gameEndpoint{}, fail(503, "game_endpoint_invalid", "游戏控制接口配置无效")
+		}
+		endpoint.Host = "127.0.0.1"
+		return endpoint, nil
+	}
+	if ip := net.ParseIP(endpoint.Host); ip == nil || !ip.IsLoopback() {
+		return gameEndpoint{}, fail(503, "game_endpoint_invalid", "正式 MySQL 游戏控制要求数字环回地址")
+	}
+	digest := sha256.Sum256(raw)
+	g.endpointMu.Lock()
+	defer g.endpointMu.Unlock()
+	if !recheck && g.verifiedEndpoint != nil && *g.verifiedEndpoint == digest {
+		return endpoint, nil
+	}
+	if err := g.verifyMySQLEndpoint(ctx, endpoint); err != nil {
+		return gameEndpoint{}, err
+	}
+	g.verifiedEndpoint = &digest
+	return endpoint, nil
+}
+
+func (g *gameControl) verifyMySQLEndpoint(ctx context.Context, endpoint gameEndpoint) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.address()+"/api/v1/launcher/storage_identity", strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+endpoint.Token)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := g.client.Do(req)
+	if err != nil {
+		return fail(503, "game_unavailable", "游戏控制未返回存储身份")
+	}
+	defer response.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+	var envelope struct {
+		OK   bool                 `json:"ok"`
+		Data mysqlStorageIdentity `json:"data"`
+	}
+	if response.StatusCode != 200 || err != nil || len(raw) > 4096 || json.Unmarshal(raw, &envelope) != nil || !envelope.OK || !g.mysqlIdentity.matches(envelope.Data) {
+		return fail(503, "game_storage_mismatch", "游戏控制未确认使用同一 MySQL 实例和数据库")
+	}
+	return nil
 }
 
 func (g *gameControl) request(ctx context.Context, method, path string, body any, out any) error {
-	if g.endpointFile == "" {
-		return fail(503, "game_unconfigured", "尚未配置游戏控制接口")
-	}
-	info, err := os.Stat(g.endpointFile)
-	if err != nil || info.Size() > 16384 {
-		return fail(503, "game_unavailable", "游戏控制接口文件不可用")
-	}
-	raw, err := os.ReadFile(g.endpointFile)
+	endpoint, err := g.resolveEndpoint(ctx, 1, false)
 	if err != nil {
-		return fail(503, "game_unavailable", "游戏控制接口文件不可读")
-	}
-	var endpoint struct {
-		Version int    `json:"api_version"`
-		Host    string `json:"host"`
-		Port    int    `json:"port"`
-		Token   string `json:"token"`
-	}
-	if json.Unmarshal(raw, &endpoint) != nil || endpoint.Version != 1 || endpoint.Port < 1 || endpoint.Port > 65535 || endpoint.Token == "" || (endpoint.Host != "127.0.0.1" && endpoint.Host != "0.0.0.0" && endpoint.Host != "localhost") {
-		return fail(503, "game_endpoint_invalid", "游戏控制接口配置无效")
+		return err
 	}
 	var data []byte
 	if body != nil {
@@ -66,7 +154,7 @@ func (g *gameControl) request(ctx context.Context, method, path string, body any
 			return err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://127.0.0.1:"+strconv.Itoa(endpoint.Port)+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.address()+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -77,7 +165,7 @@ func (g *gameControl) request(ctx context.Context, method, path string, body any
 		return &apiFailure{Status: 503, Code: "game_unavailable", Message: "游戏接口未返回确认", Unknown: method != "GET"}
 	}
 	defer resp.Body.Close()
-	raw, err = io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
 	if err != nil || len(raw) > 2<<20 {
 		return &apiFailure{Status: 502, Code: "game_response_invalid", Message: "游戏响应不完整", Unknown: method != "GET"}
 	}
@@ -168,7 +256,11 @@ func (g *gameReader) read(ctx context.Context) ([]adminapi.Account, []adminapi.C
 		return nil, nil, err
 	}
 	defer db.Close()
-	cols := sqlColumns(ctx, db, "accounts")
+	return g.readFrom(ctx, db, func(table string) map[string]bool { return sqlColumns(ctx, db, table) }, "BLOB")
+}
+
+func (g *gameReader) readFrom(ctx context.Context, db launcherQuerier, columns func(string) map[string]bool, binaryType string) ([]adminapi.Account, []adminapi.Character, error) {
+	cols := columns("accounts")
 	for _, name := range []string{"account_id", "m_id", "cera", "token_cera"} {
 		if !cols[name] {
 			return nil, nil, fail(503, "schema_mismatch", "账号表与已核对结构不一致")
@@ -203,7 +295,7 @@ func (g *gameReader) read(ctx context.Context) ([]adminapi.Account, []adminapi.C
 	if err != nil {
 		return nil, nil, err
 	}
-	roles, err := db.QueryContext(ctx, `SELECT c.character_id,c.account_id,CAST(c.name AS BLOB),c.level,c.job,w.gold FROM characters c LEFT JOIN character_wallets w ON w.character_id=c.character_id WHERE c.delete_flag=0 ORDER BY c.account_id,c.character_id`)
+	roles, err := db.QueryContext(ctx, `SELECT c.character_id,c.account_id,CAST(c.name AS `+binaryType+`),c.level,c.job,w.gold FROM characters c LEFT JOIN character_wallets w ON w.character_id=c.character_id WHERE c.delete_flag=0 ORDER BY c.account_id,c.character_id`)
 	if err != nil {
 		return nil, nil, fail(503, "schema_mismatch", "角色或角色钱包表结构不匹配")
 	}
@@ -262,7 +354,7 @@ func (g *gameReader) read(ctx context.Context) ([]adminapi.Account, []adminapi.C
 			}
 		}
 	}
-	if err = g.readBansAndIdentity(ctx, db, accounts, liveIPs); err != nil {
+	if err = g.readBansAndIdentity(ctx, db, columns, accounts, liveIPs); err != nil {
 		return nil, nil, err
 	}
 	return accounts, characters, nil
@@ -273,7 +365,7 @@ func (s *Service) accounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err, "")
 		return
 	}
-	accounts, _, err := s.reader.read(r.Context())
+	accounts, _, err := s.readGMAccounts(r.Context())
 	if err != nil {
 		writeError(w, err, "")
 		return
@@ -314,7 +406,7 @@ func (s *Service) characters(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err, "")
 		return
 	}
-	_, characters, err := s.reader.read(r.Context())
+	_, characters, err := s.readGMAccounts(r.Context())
 	if err != nil {
 		writeError(w, err, "")
 		return

@@ -1,7 +1,7 @@
 """Atomic phase-break admission using the existing ticket/clear receipt owner."""
 import json
 from .ledger import LedgerError, _digest
-from .entry_cost import choose_entry_cost
+from .entry_cost import EntryCostUnavailable, choose_entry_cost
 from .ticket_refunds import POLICY
 
 
@@ -47,7 +47,10 @@ def admit(ledger, instance, family, member, alternatives, now, *, clear_quota):
         # inventory. A delivered refund requires a new atomic ticket debit.
         if refund is None or refund[8] is not None:
             stock = ledger.repo.count_inventory_items_by_template(cid, item_ids=tuple(i for i, n in alternatives))
-            selected = choose_entry_cost(alternatives, stock)
+            try:
+                selected = choose_entry_cost(alternatives, stock)
+            except EntryCostUnavailable as exc:
+                raise LedgerError('phase-break admission requires its actual ticket') from exc
             if selected is None:
                 raise LedgerError('phase-break admission requires its actual ticket')
             iid, amount = selected
@@ -58,14 +61,20 @@ def admit(ledger, instance, family, member, alternatives, now, *, clear_quota):
         if old is None:
             manifest[1] = sorted(manifest[1] + [[cid, aid]])
         if new_account:
-            conn.execute('INSERT INTO raid_daily_entries VALUES(?,?,?,1) ON CONFLICT(account_id,family,period_key) '
-                         'DO UPDATE SET entry_count=entry_count+1', (aid, family, period))
+            # The repository write gate already serializes the counter read and write.
+            if count is None:
+                conn.execute('INSERT INTO raid_daily_entries(account_id,family,period_key,entry_count) '
+                             'VALUES(?,?,?,1)', (aid, family, period))
+            else:
+                conn.execute('UPDATE raid_daily_entries SET entry_count=entry_count+1 '
+                             'WHERE account_id=? AND family=? AND period_key=?', (aid, family, period))
         # Preserve every replaced refund in an append-only admission journal;
         # active refund consumers must not issue a second refund for this join.
-        conn.execute('CREATE TABLE IF NOT EXISTS raid_admission_extensions ('
-                     'id INTEGER PRIMARY KEY,instance_id TEXT NOT NULL,character_id INTEGER NOT NULL,'
-                     'account_id INTEGER NOT NULL,before_sha256 TEXT NOT NULL,after_sha256 TEXT NOT NULL,'
-                     'refund_json TEXT,created_at REAL NOT NULL)')
+        if getattr(conn, 'dialect', None) != 'mysql':
+            conn.execute('CREATE TABLE IF NOT EXISTS raid_admission_extensions ('
+                         'id INTEGER PRIMARY KEY,instance_id TEXT NOT NULL,character_id INTEGER NOT NULL,'
+                         'account_id INTEGER NOT NULL,before_sha256 TEXT NOT NULL,after_sha256 TEXT NOT NULL,'
+                         'refund_json TEXT,created_at REAL NOT NULL)')
         fingerprint = _digest(manifest)
         conn.execute('INSERT INTO raid_admission_extensions(instance_id,character_id,account_id,before_sha256,'
                      'after_sha256,refund_json,created_at) VALUES(?,?,?,?,?,?,?)',

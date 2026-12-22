@@ -15,10 +15,11 @@ import (
 )
 
 type jobRule struct {
-	section  string
-	value    map[string]any
-	baseline int
-	revision int64
+	section     string
+	value       map[string]any
+	baseline    int
+	revision    int64
+	lastFailure sql.NullString
 }
 
 func (s *Service) startJobs() {
@@ -46,7 +47,8 @@ func (s *Service) startJobs() {
 }
 
 func (s *Service) runJobs(ctx context.Context, now time.Time) error {
-	rows, err := s.store.db.QueryContext(ctx, "SELECT section,value_json,baseline_id,revision FROM manager_job_rules ORDER BY section")
+	rows, err := s.store.db.QueryContext(ctx, `SELECT r.section,r.value_json,r.baseline_id,r.revision,f.updated_at
+		FROM manager_job_rules r LEFT JOIN manager_job_failures f ON f.section=r.section ORDER BY r.section`)
 	if err != nil {
 		return err
 	}
@@ -55,7 +57,7 @@ func (s *Service) runJobs(ctx context.Context, now time.Time) error {
 	for rows.Next() {
 		var rule jobRule
 		var raw string
-		if err = rows.Scan(&rule.section, &raw, &rule.baseline, &rule.revision); err != nil {
+		if err = rows.Scan(&rule.section, &raw, &rule.baseline, &rule.revision, &rule.lastFailure); err != nil {
 			rows.Close()
 			return err
 		}
@@ -99,10 +101,18 @@ func (s *Service) runJobs(ctx context.Context, now time.Time) error {
 			if failure, ok := err.(*apiFailure); ok {
 				message = failure.Message
 			}
-			_, _ = s.store.db.ExecContext(ctx, "INSERT INTO manager_job_failures(section,message,updated_at) VALUES(?,?,?) ON CONFLICT(section) DO UPDATE SET message=excluded.message,updated_at=excluded.updated_at", rule.section, message, metadataTime(now))
+			stamp := metadataTime(now)
+			if s.config.usesMySQL() {
+				_, _ = s.store.db.ExecContext(ctx, "INSERT INTO manager_job_failures(section,message,updated_at) VALUES(?,?,?) ON DUPLICATE KEY UPDATE message=?,updated_at=?", rule.section, message, stamp, message, stamp)
+			} else {
+				_, _ = s.store.db.ExecContext(ctx, "INSERT INTO manager_job_failures(section,message,updated_at) VALUES(?,?,?) ON CONFLICT(section) DO UPDATE SET message=excluded.message,updated_at=excluded.updated_at", rule.section, message, stamp)
+			}
 			return err
 		}
-		_, _ = s.store.db.ExecContext(ctx, "DELETE FROM manager_job_failures WHERE section=?", rule.section)
+		if rule.lastFailure.Valid {
+			_, _ = s.store.db.ExecContext(ctx, "DELETE FROM manager_job_failures WHERE section=? AND updated_at=?",
+				rule.section, rule.lastFailure.String)
+		}
 	}
 	return nil
 }
@@ -125,7 +135,26 @@ func (s *Service) runRule(ctx context.Context, rule jobRule, now time.Time, onli
 	if !enabled {
 		return nil
 	}
-	return s.store.transaction(ctx, func(tx *sql.Tx) error {
+	isAnnouncement := strings.HasPrefix(rule.section, "announcement.")
+	var announcementPeriod string
+	if isAnnouncement {
+		seconds, _ := rule.value["interval"].(float64)
+		if rule.section == "announcement.chat" {
+			seconds *= 60
+		}
+		if seconds >= 1 {
+			// Run at most once after a restart; missed intervals are never replayed.
+			announcementPeriod = fmt.Sprintf("%d:%d", rule.revision, now.Unix()/int64(seconds))
+			var found int
+			err := s.store.db.QueryRowContext(ctx, "SELECT 1 FROM manager_job_receipts WHERE section=? AND target_id=0 AND period=?",
+				rule.section, announcementPeriod).Scan(&found)
+			if err != sql.ErrNoRows {
+				return err
+			}
+		}
+	}
+	var announcementInserted bool
+	err := s.gameDataTransaction(ctx, func(tx *sql.Tx) error {
 		// A UI save can happen after the poll. Never apply a stale rule.
 		var revision int64
 		if err := tx.QueryRowContext(ctx, "SELECT revision FROM manager_job_rules WHERE section=?", rule.section).Scan(&revision); err != nil {
@@ -134,25 +163,20 @@ func (s *Service) runRule(ctx context.Context, rule jobRule, now time.Time, onli
 		if revision != rule.revision {
 			return nil
 		}
-		if strings.HasPrefix(rule.section, "announcement.") {
-			seconds, _ := rule.value["interval"].(float64)
-			if rule.section == "announcement.chat" {
-				seconds *= 60
-			}
-			if seconds < 1 {
+		if isAnnouncement {
+			if announcementPeriod == "" {
 				return fail(400, "invalid_interval", "公告间隔无效")
 			}
-			// Run at most once after a restart; missed intervals are never replayed.
-			period := fmt.Sprintf("%d:%d", revision, now.Unix()/int64(seconds))
-			prior, err := jobAlready(ctx, tx, rule.section, 0, period)
+			prior, err := jobAlready(ctx, tx, rule.section, 0, announcementPeriod)
 			if err != nil || prior {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, "INSERT INTO gmkit_announcements(content,color,source,created_at,expires_at) VALUES(?,?,?,?,?)", rule.value["content"], "0xFF0000FF", "go-gm:"+rule.section+":"+period, now.In(chinaZone()).Format(time.RFC3339), now.Add(5*time.Minute).In(chinaZone()).Format(time.RFC3339))
+			_, err = tx.ExecContext(ctx, "INSERT INTO gmkit_announcements(content,color,source,created_at,expires_at) VALUES(?,?,?,?,?)", rule.value["content"], "0xFF0000FF", "go-gm:"+rule.section+":"+announcementPeriod, now.In(chinaZone()).Format(time.RFC3339), now.Add(5*time.Minute).In(chinaZone()).Format(time.RFC3339))
 			if err != nil {
 				return err
 			}
-			return jobSaved(ctx, tx, rule.section, 0, period, map[string]any{"queued": true})
+			announcementInserted = true
+			return jobSaved(ctx, tx, rule.section, 0, announcementPeriod, map[string]any{"queued": true})
 		}
 		reward, err := decodeReward(rule.value["reward"])
 		if err != nil {
@@ -215,7 +239,7 @@ func (s *Service) runRule(ctx context.Context, rule jobRule, now time.Time, onli
 				continue
 			}
 			reference := "job:" + rule.section + ":" + strconv.Itoa(target.account) + ":" + period
-			result, e := directReward(ctx, tx, target, reward, "GM福利", rule.section, reference)
+			result, e := directReward(ctx, tx, target, reward, "GM福利", rule.section, reference, s.config.usesMySQL())
 			if e != nil {
 				return e
 			}
@@ -228,16 +252,20 @@ func (s *Service) runRule(ctx context.Context, rule jobRule, now time.Time, onli
 		}
 		return nil
 	})
+	if err == nil && announcementInserted {
+		s.announcementWake.notify()
+	}
+	return err
 }
 func chinaZone() *time.Location { return time.FixedZone("Asia/Shanghai", 8*3600) }
 
-func directReward(ctx context.Context, tx *sql.Tx, target directTarget, reward adminapi.Reward, title, body, reference string) (map[string]any, error) {
+func directReward(ctx context.Context, tx *sql.Tx, target directTarget, reward adminapi.Reward, title, body, reference string, mysql bool) (map[string]any, error) {
 	for _, asset := range []struct {
 		currency string
 		amount   int64
 	}{{"gold", reward.Gold}, {"cera", reward.Points}, {"token_cera", reward.Tokens}} {
 		if asset.amount > 0 {
-			if _, err := directCredit(ctx, tx, target, asset.currency, asset.amount, reference+":"+asset.currency); err != nil {
+			if _, err := directCreditForBackend(ctx, tx, target, asset.currency, asset.amount, reference+":"+asset.currency, mysql); err != nil {
 				return nil, err
 			}
 		}

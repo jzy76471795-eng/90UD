@@ -1,10 +1,12 @@
 """ACCEPT_QUEST C->S 0x001F (modular quest accept + PVF depend-give items)."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 from game.chain_loader import load_chain
 from game.content_blocking import activate_character_content_blocks, is_quest_blocked
+from game.character.character_db import is_virtual_inventory_grant
 from game.character.inventory_item_view import InventoryItemView
 from game.character.payloads import build_item_list_mode0
 from game.quest.quest_common import (
@@ -72,6 +74,7 @@ class AcceptQuest001FService:
         *,
         session: Any = None,
         force_accept: bool = False,
+        metro_ticket_access: dict[int, int] | None = None,
         reward_policy: str = "default",
         emit_packets: bool = True,
         resolved_character: dict[str, Any] | None = None,
@@ -247,6 +250,10 @@ class AcceptQuest001FService:
         active_rows = repo.list_active_quests(int(cid))
         finished_rows = repo.list_finished_quests(int(cid))
         historical = archived_achievement_flags(repo, int(cid))
+        if (metro_ticket_access and set(metro_ticket_access) <= {3055, 3056, 3057}
+                and len(metro_ticket_access) == 1 and policy == "state_only" and not emit_packets
+                and "[epic]" in str(getattr(meta, "grade", "")).lower() and not getattr(meta, "jcq", 0)):
+            historical = historical | metro_ticket_access
         active_ids = [int(q) for _s, q, _t in active_rows]
         finished_ids = [int(q) for q, _f in finished_rows]
         finished_flags = {
@@ -264,6 +271,7 @@ class AcceptQuest001FService:
                 finished_flags=finished_flags,
                 archived_flags=historical,
                 daily_completed_ids=daily_completed_ids,
+                candidate_ids=(qid,),
             )
             # 空可接列表也要拦：列表外（含“当前没有任何可接”）不得绕过资格门禁。
             if (
@@ -310,27 +318,38 @@ class AcceptQuest001FService:
             )
 
         ok, detail_store = True, "store_skipped"
-        if env_bool("USDOF_GAME_QUEST_PERSIST_ACTIVE", True):
-            if already_finished and is_repeatable:
-                ok, detail_store = repo.reaccept_finished_quest(
-                    int(cid),
-                    qid,
-                    trigger_value=init_trigger,
-                )
-            else:
-                ok, detail_store = repo.accept_quest(int(cid), qid, trigger_value=init_trigger)
-
         granted = []
         mailed = []
         item_note = "event_items=0"
-        if ok and event_items:
-            pairs = [(it.item_id, it.count) for it in event_items]
-            granted, mailed, item_note = repo.grant_quest_items(
-                int(cid),
-                pairs,
-                quest_id=qid,
-                reason="quest_accept_depend_give",
-            )
+        transaction = repo.inventory_transaction_scope() if event_items else nullcontext()
+        try:
+            with transaction:
+                if env_bool("USDOF_GAME_QUEST_PERSIST_ACTIVE", True):
+                    if already_finished and is_repeatable:
+                        ok, detail_store = repo.reaccept_finished_quest(
+                            int(cid),
+                            qid,
+                            trigger_value=init_trigger,
+                        )
+                    else:
+                        ok, detail_store = repo.accept_quest(int(cid), qid, trigger_value=init_trigger)
+                if ok and event_items and not detail_store.startswith("already_active"):
+                    pairs = [(it.item_id, it.count) for it in event_items]
+                    granted, mailed, item_note = repo.grant_quest_items(
+                        int(cid),
+                        pairs,
+                        quest_id=qid,
+                        reason="quest_accept_depend_give",
+                    )
+                    if not granted and not mailed and not any(is_virtual_inventory_grant(note) for note in item_note.split(";")):
+                        raise RuntimeError("quest acceptance event item was not delivered")
+        except Exception as exc:
+            if not event_items:
+                raise
+            packets = []
+            if send_ack and env_bool("USDOF_GAME_QUEST_001F_SEND_FAIL_ACK", True):
+                packets.append(self.server._codec_response(1, 0x001F, build_accept_quest_ack(success=False, error_code=0x12)))
+            return packets, f"{base}; accept_item_write_failed={type(exc).__name__}"
 
         if ok and session is not None and (send_ack or not emit_packets):
             # Keep the server-side snapshot current even for internal batch accepts.

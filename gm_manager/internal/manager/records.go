@@ -9,8 +9,8 @@ import (
 	"newadmin/internal/adminapi"
 )
 
-func (g *gameReader) readBansAndIdentity(ctx context.Context, db *sql.DB, accounts []adminapi.Account, liveIPs map[int]string) error {
-	if cols := sqlColumns(ctx, db, "gmkit_identity"); cols["account_id"] && cols["remote_ip"] && cols["machine_id"] {
+func (g *gameReader) readBansAndIdentity(ctx context.Context, db launcherQuerier, columns func(string) map[string]bool, accounts []adminapi.Account, liveIPs map[int]string) error {
+	if cols := columns("gmkit_identity"); cols["account_id"] && cols["remote_ip"] && cols["machine_id"] {
 		rows, err := db.QueryContext(ctx, "SELECT account_id,remote_ip,machine_id FROM gmkit_identity")
 		if err != nil {
 			return err
@@ -44,7 +44,7 @@ func (g *gameReader) readBansAndIdentity(ctx context.Context, db *sql.DB, accoun
 			accounts[i].LoginIP = ip
 		}
 	}
-	cols := sqlColumns(ctx, db, "gmkit_ban_rules")
+	cols := columns("gmkit_ban_rules")
 	if !cols["kind"] || !cols["value"] || !cols["revoked_at"] || !cols["expires_at"] {
 		return nil
 	}
@@ -72,7 +72,7 @@ func (g *gameReader) readBansAndIdentity(ctx context.Context, db *sql.DB, accoun
 	if err != nil {
 		return err
 	}
-	if legacyCols := sqlColumns(ctx, db, "gmkit_bans"); legacyCols["account_id"] {
+	if legacyCols := columns("gmkit_bans"); legacyCols["account_id"] {
 		expiryColumn := "NULL"
 		if legacyCols["expires_at"] {
 			expiryColumn = "expires_at"

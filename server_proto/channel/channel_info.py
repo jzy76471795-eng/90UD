@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -12,16 +12,41 @@ from pathlib import Path
 from config import CHANNEL_NAME, CHANNEL_RESPONSE_FLAG, GAME_PORT, LOCAL_HOST, PVF_PATH, REGION_NAME
 from channel.channel_crypto import build_encrypted_packed_payload, unpack_decrypt_payload
 from channel.channel_wire import build_channel_packet
+from channel.imperial_arena import US_CHANNEL_TYPE, arena_entry_enabled, is_arena_channel_row
+
+# Ordinary channel class accepted by the US client's native guild picker.
+_RETIRED_GUILD_CHANNEL_ID = 11
+DUEL_CHANNEL_ID = 51
+DUEL_CHANNEL_KIND = 8
 
 _wire_ports = ContextVar('channel_wire_ports', default=None)
+_disabled_channels = ContextVar('channel_disabled_snapshot', default=None)
+_channel_policy_loader = None
+
+
+def install_channel_policy(loader):
+    global _channel_policy_loader
+    if _channel_policy_loader is None:
+        _channel_policy_loader = loader
+
+
+def disabled_channel_ids() -> frozenset[int]:
+    snapshot = _disabled_channels.get()
+    if snapshot is not None:
+        return snapshot
+    if _channel_policy_loader is None:
+        return frozenset()
+    return _channel_policy_loader()
 
 
 @contextmanager
-def advertise_game_ports(mapping, host):
+def advertise_game_ports(mapping, host, *, disabled_channels=None):
     token = _wire_ports.set((mapping, host) if mapping else None)
+    policy_token = _disabled_channels.set(disabled_channels)
     try:
         yield
     finally:
+        _disabled_channels.reset(policy_token)
         _wire_ports.reset(token)
 
 
@@ -630,7 +655,9 @@ def extract_server_channels_from_channel_service_text(
     return rows
 
 
-def _filter_and_order_server_channel_rows(rows: list[ChannelScriptChannel]) -> list[ChannelScriptChannel]:
+def _filter_and_order_server_channel_rows(
+    rows: list[ChannelScriptChannel], *, include_disabled: bool = False,
+) -> list[ChannelScriptChannel]:
     if _env_bool("USDOF_LOCAL_RAID_CHANNELS", False):
         # Reserve these IDs in the opt-in local projection. The PVF already
         # uses 23/32 for ordinary channels; leave the PVF and the off path intact.
@@ -661,8 +688,20 @@ def _filter_and_order_server_channel_rows(rows: list[ChannelScriptChannel]) -> l
     include_groups = _env_text_set("USDOF_CHANNELINFO_INCLUDE_GROUPS")
     exclude_groups = _env_text_set("USDOF_CHANNELINFO_EXCLUDE_GROUPS")
 
+    pinned = _env_int_set("USDOF_CHANNELINFO_PINNED_IDS")
+    disabled = disabled_channel_ids()
     filtered: list[ChannelScriptChannel] = []
     for row in rows:
+        if row.channel_id == _RETIRED_GUILD_CHANNEL_ID or row.channel_id in disabled:
+            continue
+        if is_arena_channel_row(row):
+            if not arena_entry_enabled():
+                continue
+            row = replace(row, kind=US_CHANNEL_TYPE)
+        if (pinned and DUEL_CHANNEL_ID in pinned
+                and row.channel_id == DUEL_CHANNEL_ID and row.kind == 4):
+            limits = (*row.recommend[:4], 1, 90, *row.recommend[6:])
+            row = replace(row, kind=DUEL_CHANNEL_KIND, recommend=limits)
         group_key = row.group_key.strip().strip("[]").lower()
         if include_kinds is not None and row.kind not in include_kinds:
             continue
@@ -674,13 +713,20 @@ def _filter_and_order_server_channel_rows(rows: list[ChannelScriptChannel]) -> l
             continue
         filtered.append(row)
 
+    if pinned:
+        filtered.sort(key=lambda row: row.channel_id not in pinned)
     preferred_id = _env_optional_int("USDOF_CHANNELINFO_FIRST_CHANNEL_ID")
     if preferred_id is not None:
         preferred = [row for row in filtered if row.channel_id == preferred_id]
         if preferred:
             remaining = [row for row in filtered if row.channel_id != preferred_id]
             filtered = preferred[:1] + remaining
-    return filtered
+    return filtered if include_disabled else enabled_channel_rows(filtered)
+
+
+def enabled_channel_rows(rows: list[ChannelScriptChannel]) -> list[ChannelScriptChannel]:
+    disabled = disabled_channel_ids()
+    return [row for row in rows if row.channel_id not in disabled]
 
 
 def effective_append_channel_id_to_name(default: bool = True) -> bool:
@@ -732,7 +778,8 @@ def collect_game_listen_ports(*, profile=None, pvf_path=PVF_PATH, base_port=None
         if profile_name in multi:
             text_src = _read_pvf_channel_script_text(str(Path(pvf_path)))
             rows = extract_server_channels_from_script_text(text_src, include_none_group=True, max_channels=None)
-            rows = _filter_and_order_server_channel_rows(rows)
+            # Bind the configured ports even if an operator plans to enable them later.
+            rows = _filter_and_order_server_channel_rows(rows, include_disabled=True)
             if limit and limit > 0:
                 rows = rows[: int(limit)]
             channel_ids = [int(row.channel_id) for row in rows]
@@ -777,14 +824,15 @@ def build_region_server_channelinfo_plaintext_from_script_text(
     """
 
     rows = extract_server_channels_from_script_text(text, include_none_group=include_none_group, max_channels=None)
-    rows = _filter_and_order_server_channel_rows(rows)
+    rows = _filter_and_order_server_channel_rows(rows, include_disabled=True)
     rows = rows[:max_channels]
     if not rows:
         raise ValueError("no channel rows extracted from first [server] block")
 
     channels: list[ChannelInfoChannel] = []
     append_ids = effective_append_channel_id_to_name(append_channel_id_to_name)
-    for row in rows:
+    # Limit the catalogue to prepared listeners before applying the live switches.
+    for row in enabled_channel_rows(rows):
         display_name = row.name
         suffix = ""
         if append_ids and str(row.channel_id) not in display_name:
@@ -1014,14 +1062,14 @@ def build_region_probe_pvf_channelinfo_plaintext(
 
     text = _read_pvf_channel_script_text(str(Path(pvf_path)))
     rows = extract_server_channels_from_script_text(text, include_none_group=True, max_channels=None)
-    rows = _filter_and_order_server_channel_rows(rows)
+    rows = _filter_and_order_server_channel_rows(rows, include_disabled=True)
     rows = rows[:max_channels]
     if not rows:
         raise ValueError("no channel rows extracted from first [server] block")
 
     append_ids = effective_append_channel_id_to_name(True)
     channels: list[ChannelInfoChannel] = []
-    for row in rows:
+    for row in enabled_channel_rows(rows):
         display_name = row.name
         suffix = ""
         if append_ids and str(row.channel_id) not in display_name:

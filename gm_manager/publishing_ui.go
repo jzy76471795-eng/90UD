@@ -7,28 +7,30 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lxn/walk"
 	decl "github.com/lxn/walk/declarative"
 )
 
 type publishingUI struct {
-	configRead                                   configurationReadState
-	saveConfigButton                             *walk.PushButton
-	releaseVersion                               *walk.LineEdit
-	releaseEnabled                               *walk.CheckBox
-	lastPVF                                      *PVFResult
-	window                                       *walk.MainWindow
-	pvfSource, pvfDirectory, updateURL           *walk.LineEdit
-	pvfOutput                                    *walk.TextEdit
-	launcherName, launcherDirectory              *walk.LineEdit
-	downloaderName, clientURL, archiveName       *walk.LineEdit
-	archiveLauncher, downloaderDirectory         *walk.LineEdit
-	buildOutput                                  *walk.TextEdit
-	pvfKey, loginURL, serverID, loginCertificate *walk.LineEdit
-	pvfBusy, buildBusy                           bool
-	revision                                     int64
+	configRead                                             configurationReadState
+	saveConfigButton                                       *walk.PushButton
+	releaseVersion                                         *walk.LineEdit
+	releaseEnabled                                         *walk.CheckBox
+	lastPVF                                                *PVFResult
+	window                                                 *walk.MainWindow
+	pvfSource, pvfDirectory, updateURL, publishedClientURL *walk.LineEdit
+	pvfOutput                                              *walk.TextEdit
+	launcherName, launcherDirectory                        *walk.LineEdit
+	downloaderName, downloaderURL, archiveName             *walk.LineEdit
+	archiveLauncher, downloaderDirectory                   *walk.LineEdit
+	buildOutput                                            *walk.TextEdit
+	pvfKey, loginURL, serverID, loginCertificate           *walk.LineEdit
+	pvfBusy, buildBusy                                     bool
+	revision                                               int64
 }
 
 func (p *publishingUI) pvfPage() decl.TabPage {
@@ -72,7 +74,14 @@ func (p *publishingUI) pvfPage() decl.TabPage {
 							decl.PushButton{AssignTo: &p.saveConfigButton, Enabled: false, Text: "保存管理配置", OnClicked: p.savePublishing}, decl.PushButton{Text: "读取下载配置", OnClicked: p.loadPublishing},
 						},
 					},
-					decl.Label{Text: "直链保存后同步当前已发布的玩家版本。更换服务器源文件需先停服并完成本机备份。"},
+					decl.Composite{
+						Layout: decl.HBox{MarginsZero: true, Spacing: 8},
+						Children: []decl.Widget{
+							decl.Label{Text: "完整客户端直链：", MinSize: decl.Size{Width: 110}},
+							decl.LineEdit{AssignTo: &p.publishedClientURL, StretchFactor: 1, CueBanner: "https://example.com/client.zip", OnTextChanged: p.pvfInputsChanged},
+						},
+					},
+					decl.Label{Text: "仅接受 HTTPS。留空并保存可清除旧直链；更换服务器源文件需先停服并完成本机备份。"},
 				},
 			},
 			decl.GroupBox{
@@ -124,7 +133,7 @@ func (p *publishingUI) launcherPage() decl.TabPage {
 						Layout: decl.HBox{MarginsZero: true, Spacing: 8},
 						Children: []decl.Widget{
 							decl.Label{Text: "客户端直链：", MinSize: decl.Size{Width: 110}},
-							decl.LineEdit{AssignTo: &p.clientURL, StretchFactor: 1, CueBanner: "填写客户端压缩包的直接下载地址", OnTextChanged: p.buildInputsChanged},
+							decl.LineEdit{AssignTo: &p.downloaderURL, StretchFactor: 1, CueBanner: "填写客户端压缩包的直接下载地址", OnTextChanged: p.buildInputsChanged},
 						},
 					},
 					decl.Composite{
@@ -217,6 +226,35 @@ func checkedDirectURL(value string) (string, error) {
 		return "", fmt.Errorf("请填写有效的HTTP或HTTPS直链地址。")
 	}
 	return value, nil
+}
+
+func checkedPublishingURL(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || utf8.RuneCountInString(value) > 4096 || parsed.Scheme != "https" ||
+		parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" ||
+		strings.ContainsAny(value, "\r\n\t ") {
+		return "", fmt.Errorf("请输入有效的 HTTPS 直链，或留空以清除地址")
+	}
+	if port := parsed.Port(); port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return "", fmt.Errorf("HTTPS 直链的端口无效")
+		}
+	}
+	return value, nil
+}
+
+func (p *publishingUI) readPublishingURLs() (string, string, error) {
+	update, err := checkedPublishingURL(p.updateURL.Text())
+	if err != nil {
+		return "", "", err
+	}
+	client, err := checkedPublishingURL(p.publishedClientURL.Text())
+	return update, client, err
 }
 
 func validWindowsFileName(value string) bool {

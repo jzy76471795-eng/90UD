@@ -19,6 +19,7 @@ prefix and slot-10 compact auxiliary object are encoded by the dungeon helper.
 from __future__ import annotations
 
 import os
+import sqlite3
 import struct
 from typing import Any
 
@@ -154,8 +155,13 @@ class FinishLoading0025Service:
                     "codec",
                 )
 
+        new_room = in_run and not getattr(session, "dungeon_finish_loading", False)
         if session is not None:
             session.dungeon_finish_loading = True
+            if getattr(session, "imperial_arena_settlement_cursor", None) is not None:
+                from game.imperial_arena_settlement import start_weekly_clock
+
+                start_weekly_clock(session)
 
         packets = [ack_packet, finish_packet]
         from game.character.fatigue_flow import finish_room
@@ -163,6 +169,22 @@ class FinishLoading0025Service:
         if fatigue_body is not None:
             fatigue_packet, _ = self._emit(0, 0x0024, fatigue_body, "codec")
             packets.append(fatigue_packet)
+        if in_run and getattr(session, '_ordinary_fatigue_run', None):
+            from game.shop.cube_contract_dungeon import on_first_ready_room as sync_cube_contract
+
+            errors = (RuntimeError, ValueError, sqlite3.Error)
+            try:
+                repo = self.server._repo()
+                if getattr(repo, "mysql_backend", None) is not None:
+                    from pymysql import MySQLError
+
+                    errors += (MySQLError,)
+                cube_state_packet = sync_cube_contract(self.server, session)
+            except errors as exc:
+                self.server.log(f"[CubeContract] room state refresh deferred: {type(exc).__name__}")
+            else:
+                if cube_state_packet is not None:
+                    packets.append(cube_state_packet)
         if guardian_packet is not None:
             packets.append(guardian_packet)
         if render_packet is not None:
@@ -209,4 +231,13 @@ class FinishLoading0025Service:
                 render_note,
             )
         )
+        if in_run or getattr(getattr(session, "buff_cast_projection", None), "applied", None):
+            from game.character.buff_cast_sync import sync as sync_registered_cast_status
+            packets.extend(sync_registered_cast_status(self.server, session, in_dungeon=in_run, new_room=new_room))
+        if new_room:
+            from game.shop.devil_dungeon_buff import on_first_ready_room
+            contract_buff = on_first_ready_room(self.server, session)
+            if contract_buff is not None:
+                packets.append(contract_buff)
+                note += "; devil_contract_seven_buff=S0/0346"
         return packets, note

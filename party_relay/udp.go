@@ -18,7 +18,29 @@ import (
 	"time"
 )
 
-const udpChallengeSize = 128
+const (
+	udpChallengeSize       = 128
+	udpLargeProbeSize      = 8192
+	udpLegacyProofAge      = 1500 * time.Millisecond
+	steadyUDPProbeHeader   = "X-Relay-Active-Probe"
+	steadyUDPProbePolicy   = "steady-udp-v1"
+	steadyLargeProbePeriod = 5*edgePollTick - edgeSchedulingMargin
+	udpStandbyHeader       = "X-Relay-UDP-Standby"
+	udpStandbyPolicy       = "fixed-wss-v1"
+	udpBudgetRoute         = "/v1/control/routes/established-udp-v1"
+	udpBudgetHeader        = "X-Relay-UDP-Probe-Budget"
+	udpBudgetPolicy        = "established-v1"
+	udpBudgetPreparing     = "preparing-v1"
+	udpBudgetMediumPeriod  = 6*edgePollTick - edgeSchedulingMargin
+	udpBudgetLargePeriod   = 4*time.Second - edgeSchedulingMargin
+	udpBudgetLargeAge      = 6 * time.Second
+	udpExtendedHeader      = "X-Relay-UDP-Extended"
+	udpExtendedPolicy      = "established-v2"
+	udpExtendedLargeAge    = 12 * time.Second
+	udpExtendedLargePeriod = 8*time.Second - edgeSchedulingMargin
+	udpSelectionGrace      = 2500 * time.Millisecond
+	udpFirstProofWindow    = 1250 * time.Millisecond
+)
 
 type sessionUDP struct {
 	mu                             sync.Mutex
@@ -26,25 +48,31 @@ type sessionUDP struct {
 	pendingUntil                   time.Time
 	candidate, endpoint            *net.UDPAddr
 	replies                        int
-	selected                       bool
+	selected, relaxedSelection     bool
+	extendedSelection              bool
+	budgetScope, budgetEpoch       uint64
 	selectedAt, lastReceive        time.Time
+	selectionFence                 uint64
 	probes                         map[int]time.Time
 	rate                           Rate
 	ingress                        requestBucket
 }
 type relayUDP struct {
-	conn                       *net.UDPConn
-	output                     datagramOutput
-	public                     string
-	received, sent, rejected   atomic.Uint64
-	nativeReceived, nativeSent atomic.Uint64
-	limited                    atomic.Uint64
-	admission                  *udpIngress
+	conn                            *net.UDPConn
+	output                          datagramOutput
+	public                          string
+	received, sent, rejected        atomic.Uint64
+	rejections                      udpRejections
+	nativeReceived, nativeSent      atomic.Uint64
+	prepareIssued, confirmed        atomic.Uint64
+	challengeSeen, challengeReplied atomic.Uint64
+	limited                         atomic.Uint64
+	admission                       *udpIngress
 }
 
 type datagramOutput interface {
 	SetWriteDeadline(time.Time) error
-	WriteToUDP([]byte,*net.UDPAddr)(int,error)
+	WriteToUDP([]byte, *net.UDPAddr) (int, error)
 }
 
 func challengeFrame(s *relaySession, kind byte, challenge, receipt string) []byte {
@@ -99,7 +127,7 @@ func (v *service) attachUDP(conn *net.UDPConn, public string, configured ...udpI
 	if err != nil {
 		return err
 	}
-	v.udp = &relayUDP{conn: conn, output:conn, public: public, admission: admission}
+	v.udp = &relayUDP{conn: conn, output: conn, public: public, admission: admission}
 	go v.readUDP()
 	return nil
 }
@@ -130,6 +158,7 @@ func (v *service) udpControl(w http.ResponseWriter, r *http.Request, s *relaySes
 		u.replies = 0
 		challenge := u.challenge
 		u.mu.Unlock()
+		v.udp.prepareIssued.Add(1)
 		response(w, 200, map[string]any{"challenge": challenge})
 	case "/v1/edge/udp/confirm":
 		var request struct {
@@ -149,6 +178,8 @@ func (v *service) udpControl(w http.ResponseWriter, r *http.Request, s *relaySes
 		changed := !sameUDP(u.endpoint, u.candidate)
 		if changed {
 			u.selected = false
+			u.relaxedSelection = false
+			u.budgetScope, u.budgetEpoch = 0, 0
 			u.probes = map[int]time.Time{}
 		}
 		addr := *u.candidate
@@ -160,6 +191,7 @@ func (v *service) udpControl(w http.ResponseWriter, r *http.Request, s *relaySes
 		u.candidate = nil
 		u.lastReceive = now
 		u.mu.Unlock()
+		v.udp.confirmed.Add(1)
 		response(w, 200, map[string]any{"changed": changed})
 	case "/v1/edge/udp/select":
 		var request struct {
@@ -170,26 +202,100 @@ func (v *service) udpControl(w http.ResponseWriter, r *http.Request, s *relaySes
 			response(w, 400, map[string]any{"error": "invalid UDP selection"})
 			return
 		}
-		u.mu.Lock()
-		valid := request.Generation != "" && request.Generation == u.generation && u.endpoint != nil
-		if request.Enabled {
-			for _, size := range []int{64, 512, 8192} {
-				at := u.probes[size]
-				valid = valid && !at.IsZero() && now.Sub(at) < 1500*time.Millisecond
-			}
-		}
-		if !valid {
-			u.mu.Unlock()
+		steady := r.Header.Get(steadyUDPProbeHeader) == steadyUDPProbePolicy
+		budget := r.Header.Get(udpBudgetHeader) == udpBudgetPolicy
+		if !v.selectUDPWithBudget(s, now, request.Generation, request.Enabled, steady, budget) {
 			response(w, 409, map[string]any{"error": "UDP capability expired"})
 			return
 		}
-		u.selected = request.Enabled
-		u.selectedAt = now
-		u.mu.Unlock()
 		response(w, 200, map[string]any{"selected": request.Enabled})
+	case udpGuardedRenewPath:
+		v.guardedUDPRenewHTTP(w, r, s, body)
 	default:
 		response(w, 404, map[string]any{"error": "UDP control route not found"})
 	}
+}
+
+func (v *service) selectUDP(s *relaySession, now time.Time, generation string, enabled, steady bool) bool {
+	return v.selectUDPWithBudget(s, now, generation, enabled, steady, false)
+}
+
+func (v *service) selectUDPWithBudget(s *relaySession, now time.Time, generation string, enabled, steady, budget bool) bool {
+	return v.updateUDPSelection(s, now, generation, enabled, steady, budget, nil)
+}
+
+func (v *service) updateUDPSelection(s *relaySession, now time.Time, generation string, enabled, steady, budget bool, bound *udpGuardedRenewRequest) bool {
+	lease := v.scopedAudit.active(s.grant.Member, now)
+	var event scopedSelectionEvent
+	var trace bool
+	defer func() {
+		if trace {
+			lease.noteSelection(s.grant.Member, event)
+		}
+	}()
+	a := v.registry.authority
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	p := &s.path
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	u := s.udp
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if lease != nil && lease.scope == p.view.Scope && lease.epoch == p.view.Epoch {
+		event = lease.selectionEvent(now, time.Now(), u)
+		trace = true
+	}
+	if generation == "" || generation != u.generation || u.endpoint == nil {
+		event.Result = "endpoint_unavailable"
+		return false
+	}
+	if bound != nil {
+		now = time.Now()
+		if !currentGuardedUDPPath(a, s, *bound, now) {
+			event.Result = "stale_path"
+			return false
+		}
+	}
+	mediumAge, largeAge := now.Sub(u.probes[512]), now.Sub(u.probes[udpLargeProbeSize])
+	var budgetScope, budgetEpoch uint64
+	if enabled {
+		member := a.members[s.grant.Member]
+		mediumLimit, largeLimit := udpLegacyProofAge, udpLegacyProofAge
+		if steady && member.Active && member.Scope == p.view.Scope && member.Epoch == p.view.Epoch &&
+			p.view.Mode == "udp" && !p.view.Failed && p.endpoint == u.endpoint.String() &&
+			now.Before(a.expires) && now.Sub(a.heartbeat) < 3*time.Second {
+			largeLimit = activeProbeAge
+			if budget && a.establishedUDPBudget {
+				mediumLimit = activeProbeAge
+				largeLimit = udpBudgetLargeAge
+				if s.extendedUDPCapable.Load() {
+					largeLimit = udpExtendedLargeAge
+				}
+				budgetScope, budgetEpoch = p.view.Scope, p.view.Epoch
+			}
+		}
+		if now.Sub(u.probes[64]) >= udpLegacyProofAge || mediumAge >= mediumLimit || largeAge >= largeLimit {
+			event.Result = "proof_expired"
+			return false
+		}
+	}
+	if !enabled {
+		u.selectionFence++
+	}
+	u.selected = enabled
+	u.extendedSelection = enabled && budgetScope != 0 && s.extendedUDPCapable.Load()
+	u.relaxedSelection = enabled && (mediumAge >= udpLegacyProofAge || largeAge >= udpLegacyProofAge)
+	u.budgetScope, u.budgetEpoch = budgetScope, budgetEpoch
+	u.selectedAt = now
+	if trace {
+		event.DecisionMS = time.Since(lease.started).Milliseconds()
+		event.Result = "renewed"
+		if !enabled {
+			event.Result = "withdrawn"
+		}
+	}
+	return true
 }
 func (v *service) readUDP() {
 	buffer := make([]byte, 1501)
@@ -205,20 +311,35 @@ func (v *service) readUDP() {
 				v.udp.limited.Add(1)
 				continue
 			}
+			if b[4] == 3 {
+				reply := v.publicEcho(b, addr, now)
+				if reply == nil {
+					v.udp.reject(udpRejectMappingChallenge)
+					continue
+				}
+				if v.udp.conn.SetWriteDeadline(now.Add(100*time.Millisecond)) == nil {
+					_, _ = v.udp.conn.WriteToUDP(reply, addr)
+				}
+				continue
+			}
 			s := v.registry.lookup(binary.BigEndian.Uint32(b[8:]))
-			if s == nil || s.closed.Load() || !s.connected.Load() || !validChallenge(s, b, 1) {
-				v.udp.rejected.Add(1)
+			if s == nil || s.closed.Load() || (!s.connected.Load() && !s.detachedUDPAllowed(now)) || !validChallenge(s, b, 1) {
+				v.udp.reject(udpRejectChallengeUnverified)
 				continue
 			}
 			if !hmac.Equal(b[44:60], make([]byte, 16)) {
-				v.udp.rejected.Add(1)
+				v.udp.reject(udpRejectChallengeState)
 				continue
 			}
 			u := s.udp
 			u.mu.Lock()
 			if !now.Before(u.pendingUntil) || u.challenge != hex.EncodeToString(b[20:36]) || u.replies >= 3 || (u.candidate != nil && !sameUDP(u.candidate, addr)) {
+				reason := udpRejectChallengeState
+				if !u.pendingUntil.IsZero() && !now.Before(u.pendingUntil) && u.challenge == hex.EncodeToString(b[20:36]) {
+					reason = udpRejectChallengeExpired
+				}
 				u.mu.Unlock()
-				v.udp.rejected.Add(1)
+				v.udp.reject(reason)
 				continue
 			}
 			a := *addr
@@ -226,9 +347,12 @@ func (v *service) readUDP() {
 			u.replies++
 			reply := challengeFrame(s, 2, u.challenge, u.receipt)
 			u.mu.Unlock()
+			v.udp.challengeSeen.Add(1)
 			// Same-length response, at most three times per TLS-issued challenge.
 			v.udp.conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			v.udp.conn.WriteToUDP(reply, addr)
+			if n, err := v.udp.conn.WriteToUDP(reply, addr); err == nil && n == len(reply) {
+				v.udp.challengeReplied.Add(1)
+			}
 			continue
 		}
 		h, err := parseHeader(b)
@@ -237,16 +361,18 @@ func (v *service) readUDP() {
 				v.udp.limited.Add(1)
 				continue
 			}
-			v.udp.rejected.Add(1)
+			v.udp.reject(udpRejectMalformedHeader)
 			continue
 		}
 		s := v.registry.lookup(h.Source)
-		if s == nil || s.closed.Load() || !s.connected.Load() || h.Session != s.grant.Session {
+		detachedProbe := s != nil && !s.connected.Load() && h.PairRevision == 0 &&
+			s.detachedUDPAllowed(now) && isSessionProbe(h, s.grant.Member)
+		if s == nil || !s.edgeControlAlive(now) || (h.PairRevision == 0 && !s.connected.Load() && !detachedProbe) || h.Session != s.grant.Session {
 			if !v.udp.admission.anonymous(addr.IP.String(), now) {
 				v.udp.limited.Add(1)
 				continue
 			}
-			v.udp.rejected.Add(1)
+			v.udp.reject(udpRejectSession)
 			continue
 		}
 		u := s.udp
@@ -258,7 +384,7 @@ func (v *service) readUDP() {
 				v.udp.limited.Add(1)
 				continue
 			}
-			v.udp.rejected.Add(1)
+			v.udp.reject(udpRejectEndpoint)
 			continue
 		}
 		if !v.udp.admission.authenticated(s, now) {
@@ -267,24 +393,83 @@ func (v *service) readUDP() {
 		}
 		// decode authenticates before touching replay/reassembly state. A forged
 		// source endpoint cannot replace the TLS-confirmed endpoint.
-		if v.inputFrame(s, b, true) {
+		reason := udpRejectUnverifiedFrame
+		var received bool
+		switch {
+		case detachedProbe:
+			received = v.inputDetachedUDPProbe(s, b, addr, now, &reason)
+		case h.PairRevision != 0:
+			received = v.inputManagedUDP(s, b, addr, &reason)
+		default:
+			received = v.inputMeasuredFrameReason(s, b, true, len(b), nil, &reason)
+		}
+		if received {
 			v.udp.received.Add(1)
 		} else {
-			v.udp.rejected.Add(1)
+			v.udp.reject(reason)
 		}
 	}
 }
 func (u *sessionUDP) destination(now time.Time, probe bool) *net.UDPAddr {
+	addr, _ := u.destinationStatus(now, probe, false)
+	return addr
+}
+
+func (u *sessionUDP) destinationStatus(now time.Time, probe, newAttempt bool) (*net.UDPAddr, nativeDropReason) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.endpoint == nil || u.generation == "" || now.Sub(u.lastReceive) >= 1500*time.Millisecond {
-		return nil
+	if !u.proofFresh(now) {
+		if u.endpoint == nil || u.generation == "" {
+			return nil, dropEndpointMissing
+		}
+		return nil, dropUDPProofExpired
 	}
-	if !probe && (!u.selected || now.Sub(u.selectedAt) >= time.Second) {
-		return nil
+	if !probe && !u.selectionFresh(now) && (newAttempt || !u.extendedSelectionFresh(now)) {
+		if !u.selected {
+			return nil, dropUDPSelectionWithdrawn
+		}
+		return nil, dropUDPSelectionExpired
+	}
+	// A renewal based on an older large echo only covers the installed path.
+	if newAttempt && u.relaxedSelection && (now.Sub(u.probes[512]) >= udpLegacyProofAge || now.Sub(u.probes[udpLargeProbeSize]) >= udpLegacyProofAge) {
+		return nil, dropUnknown
 	}
 	a := *u.endpoint
-	return &a
+	return &a, dropUnknown
+}
+
+// The caller holds u.mu when reading the current proof and selection leases.
+func (u *sessionUDP) proofFresh(now time.Time) bool {
+	return u.endpoint != nil && u.generation != "" && now.Sub(u.lastReceive) < 1500*time.Millisecond
+}
+
+func (u *sessionUDP) selectionFresh(now time.Time) bool {
+	return u.selected && now.Sub(u.selectedAt) < time.Second
+}
+
+func (u *sessionUDP) extendedSelectionFresh(now time.Time) bool {
+	return u.selected && u.extendedSelection && now.Sub(u.selectedAt) < udpSelectionGrace
+}
+
+func (u *sessionUDP) routeStatus(now time.Time) (selected, verifying bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.proofFresh(now) {
+		return false, false
+	}
+	selected = u.selectionFresh(now)
+	return selected, !selected
+}
+
+func (u *sessionUDP) budgetedPath(now time.Time, path pathView) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	largeAge := udpBudgetLargeAge
+	if u.extendedSelection {
+		largeAge = udpExtendedLargeAge
+	}
+	return path.Mode == "udp" && !path.Failed && u.budgetScope == path.Scope && u.budgetEpoch == path.Epoch &&
+		u.proofFresh(now) && (u.selectionFresh(now) || u.extendedSelectionFresh(now)) && now.Sub(u.probes[udpLargeProbeSize]) < largeAge
 }
 
 type edgeUDP struct {
@@ -292,7 +477,15 @@ type edgeUDP struct {
 	conn                                      *net.UDPConn
 	endpoint, pending, receipt, generation    string
 	preparedAt, sentAt, selectedAt, lastProbe time.Time
+	lastMediumProbe                           time.Time
+	lastLargeProbe                            time.Time
+	staggeredLarge                            bool
 	selected                                  bool
+	steadyLarge                               bool
+	budgetLarge                               bool
+	extendedBudget                            bool
+	extendedAcknowledged                      bool
+	paused                                    bool
 	verified                                  map[int]time.Time
 }
 
@@ -303,21 +496,60 @@ func (e *edgeClient) udpDestination(probe bool) *net.UDPConn {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.conn == nil || u.generation == "" {
+	if u.conn == nil || u.generation == "" || (probe && u.paused) {
 		return nil
 	}
 	if !probe {
-		if !u.selected || time.Since(u.selectedAt) >= time.Second {
+		now := time.Now()
+		if u.extendedAcknowledged && u.selected && now.Sub(u.selectedAt) < udpSelectionGrace &&
+			now.Sub(u.verified[64]) < udpSelectionGrace {
+			return u.conn
+		}
+		if !u.selected || now.Sub(u.selectedAt) >= time.Second {
 			return nil
 		}
-		for _, size := range []int{64, 512, 8192} {
-			at := u.verified[size]
-			if at.IsZero() || time.Since(at) >= 1500*time.Millisecond {
-				return nil
-			}
+		mediumLimit, largeLimit := udpLegacyProofAge, udpLegacyProofAge
+		if u.steadyLarge {
+			largeLimit = activeProbeAge
+		}
+		if u.budgetLarge {
+			mediumLimit = activeProbeAge
+			largeLimit = udpBudgetLargeAge
+		}
+		if !u.proofsFresh(time.Now(), udpLegacyProofAge, mediumLimit, largeLimit) {
+			return nil
 		}
 	}
 	return u.conn
+}
+
+func (u *edgeUDP) pauseProbes(paused bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.paused && !paused {
+		// An authorized pending route needs a new round immediately. The
+		// established endpoint can still be used if its leases are current.
+		u.lastProbe = time.Time{}
+		u.lastLargeProbe = time.Time{}
+	}
+	u.paused = paused
+}
+
+// Call under u.mu. Small probes keep the original expiry and cadence.
+func (u *edgeUDP) proofsFresh(now time.Time, smallLimit, mediumLimit, largeLimit time.Duration) bool {
+	return now.Sub(u.verified[64]) < smallLimit && now.Sub(u.verified[512]) < mediumLimit &&
+		now.Sub(u.verified[udpLargeProbeSize]) < largeLimit
+}
+
+func (u *edgeUDP) stopSteadyProbes() {
+	u.budgetLarge = false
+	u.extendedBudget = false
+	u.extendedAcknowledged = false
+	if u.steadyLarge {
+		u.steadyLarge = false
+		u.lastProbe = time.Time{}
+		u.lastLargeProbe = time.Time{}
+	}
 }
 func (e *edgeClient) resetUDP() {
 	if e.udp == nil {
@@ -333,6 +565,10 @@ func (e *edgeClient) resetUDP() {
 	u.receipt = ""
 	u.verified = map[int]time.Time{}
 	u.preparedAt = time.Time{}
+	u.paused = false
+	u.stopSteadyProbes()
+	u.lastProbe = time.Time{}
+	u.lastLargeProbe = time.Time{}
 	u.mu.Unlock()
 	if conn != nil {
 		conn.Close()
@@ -357,6 +593,9 @@ func (e *edgeClient) udpReader(ctx context.Context, conn *net.UDPConn) {
 				u.receipt = ""
 				u.verified = map[int]time.Time{}
 				u.preparedAt = time.Time{}
+				u.stopSteadyProbes()
+				u.lastProbe = time.Time{}
+				u.lastLargeProbe = time.Time{}
 			}
 			u.mu.Unlock()
 			conn.Close()
@@ -381,7 +620,26 @@ func (e *edgeClient) udpReader(ctx context.Context, conn *net.UDPConn) {
 		}
 	}
 }
-func (e *edgeClient) udpStep(ctx context.Context, endpoint string) {
+func (e *edgeClient) suspendUDP(ctx context.Context) {
+	u := e.udp
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	conn, generation := u.conn, u.generation
+	selected := u.selected && time.Since(u.selectedAt) < time.Second
+	u.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	if selected && e.rpc(ctx, "POST", "/v1/edge/udp/select", map[string]any{"generation": generation, "enabled": false}, nil) != nil {
+		// Leave the short local lease intact when withdrawal was not acknowledged.
+		return
+	}
+	e.resetUDP()
+}
+
+func (e *edgeClient) udpStep(ctx context.Context, endpoint string, steady, slowLarge, allowBudget, preparing, extended bool, firstLargeDelay time.Duration) {
 	if endpoint == "" {
 		return
 	}
@@ -427,11 +685,17 @@ func (e *edgeClient) udpStep(ctx context.Context, endpoint string) {
 				u.selected = false
 				u.verified = map[int]time.Time{}
 				u.lastProbe = time.Time{}
+				u.lastLargeProbe = time.Time{}
+				slowLarge = false
+				allowBudget = false
 			}
 			u.mu.Unlock()
 		}
 	}
-	if now.Sub(prepared) >= 2*time.Second {
+	u.mu.Lock()
+	lastEcho := u.verified[64]
+	u.mu.Unlock()
+	if now.Sub(prepared) >= 2*time.Second && (!steady || now.Sub(lastEcho) >= time.Second) {
 		var response struct {
 			Challenge string `json:"challenge"`
 		}
@@ -460,29 +724,106 @@ func (e *edgeClient) udpStep(ctx context.Context, endpoint string) {
 	}
 	u.mu.Lock()
 	generation := u.generation
-	// Leave multiple poll ticks before the 1250ms capability expiry. A 1s
-	// interval plus a 250ms tick can otherwise expire at the exact send tick,
-	// withdrawing a healthy fixed path before its fresh echo can arrive.
-	probe := generation != "" && now.Sub(u.lastProbe) >= 500*time.Millisecond
+	// A new control view can be acknowledged a tick after it is installed.
+	// Keep the budgeted lease for the same route during that prewarm tick.
+	if allowBudget && u.budgetLarge {
+		slowLarge = true
+	}
+	if !slowLarge {
+		u.stopSteadyProbes()
+	}
+	u.steadyLarge = slowLarge
+	// Pending authority replaces the sparse schedule immediately. Keep the
+	// existing leg's lease while that fresh full probe is in flight.
+	budgetSchedule := allowBudget && !preparing
+	if firstLargeDelay == 0 || !budgetSchedule {
+		u.staggeredLarge = false
+	}
+	u.budgetLarge = slowLarge && (budgetSchedule || (preparing && u.budgetLarge &&
+		(now.Sub(u.verified[512]) >= udpLegacyProofAge || now.Sub(u.verified[udpLargeProbeSize]) >= udpLegacyProofAge)))
+	u.extendedBudget = u.budgetLarge && extended
+	if !u.extendedBudget {
+		u.extendedAcknowledged = false
+	}
+	interval := 500 * time.Millisecond
+	if steady {
+		interval = 3*edgePollTick - edgeSchedulingMargin
+	}
+	probe := generation != "" && now.Sub(u.lastProbe) >= interval
 	if probe {
 		u.lastProbe = now
 	}
-	preferred := generation != ""
-	for _, size := range []int{64, 512, 8192} {
-		at := u.verified[size]
-		preferred = preferred && !at.IsZero() && now.Sub(at) < 1250*time.Millisecond
+	mediumLimit, largeLimit := 1250*time.Millisecond, 1250*time.Millisecond
+	mediumProbe := probe
+	largeProbe := probe
+	if slowLarge {
+		largeLimit = activeProbeAge - edgeSchedulingMargin
+		elapsed := now.Sub(u.lastLargeProbe)
+		largeProbe = generation != "" && (elapsed >= steadyLargeProbePeriod ||
+			(elapsed >= edgePollTick-edgeSchedulingMargin && now.Sub(u.verified[udpLargeProbeSize]) >= udpLegacyProofAge))
+		if u.budgetLarge {
+			mediumLimit = activeProbeAge - edgeSchedulingMargin
+			largeLimit = udpBudgetLargeAge - edgeSchedulingMargin
+		}
+		if budgetSchedule {
+			largePeriod, retryAge := udpBudgetLargePeriod, 4500*time.Millisecond
+			if u.extendedBudget {
+				largePeriod, retryAge = udpExtendedLargePeriod, 9500*time.Millisecond
+				largeLimit = udpExtendedLargeAge - edgeSchedulingMargin
+				if firstLargeDelay > 0 {
+					largePeriod, retryAge = 10*time.Second-edgeSchedulingMargin, 10500*time.Millisecond
+					if !u.staggeredLarge {
+						largePeriod = firstLargeDelay - edgeSchedulingMargin
+					}
+				}
+			}
+			mediumElapsed := now.Sub(u.lastMediumProbe)
+			mediumProbe = generation != "" && (mediumElapsed >= udpBudgetMediumPeriod ||
+				(mediumElapsed >= edgePollTick-edgeSchedulingMargin && now.Sub(u.verified[512]) >= udpLegacyProofAge))
+			largeProbe = generation != "" && (elapsed >= largePeriod ||
+				(elapsed >= 500*time.Millisecond && now.Sub(u.verified[udpLargeProbeSize]) >= retryAge))
+		}
 	}
-	selectNow := generation != "" && (preferred != u.selected || preferred && now.Sub(u.selectedAt) >= 500*time.Millisecond)
+	if largeProbe {
+		u.lastLargeProbe = now
+		u.staggeredLarge = budgetSchedule && firstLargeDelay > 0
+	}
+	if mediumProbe {
+		u.lastMediumProbe = now
+	}
+	preferred := generation != "" && u.proofsFresh(now, 1250*time.Millisecond, mediumLimit, largeLimit)
+	renewAfter := 500 * time.Millisecond
+	if u.extendedAcknowledged && !preparing {
+		renewAfter = time.Second
+	}
+	retainSelection := u.extendedAcknowledged && u.selected && !preferred &&
+		now.Sub(u.selectedAt) < udpSelectionGrace && now.Sub(u.verified[64]) < udpSelectionGrace
+	selectNow := generation != "" && !retainSelection &&
+		(preferred != u.selected || preferred && now.Sub(u.selectedAt) >= renewAfter)
 	u.mu.Unlock()
+	var storage [3]int
+	sizes := storage[:0]
 	if probe {
-		_ = e.probeTransport(true)
+		sizes = append(sizes, 64)
+	}
+	if mediumProbe {
+		sizes = append(sizes, 512)
+	}
+	if largeProbe {
+		sizes = append(sizes, udpLargeProbeSize)
+	}
+	if len(sizes) > 0 {
+		_ = e.probeSizes(true, sizes)
 	}
 	if selectNow {
 		err := e.rpc(ctx, "POST", "/v1/edge/udp/select", map[string]any{"generation": generation, "enabled": preferred}, nil)
 		u.mu.Lock()
-		u.selected = err == nil && preferred
-		if u.selected {
-			u.selectedAt = time.Now()
+		if err == nil {
+			u.selected = preferred
+			u.extendedAcknowledged = preferred && u.extendedBudget
+			if preferred {
+				u.selectedAt = time.Now()
+			}
 		}
 		u.mu.Unlock()
 	}

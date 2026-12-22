@@ -414,7 +414,22 @@ def merge_awakening_grants_into_existing(
             levels[sid] = max(levels.get(sid, 0), lv)
     for sid, lv in get_growtype_grants(job, first_grow, second_grow):
         levels[int(sid)] = max(levels.get(int(sid), 0), int(lv))
-    return _assign_slots_for_skills(job, levels)
+    # Preserve every user's existing shortcut when merging free awakening grants.
+    occupied = {int(row.slot) for row in existing}
+    result = [InitialSkill(slot=int(row.slot), skill_id=row.skill_id, level=levels[row.skill_id])
+              for row in existing]
+    known = {row.skill_id for row in existing}
+    for grant in _assign_slots_for_skills(job, levels):
+        if grant.skill_id in known:
+            continue
+        slot = grant.slot
+        if slot in occupied:
+            slot = next((i for i in range(6, 198) if i not in occupied), None)
+        if slot is None:
+            raise ValueError("awakening skill page is full")
+        occupied.add(slot)
+        result.append(InitialSkill(slot=slot, skill_id=grant.skill_id, level=grant.level))
+    return result
 
 
 def apply_profession_change(
@@ -502,37 +517,24 @@ def apply_profession_change(
             notes.append("skills_rebuild_fail:%r" % (exc,))
             skills = []
     else:
-        # chain 2: merge
-        try:
-            rows = repo.load_character_skills(cid, page=0) or []
-        except Exception:
-            rows = []
-        existing = [
-            InitialSkill(
-                slot=int(r.get("slot", 0) or 0) & 0xFF,
-                skill_id=int(r.get("skill_id", 0) or 0) & 0xFFFF,
-                level=max(0, int(r.get("level", 0) or 0)) & 0xFF,
-            )
-            for r in rows
-            if int(r.get("skill_id", 0) or 0) > 0 and int(r.get("level", 0) or 0) > 0
-        ]
-        skills = merge_awakening_grants_into_existing(
-            existing, job_i, first_grow=first, second_grow=second, level=lv
-        )
-        try:
-            replaced = int(
-                repo.replace_character_skills(
-                    cid,
-                    skills,
-                    page=0,
-                    page_header=0,
-                    clear_all_pages=True,
-                )
-                or 0
-            )
-            notes.append("skills_awaken_merge n=%s" % replaced)
-        except Exception as exc:
-            notes.append("skills_awaken_fail:%r" % (exc,))
+        # Awaken both independent trees, keeping their existing levels, slots and ledgers.
+        with repo.inventory_transaction_scope():
+            for page in range(2 if repo.skill_page_state(cid)[0] else 1):
+                rows = repo.load_character_skills(cid, page=page) or []
+                if page and not rows:
+                    continue  # A vacant second tree will seed from the new job.
+                existing = [InitialSkill(slot=int(r["slot"]), skill_id=int(r["skill_id"]),
+                                         level=int(r["level"])) for r in rows if int(r["level"]) > 0]
+                merged = merge_awakening_grants_into_existing(
+                    existing, job_i, first_grow=first, second_grow=second, level=lv)
+                replaced = repo.replace_character_skills(
+                    cid, merged, page=page, page_header=int(rows[0]["page_header"]) if rows else 0,
+                    clear_all_pages=False)
+                if replaced != len(merged):
+                    raise RuntimeError("incomplete awakening skill grant")
+                if page == 0:
+                    skills = merged
+                notes.append("skills_awaken_merge page=%s n=%s" % (page, replaced))
 
     # 3) SP/TP：一转全额重算；觉醒保留事务前的持久化余额。
     remain_sp = 0
@@ -660,21 +662,17 @@ def apply_base_job_change(
 
 
 def pack_job_change_skillinfo(
-    server: Any,
-    *,
-    skills: Sequence[InitialSkill],
-    remaining_sp: int,
-    remaining_tp: int,
+    server: Any, *, character_id: int, skills: Sequence[InitialSkill],
+    remaining_sp: int, remaining_tp: int,
 ) -> bytes:
-    """S0/0013 全量技能表（转职后替换客户端技能管理器）。"""
-    body = build_skillinfo_from_pvf(
-        list(skills or ()),
-        page0_sp=int(remaining_sp) & 0xFFFF,
-        page1_sp=int(remaining_sp) & 0xFFFF,
-        page0_tp=int(remaining_tp) & 0xFFFF,
-        page1_tp=int(remaining_tp) & 0xFFFF,
-        mirror_page0_to_page1=True,
-    )
+    """Send both stored pages after a profession or level change."""
+    from game.character.pvp_skill_profile import build_profile_skillinfo
+    repo = server._repo()
+    with repo.open() as conn:
+        row = conn.execute("SELECT job,level FROM characters WHERE character_id=?", (character_id,)).fetchone()
+    body = build_profile_skillinfo(
+        repo, character_id, int(row[0]), int(row[1]), list(skills),
+        page0_sp=remaining_sp, page0_tp=remaining_tp)
     return server._codec_response(0, 0x0013, body)
 
 
@@ -687,13 +685,14 @@ def pack_job_change_userinfo0(
     """S0/0002 USERINFO subtype0：新 grow_type 外观/职业信息。"""
     guild_id = 0
     guild_name = ""
+    repo = None
     try:
         repo = getattr(server, "character_repo", None)
         if repo is None:
             repo = server._repo()
         db_path = getattr(repo, "db_path", None)
         if db_path is not None:
-            guild = GuildRepository(db_path).get_guild_for_character(
+            guild = GuildRepository.for_character_repository(repo).get_guild_for_character(
                 int(getattr(record, "character_id", 0) or 0)
             )
             if guild is not None:
@@ -705,7 +704,7 @@ def pack_job_change_userinfo0(
         record,
         equipment,
         guild_name=guild_name,
-        guild_id=guild_id,
+        skill_repo=repo, guild_id=guild_id,
     )
     return server._codec_response(0, 0x0002, body)
 

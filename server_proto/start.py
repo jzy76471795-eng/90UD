@@ -169,14 +169,14 @@ def wait_for_services_ready(
     return True
 
 
-def main() -> int:
+def main(*, rehearsal_repository=None, rehearsal_stop=None) -> int:
     # 被 import 调用时也校验版本（channel.py / game.py 转调）
     ensure_server_python(reexec=True)
     ensure_server_dir_on_sys_path()
     harden_stdio()
     apply_standard_local_flow_env()
     startup_metrics = ServerStartupMetrics(
-        _SERVER_DIR,
+        LOG_DIR.parent if os.environ.get("USDOF_RUNTIME_STATE_DIR") else _SERVER_DIR,
         process_entry_ns=_PROCESS_ENTRY_NS,
     )
     startup_metrics.record_at("process_entry", _PROCESS_ENTRY_NS)
@@ -255,6 +255,9 @@ def main() -> int:
         default=None,
         help="SQLite inventory database path. Default: server_proto/data/inventory_usdof_local.db",
     )
+    mysql_config = parser.add_mutually_exclusive_group()
+    mysql_config.add_argument("--mysql-rehearsal-config", type=Path, help="Standalone loopback-only MySQL rehearsal")
+    mysql_config.add_argument("--mysql-config", type=Path, help="Standalone MySQL with a pinned server UUID")
     parser.add_argument(
         "--game-roster-profile",
         default=os.environ.get("USDOF_USERINFO_ROSTER_PROFILE", "us-trace-dstr"),
@@ -272,6 +275,50 @@ def main() -> int:
     parser.add_argument("--extra-tcp-ports", default=None)
     parser.add_argument("--extra-udp-ports", default=None)
     args = parser.parse_args()
+    configured_mysql = args.mysql_config or args.mysql_rehearsal_config
+    live_mysql = args.mysql_config is not None
+    if configured_mysql is not None:
+        from mysql_rehearsal_config import build_repository, loopback_address
+        from pymysql import MySQLError
+
+        if rehearsal_repository is not None or args.db_path is not None or os.environ.get("USDOF_SQLITE_DB"):
+            parser.error("MySQL cannot be combined with another database selection")
+        if live_mysql:
+            from ipaddress import IPv4Address
+
+            try:
+                listen_host = IPv4Address(args.host)
+                advertised_host = IPv4Address(args.advertise_host)
+            except ValueError:
+                parser.error("MySQL requires explicit IPv4 Game and advertisement addresses")
+            if listen_host.is_multicast or advertised_host.is_multicast or advertised_host.is_unspecified:
+                parser.error("MySQL requires a usable Game listener and advertised address")
+            if args.control_host != "127.0.0.1" or args.login_host != "127.0.0.1":
+                parser.error("MySQL requires IPv4 loopback Control and internal Login listeners")
+            if args.disable_control or args.disable_login or args.channel_only or args.game_only:
+                parser.error("MySQL requires combined Channel/Game, Control and the internal session adapter")
+        elif not all(loopback_address(host) for host in (
+            args.host, args.advertise_host, args.control_host, args.login_host
+        )):
+            parser.error("MySQL rehearsal requires loopback listeners and advertisement")
+        runtime_dir = Path(os.environ.get("USDOF_RUNTIME_STATE_DIR") or ".")
+        try:
+            active_repository = build_repository(configured_mysql, runtime_dir, live=live_mysql)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, MySQLError) as exc:
+            parser.error(f"MySQL configuration or connection failed ({type(exc).__name__})")
+    else:
+        active_repository = rehearsal_repository
+    if rehearsal_repository is not None:
+        from ipaddress import ip_address
+
+        if not all(ip_address(host).is_loopback for host in (
+            args.host, args.advertise_host, args.control_host, args.login_host
+        )):
+            parser.error("An injected rehearsal repository is restricted to loopback listeners")
+        if rehearsal_stop is None:
+            parser.error("An injected rehearsal repository requires a stop event")
+    if active_repository is not None:
+        args.db_path = active_repository.db_path
     safe_print(
         format_init_log(
             "USDOF Standard Profile",
@@ -423,7 +470,7 @@ def main() -> int:
                         backfill_new_character_contracts,
                     )
 
-                    character_repository = CharacterRepository(args.db_path)
+                    character_repository = active_repository or CharacterRepository(args.db_path)
                     contracts = backfill_new_character_contracts(character_repository)
                     safe_print(
                         "[NEW_CHARACTER_CONTRACT] backfill characters=%s contracts_upgraded=%s"
@@ -528,7 +575,7 @@ def main() -> int:
                 backfill_new_character_contracts,
             )
 
-            character_repository = CharacterRepository(args.db_path)
+            character_repository = active_repository or CharacterRepository(args.db_path)
             contracts = backfill_new_character_contracts(character_repository)
             print(
                 "[NEW_CHARACTER_CONTRACT] backfill characters=%s contracts_upgraded=%s"
@@ -659,6 +706,7 @@ def main() -> int:
             dynamic_userinfo=dynamic_userinfo,
             db_path=args.db_path,
             userinfo_roster_profile=args.game_roster_profile,
+            character_repository=active_repository,
         )
         try:
             from channel.channel_info import collect_game_listen_ports
@@ -728,6 +776,7 @@ def main() -> int:
             db_path=args.db_path,
             pvf_profile=str(getattr(stats, "profile_name", args.script_profile)),
             pvf_sha256=str(getattr(stats, "source_sha256", "")),
+            mysql_backend=getattr(active_repository, "mysql_backend", None),
         )
         servers.append(login)
         ready_services.append(("login", login))
@@ -798,16 +847,14 @@ def main() -> int:
     )
     print("USDOF local prototype running. Ctrl+C to stop.", flush=True)
     try:
-        while True:
+        while rehearsal_stop is None or not rehearsal_stop.is_set():
             if lazy_warmup_failed.is_set():
-                for server in servers:
-                    server.stop()
-                if interceptor:
-                    interceptor.stop()
                 safe_print("[startup] lazy PVF background warmup failed", flush=True)
                 return 1
             time.sleep(1.0)
     except KeyboardInterrupt:
+        pass
+    finally:
         for server in servers:
             server.stop()
         if interceptor:

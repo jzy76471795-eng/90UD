@@ -52,6 +52,15 @@ class TownSocial:
     def directory(self):
         return self.server.native_game_connections
 
+    def cached_actor_body(self, selection):
+        with self._lock:
+            actor = self._actors.get(selection[0])
+            revision = int(getattr(selection[0].session, 'town_appearance_revision', 0))
+            if (actor is None or actor.selection != selection or actor.revision != revision
+                    or not self._valid(actor)):
+                return None
+            return actor.body
+
     def build_body(self, selection):
         from game.character.payloads import build_userinfo_subtype0_min
         from game.chain_loader import load_chain
@@ -63,7 +72,7 @@ class TownSocial:
             raise RaidError('town actor is not owned by its authenticated account')
         equipment, _ = load_chain('helper-userinfo_equipment.py').resolve_enter_room_equipment(
             record, enabled=True, backfill_from_pvf=False, repo=repo, prefer_live_db=True)
-        guild = GuildRepository(repo.db_path).get_guild_for_character(selection[4])
+        guild = GuildRepository.for_character_repository(repo).get_guild_for_character(selection[4])
         return build_userinfo_subtype0_min(record, equipment,
             guild_id=int(guild.guild_id) if guild else 0, guild_name=guild.display_name if guild else '')
 
@@ -83,6 +92,28 @@ class TownSocial:
             view = self._views.get(recipient[0])
             return bool(view and view[0] == recipient and subject[4] in view[2]
                         and view[2][subject[4]][0] == subject)
+
+    def visible_character_ids(self, session, *, limit):
+        try:
+            selected = self.directory().chat_selection(session)
+        except RaidError:
+            return ()
+        area = scope(session)
+        if area is None:
+            return ()
+        with self._lock:
+            view = self._views.get(selected[0])
+            scene = (area, getattr(session, 'town_scene_generation', 0))
+            if view is None or view[:2] != (selected, scene):
+                return ()
+            ids = []
+            for cid, (peer, _, _) in view[2].items():
+                actor = self._actors.get(peer[0])
+                if actor is not None and actor.selection == peer and self._valid(actor):
+                    ids.append(cid)
+                    if len(ids) >= limit:
+                        break
+            return tuple(ids)
 
     def pump(self, session, client):
         directory = self.directory()

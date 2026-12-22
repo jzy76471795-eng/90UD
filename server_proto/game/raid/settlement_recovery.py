@@ -113,6 +113,7 @@ class SettlementRecovery:
             now=monotonic()
             if not force and now<self.next_retry:return
             self.next_retry=now+2
+            self.failed_until={key:deadline for key,deadline in self.failed_until.items() if deadline>now}
             for key,(entry,data) in tuple(self.jobs.items())[:8]:
                 battle=entry.domain.battle
                 if (battle is None or key!=(battle.instance_id,battle.phase)
@@ -131,7 +132,8 @@ class SettlementRecovery:
             except Exception as exc:self._log(exc);return
             for row in rows:
                 self.cursor=row[0]
-                if now<self.failed_until.get(row[0],0):continue
+                retry_key=(row[0],row[7])
+                if now<self.failed_until.get(retry_key,0):continue
                 try:
                     entitlement,plan=settlement_pending.decode(row)
                     if not self._has_receipt(entitlement,plan):
@@ -140,9 +142,9 @@ class SettlementRecovery:
                     self.adapter.service.queue_inventory_refresh(entitlement.character_id,entitlement.account_id,
                         reward_inventory_lists(entitlement, plan))
                     self.adapter.ledger.complete_pending_reward(row)
-                    self.failed_until.pop(row[0],None)
+                    self.failed_until.pop(retry_key,None)
                 except Exception as exc:
-                    self.failed_until[row[0]]=now+10;self._log(exc)
+                    self.failed_until[retry_key]=now+10;self._log(exc)
 
             # Completion checkpoints precede departure and share its final-clear
             # transaction. They remain available if staging the pending table fails.
@@ -166,4 +168,5 @@ class SettlementRecovery:
                     self._sync_delivered(entitlement,plan)
                     self.adapter.service.queue_inventory_refresh(entitlement.character_id,entitlement.account_id,
                         reward_inventory_lists(entitlement, plan))
+                    reward_checkpoints.complete_recovered(self.adapter.ledger,row,entitlement,plan)
                 except Exception as exc:self._log(exc)

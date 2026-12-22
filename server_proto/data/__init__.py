@@ -99,11 +99,12 @@ else:
 _env_client_dir = _env_path("USDOF_CLIENT_DIR")
 CLIENT_DIR = _env_client_dir if _env_client_dir is not None else (REPO_ROOT / "USDOF")
 # 本数据目录
-DATA_DIR = BASE_DIR / "data"
+_runtime_state_dir = _env_path("USDOF_RUNTIME_STATE_DIR") or BASE_DIR
+DATA_DIR = _runtime_state_dir / "data"
 
-LOG_DIR = BASE_DIR / "log"
+LOG_DIR = _runtime_state_dir / "log"
 CAPTURE_DIR = LOG_DIR / "captures"
-DOC_DIR = BASE_DIR / "docs"
+DOC_DIR = _runtime_state_dir / "docs"
 OPCODE_DIR = BASE_DIR / "opcodes"
 PATCHES_DIR = BASE_DIR / "patches"
 
@@ -121,7 +122,7 @@ DEFAULT_PVF_PATH = CLIENT_DIR / DEFAULT_PVF_NAME
 _env_pvf = _env_path("USDOF_PVF_PATH")
 PVF_PATH = _env_pvf if _env_pvf is not None else DEFAULT_PVF_PATH
 
-RESOURCE_DIR = DATA_DIR / "resources"
+RESOURCE_DIR = BASE_DIR / "data" / "resources"
 # 运行期 PVF 派生索引；不属于角色存档或静态资源，禁止提交和分享打包。
 RUNTIME_CACHE_DIR = DATA_DIR / "runtime_cache"
 PVF_INDEX_CACHE_DIR = RUNTIME_CACHE_DIR / "pvf_indexes"

@@ -249,6 +249,49 @@ def _deliver_free_reward(
     character_id: int,
     plan: dict[str, Any],
 ) -> tuple[list[tuple[int, ...]], list[str], bool]:
+    if plan.get("free_delivered"):
+        return [], [], True
+    bonus_gold = max(0, int(plan.get("black_diamond_gold") or 0))
+    bonus_id = max(0, int(plan.get("black_diamond_item_id") or 0))
+    bonus_count = max(0, int(plan.get("black_diamond_item_count") or 0))
+    has_bonus_item = bool(bonus_id and bonus_count)
+    if not plan.get("black_diamond_active") or not (bonus_gold or has_bonus_item):
+        return _deliver_base_free_reward(repo, character_id=character_id, plan=plan)
+
+    # Preserve the frozen plan on a full bag. The wallet, ordinary item and
+    # bonus item either commit together or remain available for the next try.
+    pending = dict(plan)
+    with repo.inventory_transaction_scope():
+        entries, notes, delivered = _deliver_base_free_reward(
+            repo, character_id=character_id, plan=pending,
+        )
+        if not delivered:
+            raise ValueError("free card delivery failed: " + "; ".join(notes))
+        if bonus_gold:
+            ok, detail, total = repo.grant_wallet_gold(character_id, bonus_gold)
+            if not ok:
+                raise ValueError("Black Diamond gold delivery failed: " + detail)
+            entries = [row for row in entries if row[:2] != (0, 0)]
+            entries.append((0, 0, _payloads.clamp_wallet_gold_for_client(total)))
+            notes.append("black_diamond_gold=%s" % bonus_gold)
+        if has_bonus_item:
+            ok, detail, slot = repo.grant_inventory_item(character_id, bonus_id, bonus_count)
+            if not ok or int(slot) < 0:
+                raise ValueError("Black Diamond card delivery failed: " + detail)
+            entries.append(
+                _main_inventory_update_entry(repo, character_id, int(slot), bonus_id, bonus_count)
+            )
+            notes.append("black_diamond=%sx%s slot=%s" % (bonus_id, bonus_count, slot))
+    plan.update(pending)
+    return entries, notes, True
+
+
+def _deliver_base_free_reward(
+    repo: Any,
+    *,
+    character_id: int,
+    plan: dict[str, Any],
+) -> tuple[list[tuple[int, ...]], list[str], bool]:
     """Apply every still-pending free component once; retain per-part flags."""
     entries: list[tuple[int, ...]] = []
     notes: list[str] = []
@@ -328,18 +371,66 @@ def _deliver_paid_reward(
     character_id: int,
     plan: dict[str, Any],
 ) -> tuple[list[tuple[int, ...]], list[str], bool]:
+    from time import time
+    from game.shop.devil_contract import settle_free_gold_card
+
+    def free_card():
+        pending = dict(plan)
+        delivered = _deliver_base_paid_reward(repo, character_id=character_id, plan=pending, waived=True)
+        return (delivered, pending), delivered[2]
+
+    result = settle_free_gold_card(
+        repo, character_id, int(plan.get("paid_cost") or 0), free_card, int(time()),
+    )
+    if result is None:
+        return _deliver_base_paid_reward(repo, character_id=character_id, plan=plan)
+    delivery, pending = result
+    if delivery[2]:
+        plan.update(pending)
+    return delivery
+
+
+class _UnsettledPaidCard(Exception):
+    pass
+
+
+def _deliver_base_paid_reward(
+    repo: Any,
+    *,
+    character_id: int,
+    plan: dict[str, Any],
+    waived: bool = False,
+) -> tuple[list[tuple[int, ...]], list[str], bool]:
+    pending = dict(plan)
+    try:
+        with repo.inventory_transaction_scope():
+            result = _deliver_paid_reward_in_scope(repo, character_id=character_id, plan=pending, waived=waived)
+            if not result[2]:
+                raise _UnsettledPaidCard()
+    except _UnsettledPaidCard:
+        return result
+    plan.update(pending)
+    return result
+
+
+def _deliver_paid_reward_in_scope(
+    repo: Any,
+    *,
+    character_id: int,
+    plan: dict[str, Any],
+    waived: bool = False,
+) -> tuple[list[tuple[int, ...]], list[str], bool]:
     """Charge once, then grant the frozen ordinary paid-card multiplier."""
     entries: list[tuple[int, ...]] = []
     notes: list[str] = []
     item_id = max(0, int(plan.get("paid_item_id") or 0))
     item_count, multiplier = _paid_card_delivery_item_count(plan)
-    cost = max(0, int(plan.get("paid_cost") or 0))
+    cost = 0 if waived else max(0, int(plan.get("paid_cost") or 0))
     if item_id <= 0 or item_count <= 0:
         notes.append("skip=no_paid_item_or_count_overflow")
         return entries, notes, False
 
-    # The account wallet is single-owner in this local simulator.  Check
-    # before mutation so an insufficient-funds click never gets an animation.
+    # Both the conditional charge and the reward use the caller's transaction.
     try:
         _exp, _gold, wallet_before, _junk, _grave = repo.get_character_economy(
             character_id
@@ -351,14 +442,18 @@ def _deliver_paid_reward(
         notes.append("reject=wallet_read_%s" % type(exc).__name__)
         return entries, notes, False
 
-    ok_g, note_g, wallet_total = repo.spend_wallet_gold(character_id, cost)
-    notes.append(
-        "gold_ok=%s cost=%s wallet=%s %s"
-        % (int(ok_g), cost, wallet_total, note_g)
-    )
-    if not ok_g:
-        return entries, notes, False
-    plan["paid_cost_charged"] = True
+    if waived:
+        wallet_total = wallet_before
+        notes.append("gold_cost_waived=devil_contract")
+    else:
+        ok_g, note_g, wallet_total = repo.spend_wallet_gold(character_id, cost)
+        notes.append(
+            "gold_ok=%s cost=%s wallet=%s %s"
+            % (int(ok_g), cost, wallet_total, note_g)
+        )
+        if not ok_g:
+            return entries, notes, False
+        plan["paid_cost_charged"] = True
 
     delivery_section = ""
     delivery_detail: dict[str, Any] = {}
@@ -402,12 +497,8 @@ def _deliver_paid_reward(
             break
 
     if not ok_i:
-        refunded, refund_note, refund_total = repo.grant_wallet_gold(character_id, cost)
-        plan["paid_cost_charged"] = False
-        notes.append(
-            "refund_ok=%s wallet=%s %s"
-            % (int(refunded), refund_total, refund_note)
-        )
+        if not waived:
+            notes.append("charge_rolled_back")
         return entries, notes, False
 
     plan["paid_item_delivered"] = True
@@ -496,6 +587,8 @@ class SelectCard0047Service:
 
     def handle(self, body: bytes, *, session: Any = None, owner_seat: int = 0) -> tuple[list[bytes], str]:
         self.presentation = None
+        if getattr(session, "hundred_floor_challenge", None):
+            return [], "C1/0047 skip=tower_result"
         if _env_bool("USDOF_GAME_DUNGEON_SKIP_CARD_FLIP", False):
             # 仅显式 SKIP 时跳过翻牌 UI；奖励已在 002E 结算发放，不回 0047 动画包
             return [], "C1/0047 SELECT_CARD skip=SKIP_CARD_FLIP"

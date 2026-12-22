@@ -262,7 +262,8 @@
                                             </ControlTemplate>
                                         </Button.Template>
                                     </Button>
-                                    <StackPanel HorizontalAlignment="Right" Margin="0,2,2,0">
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,2,2,0">
+                                        <Button x:Name="ClientRepairButton" Content="完整修复包" Foreground="#8FC7FF" FontSize="12" Background="Transparent" BorderThickness="0" Padding="4,2" Cursor="Hand" Visibility="Collapsed" Click="OpenClientRepair_Click"/>
                                         <Button x:Name="ForgotPasswordButton" Content="忘记密码？" Foreground="#8FC7FF" FontSize="12" Background="Transparent" BorderThickness="0" Padding="4,2" Cursor="Hand" ToolTip="使用救援代码找回密码" Click="ForgotPasswordButton_Click">
                                             <Button.Template>
                                                 <ControlTemplate TargetType="Button">

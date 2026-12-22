@@ -17,35 +17,46 @@ def _enabled(name, default=True):
     return str(os.environ.get(name, '1' if default else '0')).strip().lower() not in {'0','false','off','no',''}
 
 
-def _free_groups(body):
-    """Read the ordinary builder's bounded S0/0023 card section."""
-    raw = bytes(body)
-    if len(raw) < 182 or raw[101:103] != b'\0\0' or raw[123:128] != b'\0'*5:
-        raise RaidError('ordinary clear reward layout changed')
-    groups, offset = [], 128
+def _read_groups(body, offset):
+    groups = []
     for _ in range(8):
-        if offset >= len(raw):
-            raise RaidError('truncated ordinary free-card groups')
-        count = raw[offset]; offset += 1
+        if offset >= len(body):
+            raise RaidError('truncated ordinary card groups')
+        count = body[offset]
+        offset += 1
         end = offset + count * 8
-        if end > len(raw):
-            raise RaidError('truncated ordinary free-card rewards')
-        groups.append(tuple(struct.unpack_from('<II', raw, i) for i in range(offset,end,8)))
+        if end > len(body):
+            raise RaidError('truncated ordinary card rewards')
+        groups.append(tuple(struct.unpack_from('<II', body, i) for i in range(offset, end, 8)))
         offset = end
-    if len(raw) != offset + 46:
-        raise RaidError('unexpected ordinary clear reward tail')
     return tuple(groups), offset
 
 
-def _shared_body(body, groups):
-    _, end = _free_groups(body)
-    card = bytearray()
+def _card_groups(body):
+    """Read the ordinary builder's free and Black Diamond card groups."""
+    if len(body) < 182 or body[101:103] != b'\0\0' or body[123:128] != bytes(5):
+        raise RaidError('ordinary clear reward layout changed')
+    free, free_end = _read_groups(body, 128)
+    bonus, bonus_end = _read_groups(body, free_end + 4)
+    if len(body) != bonus_end + 34 or body[bonus_end:bonus_end + 8] != bytes(8):
+        raise RaidError('unexpected ordinary clear reward tail')
+    return free, bonus, free_end, bonus_end
+
+
+def _write_groups(groups):
+    data = bytearray()
     for slot in range(8):
         pairs = groups.get(slot, ())
-        card.append(len(pairs))
+        data.append(len(pairs))
         for key, value in pairs:
-            card.extend(struct.pack('<II',key,value))
-    return body[:128] + bytes(card) + body[end:]
+            data.extend(struct.pack('<II', key, value))
+    return bytes(data)
+
+
+def _shared_body(body, free_groups, bonus_groups):
+    _, _, free_end, bonus_end = _card_groups(body)
+    return (body[:128] + _write_groups(free_groups) + body[free_end:free_end + 4]
+            + _write_groups(bonus_groups) + body[bonus_end:])
 
 
 @dataclass(frozen=True)
@@ -54,7 +65,8 @@ class Result:
     generation: int
     packets: tuple
     clear_body: bytes
-    pairs: tuple
+    free_pairs: tuple
+    bonus_pairs: tuple
 
 
 @dataclass
@@ -101,17 +113,19 @@ class PartyCards:
         """Hold result UI until every surviving owner has frozen its plan."""
         if clear_body is None or not _enabled('USDOF_GAME_DUNGEON_CARD_AUTO_FLIP') or _enabled('USDOF_GAME_DUNGEON_SKIP_CARD_FLIP',False):
             return packets, ''
-        groups, _ = _free_groups(clear_body)
         with self.parties.runs._metadata():
             scope = self._scope(session)
             if scope is None:
                 return packets, ''
             run, member = scope
+            free, bonus, _, _ = _card_groups(clear_body)
             board = self.boards.setdefault(id(run),Board(run))
             connection = member.selection[0]
             if connection not in board.results:
-                board.results[connection] = Result(member,
-                    int(session.dungeon_run_generation),tuple(packets),bytes(clear_body),groups[0])
+                board.results[connection] = Result(
+                    member, int(session.dungeon_run_generation), tuple(packets),
+                    bytes(clear_body), free[0], bonus[0],
+                )
         return [], 'ordinary shared result staged on owner pump'
 
     def route(self, opcode, body, session):
@@ -180,13 +194,14 @@ class PartyCards:
             result = None
             if connection not in board.sent:
                 result = board.results[connection]
-                groups = {m.slot:board.results[m.selection[0]].pairs for m in members}
+                free = {m.slot: board.results[m.selection[0]].free_pairs for m in members}
+                bonus = {m.slot: board.results[m.selection[0]].bonus_pairs for m in members}
                 board.sent.add(connection)
             notices = tuple(board.notices.pop(connection,()))
         # Both generation checking and all cross-member metadata work ended
         # before invoking this account's encoder or socket.
         if result is not None:
-            shared = _shared_body(result.clear_body,groups)
+            shared = _shared_body(result.clear_body, free, bonus)
             for packet in result.packets:
                 header = parse_game_header(packet[:16])
                 if (header.flag_or_magic & 255, header.opcode) == (0,0x23):

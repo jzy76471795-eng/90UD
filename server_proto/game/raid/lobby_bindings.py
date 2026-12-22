@@ -1,7 +1,7 @@
 """Owned raid preparation lobby, independent of the unfinished battle bridge."""
 import os
 
-from .protocol import C_CREATE_RAID, C_START_RAID, C_MODIFY_RAID
+from .protocol import C_CREATE_RAID, C_START_RAID, C_MODIFY_RAID, C_LEAVE_RAID
 from .battle_protocol import C_RAID_ENTRY_COST_INFO, C_SELECT_RAID_REWARD_CARD
 from .luke_mechanics import C_RAID_SET_SYMBOL
 from .router import is_raid_command, route_raid_packet, service_for
@@ -111,8 +111,10 @@ def try_route(server, opcode, body, session):
             except (RaidError, ValueError) as exc:
                 result = ([server._codec_response(1, opcode, b'\x00\x13\x00')],
                           'raid squad invitation rejected: ' + str(exc))
-            server.log('[RaidLobby] opcode=%04X mode0 cid=%s peer=%s %s' %
-                       (opcode, session.selected_character_id, int.from_bytes(body[:2], 'little'), result[1]))
+                status = 'rejected'
+            else:
+                status = 'queued' if opcode == 10 else 'declined' if result[1]=='raid squad invitation declined' else 'accepted'
+            server.log('[RaidLobby] opcode=%04X mode0 result=%s' % (opcode,status))
             return result
     if (opcode in (14, 121) and public_enabled()
             and getattr(session, 'selected_channel_id', None) in (23, 32)):
@@ -124,8 +126,11 @@ def try_route(server, opcode, body, session):
             except (RaidError, ValueError) as exc:
                 result = ([server._codec_response(1, opcode, b'\x00\x13')],
                           'raid squad management rejected: ' + str(exc))
-            server.log('[RaidLobby] opcode=%04X cid=%s %s' %
-                       (opcode, session.selected_character_id, result[1]))
+                outcome = 'rejected'
+            else:
+                outcome = 'accepted'
+            action = 'host_transfer' if opcode == 121 else 'host_remove'
+            server.log('[RaidLobby] opcode=%04X cause=%s result=%s' % (opcode, action, outcome))
             return result
     if (opcode == 12 and public_enabled()
             and getattr(session, 'selected_channel_id', None) in (23, 32)):
@@ -149,6 +154,7 @@ def try_route(server, opcode, body, session):
         if service.current(getattr(session, 'selected_character_id', None)) is None:
             return None
         town_packets = []
+        scene = 'dungeon' if getattr(session, 'in_dungeon_run', False) else 'outside_dungeon'
         try:
             entry = service.current(session.selected_character_id)
             ordinary = getattr(service, 'ordinary_party', None)
@@ -170,9 +176,11 @@ def try_route(server, opcode, body, session):
             party_packets, note = (ordinary.leave(session, body, returned=returned)
                 if ordinary is not None and ordinary.uses(entry) else service.native_solo_party.leave(session, body))
             result = (list(town_packets) + party_packets, note)
+            diagnostic = note
         except (RaidError, ValueError) as exc:
+            diagnostic = 'native self-party leave rejected'
             result = (list(town_packets) + [server._codec_response(1, opcode, b'\x00\x13')], 'native self-party leave rejected: ' + str(exc))
-        server.log('[RaidLobby] opcode=000D ' + result[1])
+        server.log('[RaidLobby] opcode=000D %s cause=request scene=%s' % (diagnostic, scene))
         return result
     if (opcode == 11 and public_enabled() and getattr(session, 'selected_channel_id', None) in (23, 32)
             and not (isinstance(body, bytes) and len(body) >= 3 and body[2] == 10)):
@@ -211,6 +219,10 @@ def try_route(server, opcode, body, session):
         clear_packets = retire_for_raid(server, session)
         if clear_packets:
             result = (clear_packets + result[0], result[1])
+    if opcode == C_LEAVE_RAID:
+        outcome = 'removed' if before_member is not None and after_member is None else 'unchanged'
+        server.log('[RaidLobby] opcode=%04X cause=raid_leave_request result=%s' % (opcode, outcome))
+        return result
     server.log('[RaidLobby] opcode=%04X channel=%s cid=%s %s' % (
         opcode, getattr(session, 'selected_channel_id', None),
         getattr(session, 'selected_character_id', None), result[1]))

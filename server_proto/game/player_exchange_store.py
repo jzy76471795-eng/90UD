@@ -1,15 +1,26 @@
 """Character-owned friends and atomic two-character trade settlement.
 
 Offers are immutable snapshots, not deductions. Every asset is revalidated
-inside one SQLite write transaction after both participants' final consent.
+inside one write transaction after both participants' final consent.
 """
 import json
 import sqlite3
+import struct
 from contextlib import contextmanager
+
+from database_backend import open_player_database
 
 
 class ExchangeError(ValueError):
     pass
+
+
+class ExchangeDatabaseError(ExchangeError):
+    """The selected database could not confirm the operation."""
+
+
+class ExchangeAlreadySettled(ExchangeError):
+    """The trade ID already has a committed receipt."""
 
 
 SCHEMA = '''
@@ -26,20 +37,54 @@ CREATE TABLE IF NOT EXISTS character_player_trade_receipts (
 
 
 class ExchangeStore:
-    def __init__(self, path, *, allowed=None, slot_range=None):
+    def __init__(self, path, *, allowed=None, slot_range=None, mysql_backend=None):
         self.path = str(path)
         self.allowed = allowed or self._allowed
         self.slot_range = slot_range or self._slot_range
-        with self.connect() as db:
-            db.executescript(SCHEMA)
+        self._mysql_backend = mysql_backend
+        if mysql_backend is None:
+            with self.connect() as db:
+                db.executescript(SCHEMA)
+
+    @property
+    def mysql_backend(self):
+        return self._mysql_backend
 
     @contextmanager
-    def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
+    def connect(self, *, write=False, settlement_check=False):
+        if self._mysql_backend is not None:
+            from pymysql import MySQLError
+            from mysql_backend import MySQLWriteGateUnavailable, TransactionMode
+            from mysql_dbapi import statement_scope
+
+            if settlement_check:
+                scope = self._mysql_backend.transaction(TransactionMode.DEFERRED)
+            elif write:
+                scope = self._mysql_backend.transaction(TransactionMode.IMMEDIATE)
+            else:
+                scope = self._mysql_backend.session()
+            try:
+                with statement_scope(scope) as db:
+                    if settlement_check:
+                        # Use the same gate as commit. Its lock makes an absent
+                        # receipt authoritative, while NOWAIT keeps the game
+                        # thread from waiting behind another writer.
+                        live_gate = db.execute(
+                            "SELECT lock_id FROM us90_write_gate WHERE lock_id=1 FOR UPDATE NOWAIT"
+                        ).fetchone()
+                        if live_gate is None:
+                            raise MySQLWriteGateUnavailable("trade write gate is missing")
+                    yield db
+            except (MySQLError, MySQLWriteGateUnavailable, OSError) as error:
+                raise ExchangeDatabaseError('trade database operation unavailable') from error
+            return
+        db = open_player_database(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         try:
             with db:
+                if write:
+                    db.execute('BEGIN IMMEDIATE')
                 yield db
         finally:
             db.close()
@@ -79,8 +124,7 @@ class ExchangeStore:
                 WHERE f.character_id=? AND c.delete_flag=0 ORDER BY c.character_id''', (character,))]
 
     def add_friend(self, account, character, target):
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+        with self.connect(write=True) as db:
             self.owned(db, account, character)
             if target == character or db.execute('SELECT 1 FROM characters WHERE character_id=? AND delete_flag=0', (target,)).fetchone() is None:
                 raise ExchangeError('invalid friend target')
@@ -91,8 +135,8 @@ class ExchangeStore:
             db.execute('INSERT INTO character_player_friends(character_id,friend_character_id) VALUES(?,?)', (character,target))
 
     def remove_friend(self, account, character, name):
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE');self.owned(db,account,character)
+        with self.connect(write=True) as db:
+            self.owned(db,account,character)
             db.execute('''DELETE FROM character_player_friends WHERE character_id=? AND friend_character_id IN
                 (SELECT character_id FROM characters WHERE name=?)''', (character,name))
 
@@ -136,14 +180,37 @@ class ExchangeStore:
             row = dict(row);self.validate_item(row,count)
             return row
 
+    def settlement_receipt(self, trade_id, owners):
+        expected = tuple(cid for _, cid in owners)
+        with self.connect(settlement_check=True) as db:
+            row = db.execute(
+                'SELECT first_character_id,second_character_id,result_json '
+                'FROM character_player_trade_receipts WHERE trade_id=?', (trade_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if (row[0], row[1]) != expected:
+                raise ExchangeDatabaseError('trade receipt belongs to different participants')
+            try:
+                result = json.loads(row[2])
+                result['wallets'] = {int(cid): balance for cid, balance in result['wallets'].items()}
+                result['transfers'] = {int(cid): rows for cid, rows in result['transfers'].items()}
+                if set(result['wallets']) != set(expected) or set(result['transfers']) != set(expected):
+                    raise ValueError('receipt participants differ')
+                for rows in result['transfers'].values():
+                    for transfer in rows:
+                        struct.pack('<HH', transfer['slot'], transfer['destination'])
+            except (TypeError, ValueError, KeyError, AttributeError, struct.error) as error:
+                raise ExchangeDatabaseError('trade receipt could not be verified') from error
+            return result
+
     def commit(self, trade_id, owners, offers, gold):
         cids = [cid for _,cid in owners]
         if len(set(cids)) != 2 or len(owners) != 2:
             raise ExchangeError('trade needs two different owned characters')
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+        with self.connect(write=True) as db:
             if db.execute('SELECT 1 FROM character_player_trade_receipts WHERE trade_id=?',(trade_id,)).fetchone():
-                raise ExchangeError('trade already settled')
+                raise ExchangeAlreadySettled('trade already settled')
             wallets = {}
             for account,cid in owners:
                 self.owned(db,account,cid)
@@ -167,7 +234,8 @@ class ExchangeStore:
                         raise ExchangeError('offered item changed before settlement')
                     self.validate_item(prior,count)
                     moves.append((cid,offer))
-            next_uid = int(db.execute('SELECT COALESCE(MAX(item_uid),0)+1 FROM character_items').fetchone()[0])
+            next_uid = (int(db.execute('SELECT COALESCE(MAX(item_uid),0)+1 FROM character_items').fetchone()[0])
+                        if self._mysql_backend is None else None)
             # Free full outgoing slots within this same transaction before
             # allocating incoming slots. Rollback restores every original row.
             for cid,offer in moves:
@@ -177,7 +245,9 @@ class ExchangeStore:
                     reserve=-int(row['item_uid'])-1
                     db.execute('UPDATE character_items SET slot_index=? WHERE item_uid=?',(reserve,row['item_uid']))
                 else:
-                    db.execute('UPDATE character_items SET stack_count=stack_count-?,instance_value=stack_count-? WHERE item_uid=?',(count,count,row['item_uid']))
+                    # MySQL evaluates assignments left to right. Compute instance_value
+                    # from the original stack_count before updating stack_count.
+                    db.execute('UPDATE character_items SET instance_value=stack_count-?,stack_count=stack_count-? WHERE item_uid=?',(count,count,row['item_uid']))
             transfers = {cid:[] for cid in cids}
             for cid,offer in moves:
                 target = cids[1] if cid == cids[0] else cids[0]
@@ -189,8 +259,11 @@ class ExchangeStore:
                     raise ExchangeError('recipient inventory is full')
                 full=count == row['stack_count']
                 if not full:
-                    row['item_uid'] = next_uid
-                    next_uid += 1
+                    if next_uid is None:
+                        del row['item_uid']
+                    else:
+                        row['item_uid'] = next_uid
+                        next_uid += 1
                     # Preserve every other column, including instance metadata.
                 row.update(owner_id=target,character_id=target,slot_index=dest,stack_count=count)
                 if row['item_kind']=='stackable':row['instance_value']=count
@@ -199,7 +272,11 @@ class ExchangeStore:
                                (target,target,dest,row['item_uid']))
                 else:
                     columns=list(row)
-                    db.execute('INSERT INTO character_items ('+','.join('"'+c+'"' for c in columns)+') VALUES('+','.join('?' for _ in columns)+')',tuple(row[c] for c in columns))
+                    quote = '`' if self._mysql_backend is not None else '"'
+                    names = ','.join(quote + column.replace(quote, quote * 2) + quote for column in columns)
+                    result = db.execute('INSERT INTO character_items ('+names+') VALUES('+','.join('?' for _ in columns)+')',tuple(row[c] for c in columns))
+                    if next_uid is None:
+                        row['item_uid'] = int(result.lastrowid)
                 transfers[target].append(dict(slot=offer['slot'],destination=dest,item_uid=row.get('item_uid'),count=count))
             fee = 0
             for cid in cids:

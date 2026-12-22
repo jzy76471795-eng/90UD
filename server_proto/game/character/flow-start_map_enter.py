@@ -114,6 +114,7 @@ from game.shop.cube_contract import (
 )
 from game.shop.cera_booster_wrapper import migrate_cera_booster_wrappers_for_character
 from game.shop.cerashop_index import get_mileage_shop_index
+from game.shop.festival_calendar import add_festival_calendar_to_feature_snapshot
 from game.shop.mileage import (
     EMPTY_FEATURE_SNAPSHOT,
     MILEAGE_BALANCE_OPCODE,
@@ -432,6 +433,13 @@ class EnterSeriaStartMapService:
                 "legacy system reward inventory activation failed: %s"
                 % system_reward_migration["error"]
             )
+        from game.shop import devil_contract
+        try:
+            devil_contract.issue_daily_quest_dolls(
+                repo, int(view.account_id), character_id, int(time.time()),
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.server.log(f"[DevilContract] daily doll issue deferred: {type(exc).__name__}: {exc}")
         active_premium_rows = repo.list_active_account_premiums(int(view.account_id))
         account_premiums = [
             (
@@ -527,6 +535,8 @@ class EnterSeriaStartMapService:
         # Login spawn 必须先于 START 组包：map_key 与 0017/0018 共用同一城镇。
         # 包括安徒恩团本频道在内，只发既有登录规则解析的赛丽亚房。
         # 无赛丽亚城镇或无效数据沿用既有替代赛丽亚规则，副本快照也遵循该规则。
+        from game.character.pvp_landing import is_duel_landing_session, resolve_duel_spawn
+        duel_waiting_spawn = is_duel_landing_session(session) and not tutorial_enter
         saved_town_id = int(getattr(selected, "town_id", 1) or 1)
         if saved_town_id <= 0:
             saved_town_id = 1
@@ -545,10 +555,22 @@ class EnterSeriaStartMapService:
             and session.selected_channel_id == 32
             and not tutorial_enter
         )
+        from game.imperial_arena_channel import arena_channel_spawn, is_arena_channel
+
+        arena_waiting_spawn = is_arena_channel(session)
         raid_waiting_spawn = anton_waiting_spawn or luke_waiting_spawn
         dungeon_recovery = None
         recovery_note = "dungeon_login_recovery=none"
-        if luke_waiting_spawn:
+        if arena_waiting_spawn:
+            if force_town > 0 or _env_int("USDOF_GAME_ENTER_SERIA_START_MAP_KEY", 0) > 0:
+                raise ValueError("Imperial Arena landing conflicts with a forced town or map key")
+            if type(selected.character_id) is not int or selected.character_id <= 0:
+                raise ValueError("Imperial Arena requires a positive integer character_id")
+            if tutorial_enter or int(selected.level) < 90:
+                raise ValueError("Imperial Arena requires a level-90 character outside the tutorial")
+            spawn = arena_channel_spawn()
+            recovery_note = "dungeon_login_recovery=skip_imperial_arena_waiting"
+        elif luke_waiting_spawn:
             if force_town > 0 or _env_int("USDOF_GAME_ENTER_SERIA_START_MAP_KEY", 0) > 0:
                 raise ValueError("Luke waiting spawn conflicts with positive FORCE_TOWN_ID or START_MAP_KEY")
             if type(selected.character_id) is not int or selected.character_id <= 0:
@@ -579,6 +601,9 @@ class EnterSeriaStartMapService:
                     "Anton Seria spawn requires town 19 area 0 BattleShip_Raid.twn"
                 )
             recovery_note = "dungeon_login_recovery=skip_anton_seria"
+        elif duel_waiting_spawn:
+            spawn = resolve_duel_spawn()
+            recovery_note = "dungeon_login_recovery=skip_duel_landing"
         else:
             if force_town <= 0 and hasattr(repo, "get_dungeon_login_recovery"):
                 try:
@@ -616,7 +641,9 @@ class EnterSeriaStartMapService:
                 session.luke_waiting_position_character_id = selected.character_id
 
         persist_note = "login_spawn_persist=skip"
-        if not raid_waiting_spawn and _env_bool("USDOF_GAME_LOGIN_SPAWN_PERSIST", True):
+        if not (raid_waiting_spawn or arena_waiting_spawn or duel_waiting_spawn) and _env_bool(
+            "USDOF_GAME_LOGIN_SPAWN_PERSIST", True
+        ):
             try:
                 ok = repo.update_position(
                     int(selected.character_id),
@@ -799,6 +826,13 @@ class EnterSeriaStartMapService:
         mileage_enabled = bool(get_mileage_shop_index())
         local_raid_features = _env_bool("USDOF_LOCAL_RAID_FEATURES", False)
         event_body = build_mileage_shop_event(mileage_enabled=mileage_enabled, raid_enabled=local_raid_features)
+        if _env_bool("USDOF_GAME_NATIVE_FESTIVAL_CALENDAR", True):
+            try:
+                from game.shop.festival_purchase import festival_calendar_ready
+                if festival_calendar_ready():
+                    event_body = add_festival_calendar_to_feature_snapshot(event_body)
+            except (ValueError, KeyError, FileNotFoundError) as exc:
+                self.server.log(f"[Game/FestivalCalendar] existing list kept: {exc}")
         if not local_raid_features and event_body != EMPTY_FEATURE_SNAPSHOT:
             packets.append(self.server._codec_response(0, MILEAGE_SHOP_EVENT_OPCODE, event_body))
         notes = [
@@ -864,7 +898,9 @@ class EnterSeriaStartMapService:
                         )
                     elif int(material_detail.get("merged_stack_count") or 0) > 0:
                         notes.append(material_note)
-                    fixed, dura_note = repo.repair_zero_durability_equipment(int(view.character_id))
+                    fixed, dura_note = repo.repair_zero_durability_equipment(
+                        int(view.character_id), once_per_character=True,
+                    )
                     if fixed:
                         notes.append(f"inventory_dura_fix fixed={fixed} {dura_note}")
                     iv_fixed, iv_note = repo.repair_equipment_instance_values(int(view.character_id))
@@ -925,6 +961,13 @@ class EnterSeriaStartMapService:
             if _env_bool("USDOF_GAME_ENTER_SERIA_START_SEND_PET_ITEMLIST", True):
                 list_types_to_send.append(7)
             list_types_to_send.append(repo.INVENTORY_LIST_GUILD_MEDAL)
+            snapshots = {}
+            try:
+                snapshots = repo.load_entry_inventory_snapshots(
+                    int(view.character_id), list_types_to_send,
+                )
+            except Exception as snapshot_exc:
+                notes.append(f"itemlist_snapshot_fallback:{snapshot_exc}")
 
             def _rows_from_raw(raw_items: list) -> list:
                 from game.character.inventory_item_view import InventoryItemView
@@ -934,8 +977,13 @@ class EnterSeriaStartMapService:
             for lt in list_types_to_send:
                 item_rows = []
                 list_param16 = 0
+                raw_items = None
                 try:
-                    if lt not in (
+                    if lt in snapshots:
+                        raw_items, list_param16 = snapshots[lt]
+                        if lt in (repo.INVENTORY_LIST_AVATAR_CLOSET, repo.INVENTORY_LIST_GUILD_MEDAL):
+                            list_param16 = 0
+                    elif lt not in (
                         repo.INVENTORY_LIST_AVATAR_CLOSET,
                         repo.INVENTORY_LIST_GUILD_MEDAL,
                     ):
@@ -945,15 +993,17 @@ class EnterSeriaStartMapService:
                                 list_type=lt,
                             )
                         )
-                    raw_items = repo.list_inventory_items(
-                        int(view.character_id), list_type=lt
-                    )
+                    if raw_items is None:
+                        raw_items = repo.list_inventory_items(
+                            int(view.character_id), list_type=lt
+                        )
                     # 已解封装备：extra_json.random_options → 000D RO tail
                     # 否则进房仍显示「魔法封印」
                     item_rows = _rows_from_raw(raw_items)
                 except Exception as list_exc:
                     item_rows = []
                     list_param16 = 0
+                    raw_items = None
                     notes.append(f"itemlist_list{lt}_load_fail:{list_exc}")
                 if lt in (1, repo.INVENTORY_LIST_AVATAR_CLOSET):
                     itemlist_body = build_avatar_item_list_mode0(
@@ -998,6 +1048,8 @@ class EnterSeriaStartMapService:
                                 repo,
                                 character_id=int(view.character_id),
                                 list_type=lt,
+                                    inventory_rows=raw_items,
+                                    avatar_expansion=list_param16 if raw_items is not None else None,
                             )
                         )
                         packets.extend(restore_packets)
@@ -1128,6 +1180,7 @@ class EnterSeriaStartMapService:
                         cargo_gold=int(ac_state.get("value32", 0) or 0) if can_open else 0,
                     )
                     packets.append(self.server._codec_response(0, 0x000D, ac_body))
+                    session.account_cargo_quoted_key = wire_key
                     notes.append(
                         f"S0/000D account_cargo list12 n={len(ac_rows)} "
                         f"selection_key={wire_key} gold="
@@ -1447,7 +1500,9 @@ class EnterSeriaStartMapService:
             if _env_bool("USDOF_GAME_ENTER_SERIA_START_SKILLINFO_FROM_JSON", True):
                 # Even an empty skill tree still needs two real SkillInfo pages:
                 # their scalar fields initialize the client's SP/TP stores.
-                skill_body = build_skillinfo_from_pvf(
+                from game.character.pvp_skill_profile import build_profile_skillinfo
+                skill_body = build_profile_skillinfo(
+                    repo, character_id, job_for_skills, level_for_sp,
                     skills,
                     page0_sp=int(sp_state.page0_sp),
                     page1_sp=int(sp_state.page1_sp),
@@ -1491,7 +1546,7 @@ class EnterSeriaStartMapService:
             guild_id = 0
             guild_name = ""
             try:
-                guild_repo = GuildRepository(repo.db_path)
+                guild_repo = GuildRepository.for_character_repository(repo)
                 guild = guild_repo.get_guild_for_character(int(view.character_id))
                 if guild is not None:
                     guild_id = int(guild.guild_id)
@@ -1505,11 +1560,14 @@ class EnterSeriaStartMapService:
                     "start-map guild_identity_lookup_fail:%s"
                     % type(guild_exc).__name__
                 )
+            from game.shop.devil_weakness import session_vitality
+
             u0 = build_userinfo_subtype0_min(
                 view,
                 equipment,
                 guild_name=guild_name,
-                guild_id=guild_id,
+                skill_repo=repo, guild_id=guild_id,
+                weakness_percent=session_vitality(session, int(view.character_id)),
             )
             u0_packet = self.server._codec_response(0, 0x0002, u0)
             if getattr(session, 'selected_channel_id', None) in (23, 32):
@@ -1639,7 +1697,7 @@ class EnterSeriaStartMapService:
             )
             guild_status_rows = pack_guild_membership_status_rows(
                 self.server,
-                guild_membership_active,
+                guild_membership_active, session=session,
             )
             # IDA: USERINFO1/sub_18CE440 primes entity exp store for later S0/0025.
             if session is not None:
@@ -1959,8 +2017,7 @@ class EnterSeriaStartMapService:
             except Exception as exp_exc:
                 notes.append("enter_0025_fail:%r" % (exp_exc,))
 
-        # 高等级历史补发与任务列表同步相互独立：即使运营配置暂时关闭
-        # 0015/0164/023F，已经入簿的称号仍必须能走 0168 获取动画。
+        # 预组装历史等级补发通知。已有称号的角色优先走完整静默快照。
         level_title_backfill_packets = []
         level_title_backfill_packet_note = ""
         level_title_backfill_has_animation = False
@@ -2009,6 +2066,7 @@ class EnterSeriaStartMapService:
                 )
             )
 
+        titlebook_insert_at = len(delayed)
         if _env_bool("USDOF_GAME_ENTER_SERIA_START_SEND_ACCEPTABLE_QUEST", True) or _env_bool("USDOF_GAME_ENTER_SERIA_START_SEND_CLEAR_QUEST", True) or _env_bool("USDOF_GAME_REPLY_ACCEPTED_QUEST_023F", True):
             # Quest hydrate: filter acceptable by active/finished; push 0015/0164/023F.
             qdata = hydrate_quest_lists(
@@ -2093,38 +2151,7 @@ class EnterSeriaStartMapService:
                     and int.from_bytes(body_023f[:4], "little") == 0
                 ):
                     delayed.insert(quest_clear_insert_at, delayed.pop())
-            # 称号簿进房（默认开，对齐 13:xx live 成功态）:
-            # delayed 带条目 0166×5，不发 0168；**默认不做 finished backfill**
-            # （backfill 曾把 1028/26598 写回，导致 entries=2 闪退，掩盖「仅 26596 正常」对照）。
-            # 当本轮补发实际携带 0168 时，不能再叠 0166；其获取动画由 0168 自己 put。
-            if _env_bool("USDOF_GAME_TITLEBOOK_SEND_ON_ENTER", True):
-                if level_title_backfill_has_animation:
-                    notes.append("titlebook_enter skip_0166=level_title_0168")
-                else:
-                    try:
-                        from game.chain_loader import load_chain as _load_chain_tb
-
-                        _tb = _load_chain_tb("helper-titlebook_grant.py")
-                        tb_pkts, tb_note = _tb.pack_titlebook_sync_packets(
-                            self.server,
-                            character_id=int(view.character_id),
-                            backfill_finished=_env_bool(
-                                "USDOF_GAME_TITLEBOOK_BACKFILL_FINISHED", False
-                            ),
-                            phase="enter",
-                        )
-                        for i, pkt in enumerate(tb_pkts):
-                            delayed.append(
-                                (
-                                    pkt,
-                                    "start-map delayed titlebook i=%s %s"
-                                    % (i, tb_note if i == 0 else ""),
-                                )
-                            )
-                        if not tb_pkts:
-                            notes.append(tb_note)
-                    except Exception as tb_exc:
-                        notes.append("titlebook_enter_fail:%r" % (tb_exc,))
+            titlebook_insert_at = len(delayed)
             # 已接且 trigger==0（可交未交）：
             # - 023F 只灌列表/数据态（F2 任务窗可显示可交），不点亮右方/底部 HUD 动效
             # - S1/0021 须在城镇 UI 就绪后发（首次 C1/0023）；BURST 阶段发会静默失败
@@ -2157,6 +2184,55 @@ class EnterSeriaStartMapService:
                             "start-map delayed %s" % arm_note,
                         )
                     )
+
+        # 称号簿登录同步独立于任务列表开关。原生客户端的分类快照会替换旧数据，
+        # 同一次进城不得叠加历史补发动画和全量快照。
+        if _env_bool("USDOF_GAME_TITLEBOOK_SEND_ON_ENTER", True):
+            try:
+                from game.chain_loader import load_chain as _load_chain_tb
+
+                _tb = _load_chain_tb("helper-titlebook_grant.py")
+                tb_pkts = []
+                if level_title_backfill_has_animation:
+                    # 保留空称号簿的首次补发动画，以及旧的调试开关行为。
+                    use_full_snapshot = (
+                        _env_bool("USDOF_GAME_TITLEBOOK_ENTER_0166_ENTRIES", True)
+                        and not _env_bool("USDOF_GAME_TITLEBOOK_ENTER_0166_EMPTY_ONLY", False)
+                        and not _env_bool("USDOF_GAME_TITLEBOOK_ENTER_0168", False)
+                    )
+                    has_existing_titles = use_full_snapshot and sum(
+                        int(row.get("item_id", 0) or 0) > 0
+                        for row in repo.list_titlebook_items(character_id)
+                    ) > len(level_title_backfill_grants)
+                    if has_existing_titles:
+                        tb_pkts, tb_note = _tb.pack_titlebook_batch_snapshot_packets(
+                            self.server, character_id=character_id,
+                        )
+                        if tb_pkts:
+                            level_title_backfill_packets = []
+                    else:
+                        tb_note = "titlebook_enter skip_0166=level_title_0168"
+                else:
+                    # 默认关闭普通任务称号回填，仅同步已登记条目。
+                    tb_pkts, tb_note = _tb.pack_titlebook_sync_packets(
+                        self.server,
+                        character_id=character_id,
+                        backfill_finished=_env_bool(
+                            "USDOF_GAME_TITLEBOOK_BACKFILL_FINISHED", False
+                        ),
+                        phase="enter",
+                    )
+                if tb_pkts:
+                    delayed[titlebook_insert_at:titlebook_insert_at] = [
+                        (pkt, "start-map delayed titlebook i=%s %s" % (
+                            i, tb_note if i == 0 else "",
+                        ))
+                        for i, pkt in enumerate(tb_pkts)
+                    ]
+                else:
+                    notes.append(tb_note)
+            except Exception as tb_exc:
+                notes.append("titlebook_enter_fail:%r" % (tb_exc,))
 
         if level_title_backfill_packets:
             for index, packet in enumerate(level_title_backfill_packets):
@@ -2444,10 +2520,10 @@ class EnterSeriaStartMapService:
                 )
             )
 
-        from game.raid.clear_quota import entrance_body, ledger_for, N_RAID_ENTRANCE_INFO
+        from game.raid.clear_quota import N_RAID_ENTRANCE_INFO, server_entrance_body
         from time import time as quota_time
         delayed.append((self.server._codec_response(0, N_RAID_ENTRANCE_INFO,
-            entrance_body(ledger_for(self.server), selected.character_id, self.server.account_id, quota_time())),
+            server_entrance_body(self.server, selected.character_id, self.server.account_id, quota_time())),
             "start-map delayed 0x0519 character daily/weekly clear quotas"))
 
         if delayed:

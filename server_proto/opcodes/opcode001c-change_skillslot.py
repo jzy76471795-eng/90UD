@@ -97,17 +97,8 @@ class ChangeSkillslot001CService:
         page = int(parsed["page"])
         slot1 = int(parsed["slot1"])
         slot2 = int(parsed["slot2"])
-        ack = build_change_skillslot_ack_ok(page=page, slot1=slot1, slot2=slot2)
-        packet = self.server._codec_response(1, 0x001C, ack)
 
-        # 会话级记录（调试 / 后续 A/B）
-        if session is not None and hasattr(session, "__dict__"):
-            history = getattr(session, "skillslot_swaps", None)
-            if not isinstance(history, list):
-                history = []
-                setattr(session, "skillslot_swaps", history)
-            history.append({"page": page, "slot1": slot1, "slot2": slot2})
-
+        ok = not persist_on
         persist_note = "persist=off"
         if persist_on:
             cid = None
@@ -133,7 +124,7 @@ class ChangeSkillslot001CService:
             except Exception:
                 repo = None
             if cid and repo is not None:
-                _ok, persist_note = persist_skill_slot_swap(
+                ok, persist_note = persist_skill_slot_swap(
                     repo,
                     int(cid),
                     page,
@@ -144,15 +135,28 @@ class ChangeSkillslot001CService:
             elif detail is not None or cid is None:
                 persist_note = "persist=skip no_cid_or_repo cid=%r" % (cid,)
 
+        # 只有持久化成功后才确认客户端拖放。
+        if ok:
+            ack = build_change_skillslot_ack_ok(page=page, slot1=slot1, slot2=slot2)
+            if session is not None and hasattr(session, "__dict__"):
+                history = getattr(session, "skillslot_swaps", None)
+                if not isinstance(history, list):
+                    history = []
+                    setattr(session, "skillslot_swaps", history)
+                history.append({"page": page, "slot1": slot1, "slot2": slot2})
+        else:
+            ack = build_change_skillslot_ack_fail()
+        packet = self.server._codec_response(1, 0x001C, ack)
         same = "same_slot" if slot1 == slot2 else "swap"
         return [packet], (
-            "%s; page=%s slot1=%s slot2=%s %s; ACK ok body=%s wire=%s; %s"
+            "%s; page=%s slot1=%s slot2=%s %s; ACK ok=%s body=%s wire=%s; %s"
             % (
                 base,
                 page,
                 slot1,
                 slot2,
                 same,
+                int(ok),
                 ack.hex(" "),
                 len(packet),
                 persist_note,

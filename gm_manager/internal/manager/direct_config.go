@@ -26,7 +26,16 @@ func getGameConfig(ctx context.Context, q rowQuerier, section string) (map[strin
 	return value, err
 }
 func setGameConfig(ctx context.Context, tx *sql.Tx, section string, value any) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO gmkit_config(section,value) VALUES(?,?) ON CONFLICT(section) DO UPDATE SET value=excluded.value", section, jsonText(value))
+	return setGameConfigForBackend(ctx, tx, section, value, false)
+}
+
+func setGameConfigForBackend(ctx context.Context, tx *sql.Tx, section string, value any, mysql bool) error {
+	raw := jsonText(value)
+	if mysql {
+		_, err := tx.ExecContext(ctx, "INSERT INTO gmkit_config(section,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=?", section, raw, raw)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "INSERT INTO gmkit_config(section,value) VALUES(?,?) ON CONFLICT(section) DO UPDATE SET value=excluded.value", section, raw)
 	return err
 }
 func nativeRewards(reward adminapi.Reward) []map[string]any {
@@ -145,7 +154,8 @@ CREATE TABLE IF NOT EXISTS manager_job_failures(section TEXT PRIMARY KEY,message
 
 func (s *Service) saveDirectConfig(ctx context.Context, tx *sql.Tx, entry *adminapi.ConfigEntry) error {
 	entry.DatabaseCommitted = true
-	if err := setGameConfig(ctx, tx, "gm_manager."+entry.Section, entry.Value); err != nil {
+	mysql := s.config.usesMySQL()
+	if err := setGameConfigForBackend(ctx, tx, "gm_manager."+entry.Section, entry.Value, mysql); err != nil {
 		return err
 	}
 	switch entry.Section {
@@ -154,7 +164,7 @@ func (s *Service) saveDirectConfig(ctx context.Context, tx *sql.Tx, entry *admin
 		if limit == 0 {
 			limit = -1
 		}
-		if err := setGameConfig(ctx, tx, "registrationPolicy", map[string]any{"closed": !entry.Value["open"].(bool), "codeRequired": entry.Value["activation_required"].(bool), "maxPerIp": limit}); err != nil {
+		if err := setGameConfigForBackend(ctx, tx, "registrationPolicy", map[string]any{"closed": !entry.Value["open"].(bool), "codeRequired": entry.Value["activation_required"].(bool), "maxPerIp": limit}, mysql); err != nil {
 			return err
 		}
 		server, err := getGameConfig(ctx, tx, "server")
@@ -163,12 +173,12 @@ func (s *Service) saveDirectConfig(ctx context.Context, tx *sql.Tx, entry *admin
 		}
 		server["registration"] = entry.Value["open"]
 		server["maxPerIp"] = limit
-		if err = setGameConfig(ctx, tx, "server", server); err != nil {
+		if err = setGameConfigForBackend(ctx, tx, "server", server, mysql); err != nil {
 			return err
 		}
 		// New-account rewards are delivered by the Go database worker. Disable only
 		// the legacy automatic bonus to avoid charging the same rule twice.
-		if err = setGameConfig(ctx, tx, "registrationBonus", map[string]any{"enabled": false, "rewards": []any{}}); err != nil {
+		if err = setGameConfigForBackend(ctx, tx, "registrationBonus", map[string]any{"enabled": false, "rewards": []any{}}, mysql); err != nil {
 			return err
 		}
 	case "announcement.launcher":
@@ -193,7 +203,7 @@ func (s *Service) saveDirectConfig(ctx context.Context, tx *sql.Tx, entry *admin
 		}
 		return err
 	case "publishing":
-		if err := setGameConfig(ctx, tx, "launcherDownload", entry.Value); err != nil {
+		if err := setGameConfigForBackend(ctx, tx, "launcherDownload", entry.Value, mysql); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "UPDATE gmkit_pvf_releases SET download_url=?,client_download_url=?,updated_at=? WHERE id=(SELECT release_id FROM gmkit_pvf_current WHERE slot=1)", entry.Value["update_url"], entry.Value["client_url"], time.Now().UTC().Format(time.RFC3339))
@@ -214,7 +224,14 @@ func (s *Service) saveDirectConfig(ctx context.Context, tx *sql.Tx, entry *admin
 				}
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO manager_job_rules(section,value_json,baseline_id,revision,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(section) DO UPDATE SET value_json=excluded.value_json,baseline_id=excluded.baseline_id,revision=excluded.revision,updated_at=excluded.updated_at", entry.Section, jsonText(entry.Value), baseline, entry.Revision, metadataTime(entry.UpdatedAt)); err != nil {
+		raw, stamp := jsonText(entry.Value), metadataTime(entry.UpdatedAt)
+		query := "INSERT INTO manager_job_rules(section,value_json,baseline_id,revision,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(section) DO UPDATE SET value_json=excluded.value_json,baseline_id=excluded.baseline_id,revision=excluded.revision,updated_at=excluded.updated_at"
+		args := []any{entry.Section, raw, baseline, entry.Revision, stamp}
+		if mysql {
+			query = "INSERT INTO manager_job_rules(section,value_json,baseline_id,revision,updated_at) VALUES(?,?,?,?,?) ON DUPLICATE KEY UPDATE value_json=?,baseline_id=?,revision=?,updated_at=?"
+			args = append(args, raw, baseline, entry.Revision, stamp)
+		}
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM manager_job_progress WHERE section=?", entry.Section); err != nil {
@@ -234,8 +251,18 @@ func (s *Service) directCodes(w http.ResponseWriter, r *http.Request) {
 	kind := r.URL.Query().Get("kind")
 	keyword := r.URL.Query().Get("keyword")
 	state := r.URL.Query().Get("state")
+	var db launcherQuerier = s.store.db
+	if s.config.usesMySQL() {
+		tx, e := s.store.db.BeginTx(r.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if e != nil {
+			writeError(w, e, "")
+			return
+		}
+		defer tx.Rollback()
+		db = tx
+	}
 	if kind == "" || kind == "cdk" {
-		rows, e := s.store.db.QueryContext(r.Context(), "SELECT code,name,COALESCE(rewards_json,'[]'),enabled,used,max_uses,created_at FROM gmkit_cdks ORDER BY id DESC")
+		rows, e := db.QueryContext(r.Context(), "SELECT code,name,COALESCE(rewards_json,'[]'),enabled,used,max_uses,created_at FROM gmkit_cdks ORDER BY id DESC")
 		if e != nil {
 			writeError(w, e, "")
 			return
@@ -251,6 +278,10 @@ func (s *Service) directCodes(w http.ResponseWriter, r *http.Request) {
 			}
 			row.Kind = "cdk"
 			row.Reward = fromNativeRewards(reward)
+			var rewards []launcherReward
+			if json.Unmarshal([]byte(reward), &rewards) == nil && len(rewards) == 1 && rewards[0].Kind == adventureAdvancedReward {
+				row.AdventureSeasonStart = rewards[0].SeasonStart
+			}
 			row.State = "active"
 			if enabled == 0 {
 				row.State = "revoked"
@@ -270,7 +301,7 @@ func (s *Service) directCodes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if kind == "" || kind == "registration" {
-		rows, e := s.store.db.QueryContext(r.Context(), "SELECT r.code,COALESCE(m.name,'注册码'),r.state,r.created_at FROM gmkit_registration_codes r LEFT JOIN manager_codes m ON m.code=r.code ORDER BY r.created_at DESC,r.code")
+		rows, e := db.QueryContext(r.Context(), "SELECT r.code,COALESCE(m.name,'注册码'),r.state,r.created_at FROM gmkit_registration_codes r LEFT JOIN manager_codes m ON m.code=r.code ORDER BY r.created_at DESC,r.code")
 		if e != nil {
 			writeError(w, e, "")
 			return
@@ -320,7 +351,11 @@ func (s *Service) directPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err, "")
 		return
 	}
-	characters := body.Name == "mail.send" || body.Currency == "gold"
+	if err := s.checkGMAccountAction(body); err != nil {
+		writeError(w, err, "")
+		return
+	}
+	characters := body.Name == "mail.send" || body.Currency == "gold" && (s.mysqlGMAccounts == nil || body.Name == "currency.credit")
 	online := map[int]bool{}
 	if body.Scope == "online" {
 		snap, err := s.game.session(r.Context())
@@ -336,12 +371,16 @@ func (s *Service) directPreview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	db, err := s.reader.open()
-	if err != nil {
-		writeError(w, err, "")
-		return
+	db := s.mysqlGMAccounts
+	if db == nil {
+		var err error
+		db, err = s.reader.open()
+		if err != nil {
+			writeError(w, err, "")
+			return
+		}
+		defer db.Close()
 	}
-	defer db.Close()
 	tx, err := db.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		writeError(w, err, "")

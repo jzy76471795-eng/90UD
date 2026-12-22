@@ -23,6 +23,7 @@ import importlib.machinery
 import os
 import sys
 from pathlib import Path
+from threading import RLock
 from typing import Any, Optional
 
 
@@ -45,6 +46,7 @@ _GAME_DOMAIN_ROOTS = [
 ]
 _CHANNEL = _ROOT / "channel" / "flows"
 _CACHE: dict[str, Any] = {}
+_LOAD_LOCK = RLock()
 
 
 def _search_roots(area: str) -> list[Path]:
@@ -125,9 +127,13 @@ def _try_protected_load(module_filename: str, area: str, mod_name: str):
 
 def load_chain(module_filename: str, *, area: str = "game"):
     key = "%s:%s" % (area, module_filename)
-    if key in _CACHE:
-        return _CACHE[key]
+    with _LOAD_LOCK:
+        if key in _CACHE:
+            return _CACHE[key]
+        return _load_chain(module_filename, area, key)
 
+
+def _load_chain(module_filename: str, area: str, key: str):
     mod_name = "usdof.%s.chains.%s" % (area, Path(module_filename).stem.replace("-", "_"))
     if mod_name in sys.modules:
         module = sys.modules[mod_name]

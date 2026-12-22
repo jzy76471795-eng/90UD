@@ -11,16 +11,31 @@ import (
 	"newadmin/internal/adminapi"
 )
 
-func requirePlayerReportTables(ctx context.Context, tx *sql.Tx) error {
-	var count int
-	err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('supervision_player_reports','supervision_dungeon_runs')").Scan(&count)
-	if err != nil {
-		return err
+func playerReportColumns(ctx context.Context, tx *sql.Tx, mysql bool) (reason, awards bool, err error) {
+	if mysql {
+		columns, err := mysqlTableColumns(ctx, tx, "supervision_player_reports", "supervision_dungeon_runs", "gmkit_value_credits")
+		if err != nil {
+			return false, false, err
+		}
+		if columns["supervision_player_reports"]["id"] && columns["supervision_dungeon_runs"]["id"] {
+			return columns["supervision_player_reports"]["reason"], columns["gmkit_value_credits"]["request_id"], nil
+		}
+	} else {
+		var count int
+		err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('supervision_player_reports','supervision_dungeon_runs')").Scan(&count)
+		if err != nil {
+			return false, false, err
+		}
+		if count == 2 {
+			var reasonColumn, awardsTable int
+			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('supervision_player_reports') WHERE name='reason'").Scan(&reasonColumn); err != nil {
+				return false, false, err
+			}
+			err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='gmkit_value_credits'").Scan(&awardsTable)
+			return reasonColumn != 0, awardsTable != 0, err
+		}
 	}
-	if count != 2 {
-		return fail(503, "player_reports_unavailable", "当前游戏库尚未启用玩家举报")
-	}
-	return nil
+	return false, false, fail(503, "player_reports_unavailable", "当前游戏库尚未启用玩家举报")
 }
 
 func (s *Service) playerReports(w http.ResponseWriter, r *http.Request) {
@@ -48,18 +63,24 @@ func (s *Service) playerReports(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) readPlayerReports(ctx context.Context, status string, page, size int) (adminapi.Page[adminapi.PlayerReport], error) {
 	result := adminapi.Page[adminapi.PlayerReport]{Items: []adminapi.PlayerReport{}, Page: page, PageSize: size}
-	db, err := s.reader.open()
-	if err != nil {
-		return result, err
+	mysql := s.config.usesMySQL()
+	db := s.store.db
+	if !mysql {
+		var err error
+		db, err = s.reader.open()
+		if err != nil {
+			return result, err
+		}
+		defer db.Close()
 	}
-	defer db.Close()
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	if err := requirePlayerReportTables(ctx, tx); err != nil {
+	hasReason, hasAwards, err := playerReportColumns(ctx, tx, mysql)
+	if err != nil {
 		return result, err
 	}
 
@@ -75,22 +96,18 @@ func (s *Service) readPlayerReports(ctx context.Context, status string, page, si
 		return result, err
 	}
 	result.Page = min(page, max(1, (result.Total+size-1)/size))
-	var reasonColumn int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('supervision_player_reports') WHERE name='reason'").Scan(&reasonColumn); err != nil {
-		return result, err
-	}
 	reason := "''"
-	if reasonColumn != 0 {
+	if hasReason {
 		reason = "p.reason"
 	}
-	var awardsTable int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='gmkit_value_credits'").Scan(&awardsTable); err != nil {
-		return result, err
-	}
 	points, awards := "0", ""
-	if awardsTable != 0 {
+	if hasAwards {
+		key := "'player-report:'||p.id"
+		if mysql {
+			key = "CONCAT('player-report:',p.id)"
+		}
 		points = "COALESCE(award.amount,0)"
-		awards = " LEFT JOIN gmkit_value_credits award ON award.request_id='player-report:'||p.id AND award.currency='cera' AND award.account_id=p.reporter_account"
+		awards = " LEFT JOIN gmkit_value_credits award ON award.request_id=" + key + " AND award.currency='cera' AND award.account_id=p.reporter_account"
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT p.id,p.run_id,p.reporter_character,COALESCE(c.name,''),
 		d.account_id,d.character_id,d.character_name,d.dungeon_id,d.dungeon_name,d.difficulty,d.cleared,d.exit_verified,
@@ -151,8 +168,9 @@ func (s *Service) reviewPlayerReport(w http.ResponseWriter, r *http.Request) {
 
 	reportNumber := strconv.FormatInt(reportID, 10)
 	ctx := r.Context()
-	s.mutate(w, r, body, "玩家举报", action, reportNumber, func(tx *sql.Tx) (any, error) {
-		if err := requirePlayerReportTables(ctx, tx); err != nil {
+	mysql := s.config.usesMySQL()
+	s.mutateGameData(w, r, body, "玩家举报", action, reportNumber, func(tx *sql.Tx) (any, error) {
+		if _, _, err := playerReportColumns(ctx, tx, mysql); err != nil {
 			return nil, err
 		}
 		var reporter, reportedAccount int
@@ -179,10 +197,10 @@ func (s *Service) reviewPlayerReport(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return nil, err
 			}
-			if _, err := directCredit(ctx, tx, directTarget{account: reporter}, "cera", body.RewardPoints, "player-report:"+reportNumber); err != nil {
+			if _, err := directCreditForBackend(ctx, tx, directTarget{account: reporter}, "cera", body.RewardPoints, "player-report:"+reportNumber, mysql); err != nil {
 				return nil, err
 			}
-			if err := directBanAccount(ctx, tx, accountID, "玩家举报核实 #"+reportNumber); err != nil {
+			if err := directBanAccountForBackend(ctx, tx, accountID, "玩家举报核实 #"+reportNumber, mysql); err != nil {
 				return nil, err
 			}
 			result.BannedAccountID = accountID

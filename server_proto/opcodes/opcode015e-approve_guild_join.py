@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sqlite3
 from typing import Any, Optional
 
 from game.character.character_db import iter_plain_body_candidates
@@ -72,8 +73,9 @@ class GuildApproveJoin015EService:
         self._guild_repository: Optional[GuildRepository] = None
 
     def _repository(self) -> GuildRepository:
-        if self._guild_repository is None:
-            self._guild_repository = GuildRepository(self.server._repo().db_path)
+        self._guild_repository = GuildRepository.for_character_repository(
+            self.server._repo(), self._guild_repository
+        )
         return self._guild_repository
 
     def _failure(
@@ -111,10 +113,25 @@ class GuildApproveJoin015EService:
                 approver_id,
             )
 
-        guild, reason = self._repository().approve_join_application(
-            approver_id,
-            parsed.applicant_character_id,
-        )
+        repository = self._repository()
+        database_errors = (sqlite3.Error,)
+        if repository.mysql_backend is not None:
+            from mysql_backend import MySQLWriteGateUnavailable
+            from pymysql import MySQLError
+
+            database_errors += (MySQLError, MySQLWriteGateUnavailable)
+        try:
+            guild, reason = repository.approve_join_application(
+                approver_id,
+                parsed.applicant_character_id,
+            )
+        except database_errors as exc:
+            # The repository rolls back before returning control to this route.
+            return self._failure(
+                "repository_write_failed:%s" % type(exc).__name__,
+                parsed.applicant_character_id,
+                approver_id,
+            )
         if guild is None:
             return self._failure(reason, parsed.applicant_character_id, approver_id)
         response = build_guild_approve_join_success_body(

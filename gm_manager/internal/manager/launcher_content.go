@@ -48,7 +48,7 @@ func (l *launcherService) sign(kind string, document any) (map[string]string, er
 func (l *launcherService) patches(ctx context.Context) (map[string]any, error) {
 	revision := 0
 	raw := "[]"
-	err := l.manager.store.db.QueryRowContext(ctx, "SELECT revision,manifest FROM gmkit_patch_current WHERE id=1").Scan(&revision, &raw)
+	err := l.accountsDatabase().QueryRowContext(ctx, "SELECT revision,manifest FROM gmkit_patch_current WHERE id=1").Scan(&revision, &raw)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
@@ -71,7 +71,7 @@ func (l *launcherService) meta(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	signed, err := l.sign("patches", patches)
+	signed, err := l.signedLauncherPatches(patches)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +95,7 @@ func (l *launcherService) patchBlob(ctx context.Context, digest string) (any, er
 		return nil, fail(400, "PATCH_REJECTED", "invalid patch digest")
 	}
 	// Manifest membership and bytes must come from the same database snapshot.
-	tx, err := l.manager.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := l.accountsDatabase().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -135,13 +135,17 @@ func (l *launcherService) patchBlob(ctx context.Context, digest string) (any, er
 
 type launcherPVF struct {
 	version, digest, key, url, clientURL string
+	launcherBinding                      string
 	enabled                              bool
 }
 
 func (l *launcherService) currentPVF(ctx context.Context) (*launcherPVF, error) {
 	v := new(launcherPVF)
 	var enabled int
-	err := l.manager.store.db.QueryRowContext(ctx, `SELECT r.pvf_version,r.file_sha256,r.key_set,r.download_url,r.client_download_url,r.enabled FROM gmkit_pvf_current c LEFT JOIN gmkit_pvf_releases r ON r.id=c.release_id WHERE c.slot=1`).Scan(&v.version, &v.digest, &v.key, &v.url, &v.clientURL, &enabled)
+	err := l.accountsDatabase().QueryRowContext(ctx, `SELECT r.pvf_version,r.file_sha256,r.key_set,r.download_url,r.client_download_url,r.enabled,
+          COALESCE(b.value,'') FROM gmkit_pvf_current c LEFT JOIN gmkit_pvf_releases r ON r.id=c.release_id
+          LEFT JOIN gmkit_config b ON b.section=? WHERE c.slot=1`, launcherUpdateSection).
+		Scan(&v.version, &v.digest, &v.key, &v.url, &v.clientURL, &enabled, &v.launcherBinding)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -159,7 +163,11 @@ func (l *launcherService) pvfLatest(ctx context.Context) (map[string]any, error)
 	if v == nil {
 		return map[string]any{"enabled": false, "data": nil}, nil
 	}
-	return map[string]any{"enabled": v.enabled, "data": map[string]any{"pvf_version": v.version, "file_sha256": v.digest, "download_url": v.url, "client_download_url": v.clientURL}}, nil
+	data := map[string]any{"pvf_version": v.version, "file_sha256": v.digest, "download_url": v.url, "client_download_url": v.clientURL}
+	if pin := v.currentLauncherSHA(); pin != "" {
+		data["launcher_sha256"] = pin
+	}
+	return map[string]any{"enabled": v.enabled, "data": data}, nil
 }
 func (l *launcherService) pvfKey(ctx context.Context, q url.Values) (any, error) {
 	values := q["file_sha256"]
@@ -178,8 +186,8 @@ func (l *launcherService) pvfKey(ctx context.Context, q url.Values) (any, error)
 	}
 	return map[string]any{"enabled": true, "data": map[string]any{"pvf_version": v.version, "file_sha256": v.digest, "key_set": v.key, "pvf_profile": "keyset96"}}, nil
 }
-func (l *launcherService) notices(ctx context.Context) (any, error) {
-	rows, err := l.manager.store.db.QueryContext(ctx, "SELECT id,title,COALESCE(body,''),date,sort_order FROM gmkit_notices WHERE enabled=1 ORDER BY sort_order,id DESC")
+func (l *launcherService) loadNoticeRows(ctx context.Context) (any, error) {
+	rows, err := l.accountsDatabase().QueryContext(ctx, "SELECT id,title,COALESCE(body,''),`date`,sort_order FROM gmkit_notices WHERE enabled=1 ORDER BY sort_order,id DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +204,11 @@ func (l *launcherService) notices(ctx context.Context) (any, error) {
 	return map[string]any{"notices": items}, rows.Err()
 }
 func (l *launcherService) characters(ctx context.Context, aid int) (any, error) {
-	rows, err := l.manager.store.db.QueryContext(ctx, "SELECT character_id,CAST(name AS BLOB),level FROM characters WHERE account_id=? AND delete_flag=0 ORDER BY character_id", aid)
+	query := "SELECT character_id,CAST(name AS BLOB),level FROM characters WHERE account_id=? AND delete_flag=0 ORDER BY character_id"
+	if l.mysqlCDK != nil {
+		query = "SELECT character_id,CAST(name AS BINARY),level FROM characters WHERE account_id=? AND delete_flag=0 ORDER BY character_id"
+	}
+	rows, err := l.cdkDatabase().QueryContext(ctx, query, aid)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +225,7 @@ func (l *launcherService) characters(ctx context.Context, aid int) (any, error) 
 	return map[string]any{"characters": items}, rows.Err()
 }
 func (l *launcherService) redemptionHistory(ctx context.Context, aid int) (any, error) {
-	rows, err := l.manager.store.db.QueryContext(ctx, `SELECT r.id,c.name,c.code,r.character_id,r.created_at FROM gmkit_redemptions r JOIN gmkit_cdks c ON c.id=r.cdk_id WHERE r.account_id=? ORDER BY r.id DESC LIMIT 100`, aid)
+	rows, err := l.cdkDatabase().QueryContext(ctx, `SELECT r.id,c.name,c.code,r.character_id,r.created_at FROM gmkit_redemptions r JOIN gmkit_cdks c ON c.id=r.cdk_id WHERE r.account_id=? ORDER BY r.id DESC LIMIT 100`, aid)
 	if err != nil {
 		return nil, err
 	}
@@ -230,37 +242,69 @@ func (l *launcherService) redemptionHistory(ctx context.Context, aid int) (any, 
 	return map[string]any{"redemptions": items}, rows.Err()
 }
 func (l *launcherService) announcements(ctx context.Context, r *http.Request) (any, error) {
+	since, err := announcementCursor(r)
+	if err != nil {
+		return nil, err
+	}
+	return l.announcementsAfter(ctx, since)
+}
+
+func announcementCursor(r *http.Request) (int64, error) {
 	since := int64(-1)
 	if v, ok := r.URL.Query()["since"]; ok {
 		var err error
 		if len(v) != 1 {
-			return nil, fail(400, "INVALID_REQUEST", "invalid cursor")
+			return 0, fail(400, "INVALID_REQUEST", "invalid cursor")
 		}
 		since, err = strconv.ParseInt(v[0], 10, 64)
 		if err != nil || since < -1 {
-			return nil, fail(400, "INVALID_REQUEST", "invalid cursor")
+			return 0, fail(400, "INVALID_REQUEST", "invalid cursor")
 		}
 	}
+	return since, nil
+}
+
+type launcherAnnouncement struct {
+	ID        int64  `json:"id"`
+	Content   string `json:"content"`
+	Color     string `json:"color"`
+	CreatedAt string `json:"created_at"`
+}
+
+type launcherAnnouncementUpdate struct {
+	Cursor       int64                 `json:"cursor"`
+	Announcement *launcherAnnouncement `json:"announcement"`
+}
+
+func (l *launcherService) announcementsAfter(ctx context.Context, since int64) (launcherAnnouncementUpdate, error) {
+	var db launcherQuerier = l.accountsDatabase()
+	if l.mysqlAccounts != nil {
+		tx, err := l.mysqlAccounts.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			return launcherAnnouncementUpdate{}, err
+		}
+		defer tx.Rollback()
+		db = tx
+	}
 	var head int64
-	if err := l.manager.store.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM gmkit_announcements").Scan(&head); err != nil {
-		return nil, err
+	if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM gmkit_announcements").Scan(&head); err != nil {
+		return launcherAnnouncementUpdate{}, err
 	}
 	if since == -1 {
-		return map[string]any{"cursor": head, "announcement": nil}, nil
+		return launcherAnnouncementUpdate{Cursor: head}, nil
 	}
-	var id int64
-	var content, color, created string
-	err := l.manager.store.db.QueryRowContext(ctx, "SELECT id,content,color,created_at FROM gmkit_announcements WHERE id>? AND expires_at>? ORDER BY id LIMIT 1", since, gameStamp()).Scan(&id, &content, &color, &created)
+	var announcement launcherAnnouncement
+	err := db.QueryRowContext(ctx, "SELECT id,content,color,created_at FROM gmkit_announcements WHERE id>? AND expires_at>? ORDER BY id LIMIT 1", since, gameStamp()).Scan(&announcement.ID, &announcement.Content, &announcement.Color, &announcement.CreatedAt)
 	if err == sql.ErrNoRows {
 		if since > head {
 			head = since
 		}
-		return map[string]any{"cursor": head, "announcement": nil}, nil
+		return launcherAnnouncementUpdate{Cursor: head}, nil
 	}
 	if err != nil {
-		return nil, err
+		return launcherAnnouncementUpdate{}, err
 	}
-	return map[string]any{"cursor": id, "announcement": map[string]any{"id": id, "content": content, "color": color, "created_at": created}}, nil
+	return launcherAnnouncementUpdate{Cursor: announcement.ID, Announcement: &announcement}, nil
 }
 func (l *launcherService) acknowledge(ctx context.Context, r *http.Request, aid int) (any, error) {
 	body, err := launcherBody(r, []string{"id"})
@@ -271,13 +315,20 @@ func (l *launcherService) acknowledge(ctx context.Context, r *http.Request, aid 
 	if err != nil {
 		return nil, err
 	}
-	err = l.manager.store.transaction(ctx, func(tx *sql.Tx) error {
+	err = l.accountTransaction(ctx, func(tx *sql.Tx) error {
 		var n int
 		if e := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM gmkit_announcements WHERE id=?", id).Scan(&n); e != nil {
 			return e
 		}
 		if n != 1 {
 			return fail(404, "NOT_FOUND", "announcement does not exist")
+		}
+		if l.mysqlAccounts != nil {
+			_, e := tx.ExecContext(ctx, "INSERT INTO gmkit_announcement_receipts(announcement_id,account_id,received_at) VALUES(?,?,?)", id, aid, gameStamp())
+			if mysqlDuplicateKey(e) {
+				return nil
+			}
+			return e
 		}
 		_, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO gmkit_announcement_receipts(announcement_id,account_id,received_at) VALUES(?,?,?)", id, aid, gameStamp())
 		return e

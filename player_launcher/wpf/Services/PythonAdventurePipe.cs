@@ -25,7 +25,10 @@ internal static class PythonAdventurePipe
     private const uint WeeklySign = 11;
     private const uint WeeklyMakeUp = 12;
     private const uint WeeklyClaim = 13;
+    private const uint NameDecorationStatus = 14;
+    private const int MaxNameDecorationRows = 128;
     private const int WeeklyStatusSize = 10;
+    private const int WeeklyPeriodSize = 2 * sizeof(long);
     private const int CollectionRowSize = 80;
     private const int ExpeditionAreaCount = 4;
     private const int ExpeditionRunSize = 48;
@@ -33,7 +36,7 @@ internal static class PythonAdventurePipe
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint processId);
 
-    internal static async Task RunAsync(string name, Process game, PythonSession session)
+    internal static async Task RunAsync(string name, Process game, PythonSession session, bool nameDecorationOnly = false)
     {
         using var api = PythonClientLauncher.CreateApi();
         using var lifetime = new CancellationTokenSource();
@@ -53,7 +56,7 @@ internal static class PythonAdventurePipe
                 {
                     using var io = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                     io.CancelAfter(TimeSpan.FromSeconds(15));
-                    await ProcessAsync(pipe, api, session, io.Token).ConfigureAwait(false);
+                    await ProcessAsync(pipe, api, session, nameDecorationOnly, io.Token).ConfigureAwait(false);
                 }
                 catch (IOException) { }
                 catch (OperationCanceledException) when (!lifetime.IsCancellationRequested) { }
@@ -67,7 +70,8 @@ internal static class PythonAdventurePipe
         }
     }
 
-    private static async Task ProcessAsync(NamedPipeServerStream pipe, PythonLauncherApi api, PythonSession session, CancellationToken cancellation)
+    private static async Task ProcessAsync(NamedPipeServerStream pipe, PythonLauncherApi api, PythonSession session,
+                                           bool nameDecorationOnly, CancellationToken cancellation)
     {
         var request = new byte[28];
         if (!await ReadRequestAsync(pipe, request, cancellation).ConfigureAwait(false))
@@ -76,7 +80,15 @@ internal static class PythonAdventurePipe
         uint Read(int index) => BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(index * 4, 4));
         var command = Read(1);
         var nonce = Read(2);
-        if (Read(0) != Magic || nonce == 0 || command < State || command > WeeklyClaim)
+        if (Read(0) != Magic || nonce == 0)
+            return;
+        if (nameDecorationOnly)
+        {
+            if (command == NameDecorationStatus && (Read(3) | Read(4) | Read(5) | Read(6)) == 0)
+                await WriteNameDecorationAsync(pipe, api, session, nonce, cancellation).ConfigureAwait(false);
+            return;
+        }
+        if (command < State || command > WeeklyClaim)
             return;
         var party = Array.Empty<uint>();
         if (command == ExpeditionStart)
@@ -118,7 +130,17 @@ internal static class PythonAdventurePipe
                 var status = response.GetProperty("attendance");
                 if (status.GetArrayLength() != WeeklyStatusSize)
                     throw new InvalidOperationException("签到状态长度无效");
-                weekly = status.EnumerateArray().Select(value => value.GetByte()).ToArray();
+                weekly = new byte[WeeklyStatusSize + WeeklyPeriodSize];
+                var offset = 0;
+                foreach (var value in status.EnumerateArray())
+                    weekly[offset++] = value.GetByte();
+                if (response.TryGetProperty("attendance_period", out var period)
+                    && period.ValueKind == System.Text.Json.JsonValueKind.Array && period.GetArrayLength() == 2
+                    && period[0].TryGetInt64(out var start) && period[1].TryGetInt64(out var end) && start > 0 && end > start)
+                {
+                    BinaryPrimitives.WriteInt64LittleEndian(weekly.AsSpan(WeeklyStatusSize), start);
+                    BinaryPrimitives.WriteInt64LittleEndian(weekly.AsSpan(WeeklyStatusSize + sizeof(long)), end);
+                }
                 Write(2, response.GetProperty("character_id").GetUInt32());
                 Write(3, response.GetProperty("connection_generation").GetUInt32());
                 Write(4, nonce);
@@ -178,6 +200,49 @@ internal static class PythonAdventurePipe
             await pipe.WriteAsync(expeditionState, cancellation).ConfigureAwait(false);
         if (weekly is not null)
             await pipe.WriteAsync(weekly, cancellation).ConfigureAwait(false);
+    }
+
+    private static async Task WriteNameDecorationAsync(Stream pipe, PythonLauncherApi api, PythonSession session,
+                                                       uint nonce, CancellationToken cancellation)
+    {
+        var header = new byte[20];
+        BinaryPrimitives.WriteUInt32LittleEndian(header, Magic);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), nonce);
+        byte[]? payload = null;
+        try
+        {
+            var response = await api.AdventureOperationAsync(
+                session, new { action = "name_decoration", request_id = nonce }, cancellation).ConfigureAwait(false);
+            var decorations = response.GetProperty("decorations");
+            var count = decorations.GetArrayLength();
+            var characterId = response.GetProperty("character_id").GetUInt32();
+            var serverTime = response.GetProperty("server_time").GetUInt64();
+            if (count > MaxNameDecorationRows || characterId == 0 || serverTime == 0)
+                throw new InvalidOperationException("名称装饰状态无效");
+
+            const int rowSize = 16;
+            var buffer = new byte[sizeof(ulong) + count * rowSize];
+            BinaryPrimitives.WriteUInt64LittleEndian(buffer, serverTime);
+            var offset = sizeof(ulong);
+            foreach (var row in decorations.EnumerateArray())
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(offset), row.GetProperty("character_id").GetUInt32());
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(offset + 4), row.GetProperty("item_id").GetUInt32());
+                BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(offset + 8), row.GetProperty("expires_at").GetUInt64());
+                offset += rowSize;
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12), characterId);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(16), (uint)count);
+            payload = buffer;
+        }
+        catch (Exception error) when (error is InvalidOperationException or HttpRequestException
+                                      or KeyNotFoundException or System.Text.Json.JsonException or FormatException)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4), 1);
+        }
+        await pipe.WriteAsync(header, cancellation).ConfigureAwait(false);
+        if (payload is not null)
+            await pipe.WriteAsync(payload, cancellation).ConfigureAwait(false);
     }
 
     private static async Task<bool> ReadRequestAsync(Stream pipe, byte[] buffer, CancellationToken cancellation)

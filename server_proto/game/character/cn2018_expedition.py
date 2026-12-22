@@ -96,9 +96,12 @@ class CN2018Expedition:
                 "DELETE FROM account_cn2018_collection WHERE account_id=? AND character_id=?",
                 (account_id, character_id),
             )
+            conflict = ("AS incoming ON DUPLICATE KEY UPDATE character_id=incoming.character_id"
+                        if getattr(conn, "dialect", None) == "mysql" else
+                        "ON CONFLICT (account_id,job,branch) DO UPDATE SET character_id=excluded.character_id")
             conn.execute(
                 "INSERT INTO account_cn2018_collection (account_id,job,branch,character_id) VALUES (?,?,?,?) "
-                "ON CONFLICT (account_id,job,branch) DO UPDATE SET character_id=excluded.character_id",
+                + conflict,
                 (account_id, member.job, member.branch, character_id),
             )
             return member
@@ -210,7 +213,10 @@ class CN2018Expedition:
 
     @staticmethod
     def _run(conn, row, now: int) -> dict:
-        result = dict(row)
+        result = {field: row[field] for field in (
+            "run_id", "account_id", "request_id", "area_id", "start_unix", "finish_unix", "rotation_key",
+            "required_attributes", "matched_count", "glory_reward", "glory_credited", "status",
+        )}
         status = result["status"]
         if status == "active" and now >= result["finish_unix"]:
             result["status"] = "ready"
@@ -326,9 +332,12 @@ class CN2018Expedition:
                 period = self._period(now)
                 balance = self._balance(conn, account_id, period)
                 credit = min(run["glory_reward"], max(0, self.index.glory_cap - balance))
+                conflict = ("AS incoming ON DUPLICATE KEY UPDATE period_yyyymm=incoming.period_yyyymm,balance=incoming.balance"
+                            if getattr(conn, "dialect", None) == "mysql" else
+                            "ON CONFLICT (account_id) DO UPDATE SET period_yyyymm=excluded.period_yyyymm,balance=excluded.balance")
                 conn.execute(
                     "INSERT INTO account_cn2018_glory (account_id,period_yyyymm,balance) VALUES (?,?,?) "
-                    "ON CONFLICT (account_id) DO UPDATE SET period_yyyymm=excluded.period_yyyymm,balance=excluded.balance",
+                    + conflict,
                     (account_id, period, balance + credit),
                 )
                 record_game_actions(

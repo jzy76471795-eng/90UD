@@ -43,6 +43,10 @@ LEVEL_TITLE_MILESTONES: tuple[LevelTitleMilestone, ...] = (
 _title_grant = load_chain("helper-titlebook_grant.py")
 
 
+class _MilestoneFlagRejected(Exception):
+    """Roll back the title when its acquisition flag cannot be written."""
+
+
 def has_crossed_level_title_threshold(previous_level: int, current_level: int) -> bool:
     """Return whether this level transition can unlock either fixed milestone."""
     old = max(1, int(previous_level or 1))
@@ -155,29 +159,38 @@ def claim_level_title_rewards(
             )
             continue
 
-        granted_rows, grant_note = _title_grant.grant_title_rewards(
-            repo,
-            character_id=cid,
-            quest_id=milestone.quest_id,
-            title_item_ids=(milestone.item_id,),
-        )
-        matched_rows = [
-            dict(row)
-            for row in granted_rows
-            if int(row.get("item_id", 0) or 0) == milestone.item_id
-        ]
-        if not matched_rows:
+        try:
+            with repo.inventory_transaction_scope():
+                granted_rows, grant_note = _title_grant.grant_title_rewards(
+                    repo,
+                    character_id=cid,
+                    quest_id=milestone.quest_id,
+                    title_item_ids=(milestone.item_id,),
+                )
+                matched_rows = [
+                    dict(row)
+                    for row in granted_rows
+                    if int(row.get("item_id", 0) or 0) == milestone.item_id
+                ]
+                if not matched_rows:
+                    notes.append(
+                        "lv%s:item%s:grant_empty:%s"
+                        % (milestone.threshold_level, milestone.item_id, grant_note)
+                    )
+                    continue
+                quest_ok, quest_note = repo.mark_quest_finished(
+                    cid,
+                    milestone.quest_id,
+                    flag_value=1,
+                )
+                if not quest_ok:
+                    raise _MilestoneFlagRejected(quest_note)
+        except _MilestoneFlagRejected as exc:
             notes.append(
-                "lv%s:item%s:grant_empty:%s"
-                % (milestone.threshold_level, milestone.item_id, grant_note)
+                "lv%s:item%s:mark_fail:%s" % (milestone.threshold_level, milestone.item_id, exc)
             )
             continue
 
-        quest_ok, quest_note = repo.mark_quest_finished(
-            cid,
-            milestone.quest_id,
-            flag_value=1,
-        )
         for row in matched_rows:
             grants.append(
                 LevelTitleGrant(
@@ -198,7 +211,7 @@ def claim_level_title_rewards(
                 milestone.threshold_level,
                 milestone.item_id,
                 milestone.quest_id,
-                quest_note if quest_ok else "mark_fail:" + quest_note,
+                quest_note,
             )
         )
 

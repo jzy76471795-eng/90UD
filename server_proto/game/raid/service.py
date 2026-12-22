@@ -19,7 +19,7 @@ from .battle_projection import parse_group_request, parse_waiting_request
 from .runtime import Raid, RaidError, Member, PREPARATION_GROUP_MAX
 from .native_lobby import NativeLobby
 from .native_join import NativeJoin
-from .native_party import NativeParty
+from .native_party import NativeParty, NativePublicationPending
 
 
 @dataclass
@@ -43,6 +43,7 @@ class DisconnectedMember:
     account_id: int
     channel_id: int
     expires_at: float
+    squad: object = None
 
 
 class RaidService:
@@ -59,6 +60,7 @@ class RaidService:
         self._inventory_refresh_owners = {}
         self._inventory_refresh_batches = {}
         self._disconnected = {}
+        self._raid_events = deque(maxlen=128)
         self._lobby_projections = {}
         self._lobby_pending = {}
         self._recovery_notices = {}
@@ -92,7 +94,8 @@ class RaidService:
         self._disconnected[cid] = DisconnectedMember(session, entry, cid, account,
                                                     {0: 23, 1: 32}[entry.raid_type], self._recovery_clock() + seconds)
         name = self._recovery_name(entry, cid)
-        self._queue_recovery_notice(entry, '%s已掉线，攻坚队席位保留%d分钟，期间重进原团本频道可自动归队。' % (name, seconds // 60))
+        duration = ('%d分钟' % (seconds // 60)) if seconds % 60 == 0 else ('%d秒' % seconds)
+        self._queue_recovery_notice(entry, '%s已掉线，攻坚队席位保留%s。期间用原角色重进原团本频道可返回攻坚队大厅。' % (name, duration))
         return True
 
     def expire_disconnected(self):
@@ -121,12 +124,14 @@ class RaidService:
                     member = lease.entry.domain.member(cid)
                     if member.account_id != str(lease.account_id):
                         continue
-                    self.exit_refunds.depart(lease.entry, cid)
                     lease.entry.domain.leave(cid)
                 except RaidError:
                     # Preserve the lease so a transient cleanup failure retries.
                     continue
                 self._disconnected.pop(cid, None)
+                self.exit_refunds.depart(lease.entry, cid)
+                from .local_bindings import _raid_event
+                _raid_event(self, 'event=lease_expiry result=removed')
                 notice = '%s重连等待已超时，已移出攻坚队。' % self._recovery_name(lease.entry, cid)
                 for key, frozen in tuple(self._raid_sessions.items()):
                     if frozen[1] is lease.entry and frozen[2] == cid:
@@ -233,6 +238,39 @@ class RaidService:
                     except RaidError:reason = 'character_change'
                 if reason is not None:detach_session(self, session, reason)
 
+    def _require_recovery_window(self, lease):
+        # A failed cleanup retains the row solely for retry. It never extends
+        # admission. Recheck after packet construction before committing.
+        now = self._recovery_clock()
+        if (self._disconnected.get(lease.character_id) is not lease
+                or not now < lease.expires_at):
+            from .local_bindings import _raid_event
+            _raid_event(self, 'event=rebind result=window_closed')
+            raise RaidError('disconnected raid recovery window closed')
+        return now
+
+    def _recheck_recovery_owner(self, session, lease, member, battle_stamp, epoch):
+        # Packet encoding may yield to a channel switch or an independent
+        # domain transition. Revalidate the same seat, never load a new record
+        # or resurrect the old room from a lobby claim.
+        cid=lease.character_id
+        entry=lease.entry
+        battle=entry.domain.battle
+        if (getattr(session,'selected_character_id',None)!=cid
+                or getattr(session,'account_id',None)!=lease.account_id
+                or getattr(session,'selected_channel_id',None)!=lease.channel_id
+                or getattr(session,'_raid_selected_epoch',None) is not epoch
+                or getattr(session,'in_dungeon_run',False) or getattr(session,'in_dungeon_select',False)
+                or id(session) in self._raid_sessions or self.current(cid) is not entry
+                or battle is None or battle.status=='timed_out'
+                or (battle.instance_id,getattr(battle,'phase',None),battle.status)!=battle_stamp
+                or entry.domain._admitted.get(cid) is not member
+                or member.account_id!=str(lease.account_id) or entry.domain.member(cid) is not member
+                or any(row[1] is entry and row[2]==cid for row in self._raid_sessions.values())):
+            from .local_bindings import _raid_event
+            _raid_event(self, 'event=rebind result=owner_or_battle_changed')
+            raise RaidError('raid rebind ownership or battle changed')
+
     def reconnect_session(self, session):
         """Trusted authenticated selected-session rebind to the raid lobby.
 
@@ -249,9 +287,15 @@ class RaidService:
                     or getattr(session, 'in_dungeon_run', False)
                     or id(session) in self._raid_sessions or self.current(cid) is not lease.entry):
                 raise RaidError('no owned unexpired disconnected raid membership for this replacement session')
+            self._require_recovery_window(lease)
             entry = lease.entry
-            if entry.domain.member(cid) != entry.domain._admitted.get(cid):
+            admitted = entry.domain._admitted.get(cid)
+            battle = entry.domain.battle
+            if admitted is None or battle is None:
                 raise RaidError('disconnected member differs from the frozen admission')
+            battle_stamp = (battle.instance_id, getattr(battle, "phase", None), battle.status)
+            incoming_epoch = getattr(session,'_raid_selected_epoch',None)
+            self._recheck_recovery_owner(session, lease, admitted, battle_stamp, incoming_epoch)
             selected_epoch = self.native_lobby.rebind_epoch(session)
             if selected_epoch is None:
                 selected_epoch = object()
@@ -263,6 +307,8 @@ class RaidService:
                                               metadata=self.metadata(projected), members=roster)
             packets = [self._packet(0, N_RAID_MODIFY, notification)]
             # Encoding must succeed before the lease or live-session registry changes.
+            self._recheck_recovery_owner(session, lease, admitted, battle_stamp, incoming_epoch)
+            self._require_recovery_window(lease)
             session._raid_selected_epoch = selected_epoch
             session.raid_id = entry.domain.raid_key
             entry.records[cid] = record
@@ -273,6 +319,8 @@ class RaidService:
                 ordinary.reconnect_solo(session, entry, cid, account, selected_epoch)
             self._disconnected.pop(cid, None)
             self._queue_recovery_notice(entry, '%s已重连并返回攻坚队。' % self._recovery_name(entry, cid))
+            from .local_bindings import _raid_event
+            _raid_event(self, 'event=rebind result=lobby_restored')
             return packets, 'authenticated disconnected raid member rebound to lobby without another admission debit'
 
     def current(self, character_id):
@@ -366,10 +414,20 @@ class RaidService:
 
     def inventory_refresh_for(self, session):
         with self._lock:
+            cid = getattr(session, 'selected_character_id', None)
+            aid = getattr(session, 'account_id', None)
+            if type(cid) is not int or type(aid) is not int or not 1 <= cid <= 65534 or aid <= 0:
+                self.forget_inventory_refresh(session)
+                return None
+            epoch = getattr(session, '_raid_selected_epoch', None)
+            key = (id(session), epoch)
+            # Idle Game polls have nothing to deliver. Authenticate with the
+            # repository only when an owner intent or frozen batch exists.
+            if key not in self._inventory_refresh and (cid, aid) not in self._inventory_refresh_owners:
+                return None
             try:cid,aid,_record=self._selected_actor(session)
             except RaidError:
                 self.forget_inventory_refresh(session);return None
-            epoch=getattr(session,'_raid_selected_epoch',None)
             if epoch is None:session._raid_selected_epoch=epoch=object()
             key=(id(session),epoch)
             pending=self._inventory_refresh.get(key)
@@ -402,17 +460,17 @@ class RaidService:
     def inventory_refresh_packet_sent(self, session, packet):
         """Acknowledge only exact packet objects from the frozen audience."""
         with self._lock:
-            if self.inventory_refresh_for(session) is None:
-                return
             key = (id(session), getattr(session, '_raid_selected_epoch', None))
             delivery = self._inventory_refresh_batches.get(key)
             if delivery is None:
                 return
             intent, packets, sent = delivery
-            for index, value in enumerate(packets):
-                if value is packet and index not in sent:
-                    sent.add(index)
-                    break
+            match = next((index for index, value in enumerate(packets)
+                          if value is packet and index not in sent), None)
+            if (match is None or self.inventory_refresh_for(session) is None
+                    or self._inventory_refresh_batches.get(key) is not delivery):
+                return
+            sent.add(match)
             if len(sent) == len(packets):
                 self._inventory_refresh_batches.pop(key, None)
                 # A newer merged intent still needs its own inventory snapshot.
@@ -501,14 +559,14 @@ class RaidService:
                 getattr(session, '_raid_selected_epoch', None), getattr(session, 'town_scene_generation', 0),
                 entry.domain.raid_key if entry is not None else None)
 
-    def view_packet(self, session, name, owner, opcode, body, *, force=False):
+    def view_packet(self, session, name, owner, opcode, body, *, force=False, flag=0):
         views = getattr(session, '_raid_view_delivery', None)
         if views is None:
             views = session._raid_view_delivery = {}
         last = views.get(name)
         if not force and last and last[:2] == (owner, body):
             return last[2]
-        packet = self._packet(0, opcode, body)
+        packet = self._packet(flag, opcode, body)
         views[name] = (owner, body, packet)
         return packet
 
@@ -538,12 +596,14 @@ class RaidService:
             entry = self.current(getattr(session, 'selected_character_id', None))
             if family is None or getattr(session, 'in_dungeon_run', False):
                 session._raid_public_search = None
+                session._raid_public_details = None
                 return []
             packets = self.waiting_packets(session) if getattr(session, '_raid_waiting_view', None) else []
             if search:
                 owner = self.view_owner(session)
                 if owner != search[0] or entry is not None:
                     session._raid_public_search = None
+                    session._raid_public_details = None
                 elif monotonic() >= getattr(session, '_raid_next_public_poll', 0):
                     self._actor(session)
                     page = self.search_page(family, search[1])
@@ -551,6 +611,18 @@ class RaidService:
                     session._raid_next_public_poll = monotonic() + 1.0
                     if packet is not None:
                         packets.append(packet)
+                    details = getattr(session, '_raid_public_details', None)
+                    if details is not None:
+                        raid_id, action = details
+                        viewed = self.raids.get(raid_id)
+                        if viewed is None or viewed.raid_type != family:
+                            session._raid_public_details = None
+                        else:
+                            snapshot = self.raid_info_body(action, viewed)
+                            packet = self.view_packet(session, 'public_details', owner,
+                                                      C_RAID_INFO, snapshot, flag=1)
+                            if packet is not None:
+                                packets.append(packet)
             if (entry is not None and entry.raid_type == family and self.battle_adapter is not None
                     and entry.domain.battle is None and session.account_id == self.server.account_id):
                 self.require_session(entry, session, session.selected_character_id, session.account_id)
@@ -654,7 +726,8 @@ class RaidService:
             # disconnect start, not a duration. Domain membership keeps its
             # real character ID, account and group for authenticated recovery.
             started = max(0, int(lease.expires_at - seconds))
-            value = replace(value, member_id=0, field30=started)
+            # A singleton may bypass the ordinary-party display projection.
+            value = replace(value, member_id=0, field2d=0, field30=started)
         # Native 0119E570 reads tail u8 into member+38. 01468200
         # renders that member+38 against the real phase minimum (string7AFA).
         return replace(value, field38=min(255, max(0, int(clears))))
@@ -669,9 +742,21 @@ class RaidService:
     def members(self, entry):
         return tuple(self._member(entry, member) for member in entry.domain.members)
 
+    def raid_info_body(self, action, entry):
+        metadata = self.metadata(entry) if action in (0, 2) else None
+        members = self.members(entry) if action in (1, 2) else None
+        return b'\x01' + raid_info_success_payload(action, entry.domain.raid_key, metadata=metadata, members=members)
+
     def _start_roster(self, entry):
         return tuple((m, tuple(row[4] for row in self._raid_sessions.values()
                                if row[1] is entry and row[2] == m.character_id)) for m in entry.domain.members)
+
+    def _wait_for_start_publication(self, entry, session, cause):
+        from time import monotonic
+        if getattr(session, '_raid_start_wait', None) is None:
+            session._raid_start_wait = (entry, session._raid_selected_epoch,
+                self._start_roster(entry), monotonic() + 10)
+        return [], 'raid start waiting for current preparation: ' + str(cause)
 
     def retry_start(self, session):
         from time import monotonic
@@ -710,6 +795,7 @@ class RaidService:
                 if expected is None or getattr(session, 'in_dungeon_run', False):
                     raise RaidError('raid search requires the selected raid channel and town')
                 request = parse_search_request(body)
+                session._raid_public_details = None
                 if request.action == 1:
                     session._raid_public_search = None
                     return self.waiting_packets(session, query=True), 'raid waiting list from current channel'
@@ -805,10 +891,18 @@ class RaidService:
                 entry = self.raids.get(raid_id)
                 if entry is None or entry.raid_type != expected:
                     raise RaidError('requested raid is unavailable')
-                metadata = self.metadata(entry) if action in (0, 2) else None
-                members = self.members(entry) if action in (1, 2) else None
-                extra = raid_info_success_payload(action, raid_id, metadata=metadata, members=members)
-                return [self._packet(1, opcode, b'\x01' + extra)], 'raid info from server-owned directory'
+                snapshot = self.raid_info_body(action, entry)
+                owner = self.view_owner(session)
+                search = getattr(session, '_raid_public_search', None)
+                if action in (1, 2) and search and search[0] == owner and self.current(cid) is None:
+                    # The native RAID_INFO reader refreshes the details window
+                    # only when the response raid ID matches the displayed raid.
+                    session._raid_public_details = (raid_id, action)
+                    packet = self.view_packet(session, 'public_details', owner, opcode, snapshot,
+                                              force=True, flag=1)
+                else:
+                    packet = self._packet(1, opcode, snapshot)
+                return [packet], 'raid info from server-owned directory'
             entry = self.current(cid)
             if entry is None:
                 raise RaidError('actor has no current raid')
@@ -891,9 +985,9 @@ class RaidService:
                     packets[:0] = ordinary.leave_packets(session)
                 elif hasattr(self, 'native_solo_party'):
                     packets[:0] = self.native_solo_party.leave_packets(session)
+                entry.domain.leave(cid)
                 if self.battle_adapter is not None:
                     self.exit_refunds.depart(entry, cid)
-                entry.domain.leave(cid)
                 recovery=getattr(self.battle_adapter,'settlement_recovery',None)
                 if recovery is not None:recovery.departed(entry,cid)
                 self._membership.pop(cid)
@@ -909,6 +1003,8 @@ class RaidService:
                 # Leaving a raid does not change the authenticated selected
                 # town actor. Invalidate raid approvals, retain its real body.
                 self.native_join.forget_session(session)
+                from .local_bindings import _raid_event
+                _raid_event(self, 'event=raid_leave cause=request result=removed')
                 return packets, 'raid membership left'
             if opcode in (C_START_RAID, C_RAID_ENTRY_COST_INFO, C_SELECT_RAID_REWARD_CARD) and self.battle_adapter is None:
                 from .local_bindings import local_raid_hooks
@@ -922,20 +1018,18 @@ class RaidService:
                     parse_start_request(body)
                     if cid != entry.domain.leader_id:
                         raise RaidError('current leader required to prepare native raid peers')
-                    self.native_join.require_prepared_peers(entry)
                     try:
+                        self.native_join.require_prepared_peers(entry)
                         self.native_party.require_prepared(entry)
+                    except NativePublicationPending as exc:
+                        return self._wait_for_start_publication(entry, session, exc)
                     except RaidError as exc:
                         ordinary = getattr(self, 'ordinary_party', None)
                         failure = getattr(ordinary, '_preparation_failure', None)
                         if failure is not None and failure[0] is entry:
                             cause = failure[2]
                             if cause == 'current bilateral native relay proof unavailable':
-                                from time import monotonic
-                                if getattr(session, '_raid_start_wait', None) is None:
-                                    session._raid_start_wait = (entry, session._raid_selected_epoch,
-                                        self._start_roster(entry), monotonic() + 10)
-                                return [], 'raid start waiting for current bilateral preparation'
+                                return self._wait_for_start_publication(entry, session, cause)
                             if 'native character mismatch' in cause:
                                 import re
                                 match = re.search(r'cid=(\d+)', cause)

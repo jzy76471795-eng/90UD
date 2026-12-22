@@ -157,6 +157,7 @@ def ensure_dark_knight_combo_skill_pages(
     skills: Sequence[Any],
     *,
     force_reset: bool = False,
+    only_page: int | None = None,
 ) -> tuple[int, str]:
     """Seed or narrowly repair persisted combo pages for one Dark Knight."""
     cid = int(character_id or 0)
@@ -177,6 +178,8 @@ def ensure_dark_knight_combo_skill_pages(
     changed = 0
     actions = []
     for page_index, default_body in enumerate(defaults):
+        if only_page is not None and page_index != only_page:
+            continue
         row = rows_by_page.get(page_index)
         target_body = default_body
         action = "seed"

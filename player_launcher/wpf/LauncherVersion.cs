@@ -39,7 +39,7 @@ namespace DNFLogin
         /// 当前登录器版本号。与运维工具 launcher_version.go 的 builtinLauncherVersion 逐字符一致。
         /// 例："1.5.5"（不带 v 前缀）。
         /// </summary>
-        public const string Current = "1.5.8";
+        public const string Current = "1.5.40";
 
         /// <summary>
         /// 「设置 → 关于」页显示的完整版本文案。

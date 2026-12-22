@@ -18,6 +18,11 @@ from game.character.payloads import (
     build_item_list_mode0,
     build_pet_item_list_mode0,
 )
+from game.character.random_title_enchant import (
+    RANDOM_TITLE_BEAD_IDS,
+    read_random_title_rule,
+    resolve_random_title_enchant,
+)
 from game.quest.quest_session import resolve_selected_character_detail
 
 
@@ -252,13 +257,9 @@ class EnchantByBead0110Service:
             )
         bead_item_id = int(bead.get("item_template_id") or 0) & 0xFFFFFFFF
         bead_metadata = resolve_item_metadata(bead_item_id)
-        if (
-            not bead_metadata.is_stackable
-            or not str(bead_metadata.stackable_type or "")
-            .strip()
-            .lower()
-            .startswith("[enchant waste]")
-        ):
+        bead_type = str(bead_metadata.stackable_type or "").strip().lower()
+        random_title = bead_item_id in RANDOM_TITLE_BEAD_IDS and bead_type.startswith("[auto enchant]")
+        if not bead_metadata.is_stackable or not (random_title or bead_type.startswith("[enchant waste]")):
             return self._error(
                 ERROR_INVALID_BEAD,
                 base + "; reject=bead_pvf item=%d" % bead_item_id,
@@ -291,31 +292,36 @@ class EnchantByBead0110Service:
                 base + "; reject=pet_target_not_creature",
             )
 
-        upgrade_count = parse_enchant_upgrade_count(bead.get("extra_json"))
-        try:
-            resolution, reject_reason = resolve_enchant_by_bead(
-                bead_item_id,
-                target_item_id,
-                upgrade_count,
-                target_metadata=target_metadata,
-            )
-        except RuntimeError as exc:
-            return self._error(
-                ERROR_UNSUPPORTED,
-                base + "; reject=index_unavailable:%s" % exc,
-            )
-        if resolution is None:
-            error_code = (
-                ERROR_INVALID_BEAD
-                if reject_reason.startswith("bead_")
-                else ERROR_UNSUPPORTED
-                if reject_reason.startswith("upgrade_")
-                else ERROR_INVALID_TARGET
-            )
-            return self._error(
-                error_code,
-                base + "; reject=" + reject_reason,
-            )
+        random_result = None
+        if random_title:
+            if not target_metadata.equipment_type.startswith("[title") or int(target.get("seal_flag") or 0):
+                return self._error(ERROR_INVALID_TARGET, base + "; reject=target_title")
+            try:
+                rule = read_random_title_rule(bead_metadata)
+                if rule is None:
+                    return self._error(ERROR_INVALID_BEAD, base + "; reject=bead_random_title_pvf")
+                selected = resolve_random_title_enchant(rule, target_item_id)
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                return self._error(ERROR_UNSUPPORTED, base + "; reject=random_title_projection:%s" % exc)
+            if selected is None:
+                return self._error(ERROR_INVALID_TARGET, base + "; reject=target_title_not_allowed")
+            random_result = selected
+            card_id, upgrade_count = 0, 0
+        else:
+            try:
+                resolution, reject_reason = resolve_enchant_by_bead(
+                    bead_item_id, target_item_id, parse_enchant_upgrade_count(bead.get("extra_json")),
+                    target_metadata=target_metadata,
+                )
+            except RuntimeError as exc:
+                return self._error(ERROR_UNSUPPORTED, base + "; reject=index_unavailable:%s" % exc)
+            if resolution is None:
+                error_code = (
+                    ERROR_INVALID_BEAD if reject_reason.startswith("bead_")
+                    else ERROR_UNSUPPORTED if reject_reason.startswith("upgrade_") else ERROR_INVALID_TARGET
+                )
+                return self._error(error_code, base + "; reject=" + reject_reason)
+            card_id, upgrade_count = resolution.card_item_id, resolution.upgrade_count
 
         ok, db_note, detail = apply_enchant_by_bead(
             repo,
@@ -328,8 +334,11 @@ class EnchantByBead0110Service:
             target_slot=request.target_slot,
             expected_target_item_id=target_item_id,
             expected_target_extra_json=target.get("extra_json"),
-            card_item_id=resolution.card_item_id,
-            upgrade_count=resolution.upgrade_count,
+            card_item_id=card_id,
+            upgrade_count=upgrade_count,
+            random_title=random_result,
+            expected_bead_uid=(int(bead.get("item_uid") or 0) or None) if random_title else None,
+            expected_target_uid=(int(target.get("item_uid") or 0) or None) if random_title else None,
         )
         if not ok:
             return self._error(
@@ -365,8 +374,8 @@ class EnchantByBead0110Service:
                 target_item_id,
                 int(detail.get("old_card_item_id") or 0),
                 int(detail.get("old_upgrade_count") or 0),
-                resolution.card_item_id,
-                resolution.upgrade_count,
+                card_id,
+                upgrade_count,
                 bead_item_id,
                 int(detail.get("bead_remaining") or 0),
                 " ".join(refresh_notes),

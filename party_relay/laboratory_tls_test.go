@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-func laboratoryTLS() (tls.Certificate, *x509.CertPool, error) {
+func laboratoryTLS(approved ...net.IP) (tls.Certificate, *x509.CertPool, error) {
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {
 		return tls.Certificate{}, nil, e
@@ -28,6 +28,7 @@ func laboratoryTLS() (tls.Certificate, *x509.CertPool, error) {
 		return tls.Certificate{}, nil, e
 	}
 	template := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "90US loopback laboratory only"}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, DNSNames: []string{"localhost"}}
+	template.IPAddresses = append(template.IPAddresses, approved...)
 	der, e := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if e != nil {
 		return tls.Certificate{}, nil, e

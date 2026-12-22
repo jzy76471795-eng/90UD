@@ -75,7 +75,7 @@ func (s *Service) nativeCoupon(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fail(403, "CHARACTER_FORBIDDEN", "character does not belong to account"), "")
 		return
 	}
-	l := &launcherService{manager: s}
+	l := &launcherService{manager: s, mysqlCDK: s.mysqlGMAccounts}
 	rid := nativeCouponRequestID(body.AccountID, body.CharacterID, code)
 	digest, err := launcherCDKDigest(code, body.CharacterID, body.AccountID)
 	if err != nil {
@@ -148,7 +148,7 @@ func (s *Service) nativeCouponAttempt(ctx context.Context, aid int, code string)
 	day := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02")
 	h := sha256.Sum256([]byte(code))
 	key := hex.EncodeToString(h[:])
-	return s.store.transaction(ctx, func(tx *sql.Tx) error {
+	return s.gameDataTransaction(ctx, func(tx *sql.Tx) error {
 		var count int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM manager_native_coupon_attempts WHERE day=? AND account_id=? AND code_hash=?", day, aid, key).Scan(&count); err != nil {
 			return err

@@ -1,7 +1,9 @@
 """Atomic native character renaming; a failed submission never consumes a card."""
 from __future__ import annotations
 import os,sqlite3,struct,time
+from contextlib import closing
 from pathlib import Path
+from database_backend import open_player_database
 from game.character.character_db import CHARACTER_NAME_MAX_BYTES, is_valid_character_name, is_valid_new_character_name
 
 DAY=86400
@@ -28,18 +30,34 @@ SCHEMA=(
 
 class Reject(Exception):pass
 def ensure_schema(conn):
+ if getattr(conn, "dialect", None) == "mysql":
+  return
  for sql in SCHEMA:conn.execute(sql)
 
-def pending_ids(db_path=None):
+def _database_errors(repo):
+ if getattr(repo, "mysql_backend", None) is not None:
+  from pymysql import MySQLError
+
+  return (Reject, MySQLError)
+ return (Reject, sqlite3.IntegrityError)
+
+_PENDING_IDS_SQL = '''SELECT p.character_id FROM character_rename_pending p
+ JOIN characters c ON c.character_id=p.character_id AND c.account_id=p.account_id AND c.delete_flag=0
+ JOIN character_items i ON i.item_uid=p.item_uid AND i.item_template_id=p.item_id
+ AND i.owner_scope='character' AND i.owner_id=p.character_id AND i.character_id=p.character_id
+ AND i.list_type=0 AND i.stack_count>0'''
+
+
+def pending_ids(db_path=None, *, mysql_backend=None):
+ if mysql_backend is not None:
+  from mysql_dbapi import statement_scope
+  with statement_scope(mysql_backend.session()) as conn:
+   return frozenset(int(r[0]) for r in conn.execute(_PENDING_IDS_SQL))
  value=str(db_path or os.environ.get('USDOF_SQLITE_DB',''))
  if not value or not Path(value).is_file():return frozenset()
  try:
-  with sqlite3.connect(Path(value).resolve().as_uri()+'?mode=ro',uri=True) as conn:
-   return frozenset(int(r[0]) for r in conn.execute('''SELECT p.character_id FROM character_rename_pending p
-    JOIN characters c ON c.character_id=p.character_id AND c.account_id=p.account_id AND c.delete_flag=0
-    JOIN character_items i ON i.item_uid=p.item_uid AND i.item_template_id=p.item_id
-    AND i.owner_scope='character' AND i.owner_id=p.character_id AND i.character_id=p.character_id
-    AND i.list_type=0 AND i.stack_count>0'''))
+  with closing(open_player_database(Path(value).resolve().as_uri()+'?mode=ro',uri=True)) as conn:
+   return frozenset(int(r[0]) for r in conn.execute(_PENDING_IDS_SQL))
  except sqlite3.OperationalError as error:
   if 'no such table' in str(error):return frozenset()
   raise
@@ -91,19 +109,23 @@ def activate(repo,account_id,character_id,slot,*,metadata_resolver,now=None):
    if meta.item_id==CN_CARD:
     prior=conn.execute('SELECT MAX(renamed_at) FROM character_rename_audit WHERE character_id=?',(character_id,)).fetchone()[0]
     if prior is not None and now-int(prior)<90*DAY:raise Reject('rename_cooldown_90_days')
-   conn.execute('INSERT INTO character_rename_pending VALUES(?,?,?,?,?,?)',(character_id,account_id,int(row['item_uid']),meta.item_id,slot,now))
+   conn.execute(
+    "INSERT INTO character_rename_pending (character_id,account_id,item_uid,item_id,source_slot,created_at) "
+    "VALUES (?,?,?,?,?,?)", (character_id, account_id, int(row["item_uid"]), meta.item_id, slot, now),
+   )
    return True,'rename_pending',dict(character_id=character_id,item_uid=int(row['item_uid']),item_id=meta.item_id,replay=False)
- except (Reject,sqlite3.IntegrityError) as error:return False,str(error),{}
+ except _database_errors(repo) as error:return False,str(error),{}
 
 def complete(repo,account_id,parsed,*,metadata_resolver,now=None):
  now=int(time.time()) if now is None else int(now)
  if account_id<=0 or parsed is None or not is_valid_new_character_name(parsed['new_name']):return False,'invalid_request',{}
- records=repo.list_by_account(account_id)
- record=records[parsed['slot']] if 0<=parsed['slot']<len(records) else None
- if record is None:return False,'character_account_mismatch',{}
  try:
   with repo.inventory_transaction_scope() as conn:
    ensure_schema(conn)
+   records = repo.list_by_account(account_id, maintain_inventory=False)
+   record = records[parsed["slot"]] if 0 <= parsed["slot"] < len(records) else None
+   if record is None:
+    raise Reject("character_account_mismatch")
    char=conn.execute('SELECT * FROM characters WHERE account_id=? AND character_id=? AND delete_flag=0',(account_id,int(record.character_id))).fetchone()
    if char is None:raise Reject('character_account_mismatch')
    cid=int(char['character_id'])
@@ -124,24 +146,41 @@ def complete(repo,account_id,parsed,*,metadata_resolver,now=None):
    changed=conn.execute('UPDATE characters SET name=?,name_bytes=?,updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND account_id=? AND name=?',(name,name.encode('utf-8'),cid,account_id,parsed['old_name']))
    if changed.rowcount!=1:raise Reject('character_update_lost')
    old_raw=parsed['old_name'].encode('utf-8')
-   conn.execute('UPDATE account_character_entries SET name=?,name_bytes=? WHERE name_bytes=? OR name=? OR CAST(name AS BLOB)=?',(name,name.encode('utf-8'),old_raw,parsed['old_name'],old_raw))
+   mysql = getattr(conn, "dialect", None) == "mysql"
+   name_type = "BINARY" if mysql else "BLOB"
+   conn.execute(
+    "UPDATE account_character_entries SET name=?,name_bytes=? "
+    f"WHERE name_bytes=? OR name=? OR CAST(name AS {name_type})=?",
+    (name, name.encode("utf-8"), old_raw, parsed["old_name"], old_raw),
+   )
    count=int(row['stack_count'])
    if count==1:conn.execute('DELETE FROM character_items WHERE item_uid=?',(row['item_uid'],))
    else:conn.execute('UPDATE character_items SET stack_count=?,instance_value=?,updated_at=CURRENT_TIMESTAMP WHERE item_uid=?',(count-1,count-1,row['item_uid']))
    conn.execute('DELETE FROM character_rename_pending WHERE character_id=?',(cid,))
    conn.execute('INSERT INTO character_rename_audit(character_id,account_id,old_name,new_name,card_item_id,card_item_uid,renamed_at) VALUES(?,?,?,?,?,?,?)',(cid,account_id,parsed['old_name'],name,meta.item_id,int(row['item_uid']),now))
    if meta.item_id==CN_CARD:
-    conn.execute('INSERT INTO character_name_reservations VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET character_id=excluded.character_id,expires_at=excluded.expires_at',(parsed['old_name'],cid,now+180*DAY))
+    conflict = ("AS incoming ON DUPLICATE KEY UPDATE character_id=incoming.character_id,expires_at=incoming.expires_at"
+                if mysql else "ON CONFLICT(name) DO UPDATE SET character_id=excluded.character_id,expires_at=excluded.expires_at")
+    conn.execute(
+     "INSERT INTO character_name_reservations (name,character_id,expires_at) VALUES (?,?,?) " + conflict,
+     (parsed["old_name"], cid, now + 180*DAY),
+    )
    return True,'character_renamed',dict(character_id=cid,old_name=parsed['old_name'],new_name=name,item_id=meta.item_id,remaining=count-1)
- except (Reject,sqlite3.IntegrityError) as error:return False,str(error),{}
+ except _database_errors(repo) as error:return False,str(error),{}
 
-def is_name_reserved(db_path, name, *, now=None):
+def is_name_reserved(db_path, name, *, now=None, mysql_backend=None):
+ now=int(time.time()) if now is None else int(now)
+ query = "SELECT 1 FROM character_name_reservations WHERE name=? AND expires_at>?"
+ if mysql_backend is not None:
+  from mysql_dbapi import statement_scope
+
+  with statement_scope(mysql_backend.session()) as conn:
+   return conn.execute(query, (name, now)).fetchone() is not None
  value=Path(db_path)
  if not value.is_file():return False
- now=int(time.time()) if now is None else int(now)
  try:
-  with sqlite3.connect(value.resolve().as_uri()+'?mode=ro',uri=True) as conn:
-   return conn.execute('SELECT 1 FROM character_name_reservations WHERE name=? AND expires_at>?',(name,now)).fetchone() is not None
+  with closing(open_player_database(value.resolve().as_uri()+'?mode=ro',uri=True)) as conn:
+   return conn.execute(query,(name,now)).fetchone() is not None
  except sqlite3.OperationalError as error:
   if 'no such table' in str(error):return False
   raise

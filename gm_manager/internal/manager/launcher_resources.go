@@ -11,8 +11,8 @@ import (
 
 const launcherResourcePrefix = "/launcher/v1/resources/"
 
-// Serve the signed client bundle for the active PVF pin. The digest also
-// names the file so a release switch cannot serve stale bundle bytes.
+// Serve only the active PVF and its release archives. The PVF digest names
+// each file so changing the active release cannot serve stale bundle bytes.
 func (l *launcherService) serveResourceUpdate(w http.ResponseWriter, r *http.Request) {
 	failDownload := func(status int, code, message string) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -20,12 +20,24 @@ func (l *launcherService) serveResourceUpdate(w http.ResponseWriter, r *http.Req
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message}})
 	}
-	name := strings.TrimPrefix(r.URL.Path, launcherResourcePrefix)
-	digest, zipped := strings.CutSuffix(name, ".zip")
-	currentAlias := name == "current.zip"
-	if !currentAlias && (!zipped || !launcherHex(digest, 64)) {
-		failDownload(404, "NOT_FOUND", "resource update not found")
-		return
+	requestName := strings.TrimPrefix(r.URL.Path, launcherResourcePrefix)
+	extension, contentType, downloadName := ".zip", "application/zip", "90US-update.zip"
+	requestedDigest := ""
+	switch requestName {
+	case "current.zip":
+	case "manual.zip":
+		extension, downloadName = ".manual.zip", "90US-client.zip"
+	case "incremental.zip":
+		extension, downloadName = ".incremental.zip", "90US-client-incremental.zip"
+	case "Script.pvf":
+		extension, contentType, downloadName = ".pvf", "application/octet-stream", "Script.pvf"
+	default:
+		digest, zipped := strings.CutSuffix(requestName, ".zip")
+		if !zipped || !launcherHex(digest, 64) {
+			failDownload(404, "NOT_FOUND", "resource update not found")
+			return
+		}
+		requestedDigest = digest
 	}
 	current, err := l.currentPVF(r.Context())
 	if err != nil {
@@ -33,11 +45,11 @@ func (l *launcherService) serveResourceUpdate(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if current == nil || !current.enabled || !launcherHex(current.digest, 64) ||
-		(!currentAlias && current.digest != digest) {
+		(requestedDigest != "" && current.digest != requestedDigest) {
 		failDownload(404, "NOT_FOUND", "resource update is not active")
 		return
 	}
-	name = current.digest + ".zip"
+	name := current.digest + extension
 	select {
 	case l.downloads <- struct{}{}:
 		defer func() { <-l.downloads }()
@@ -45,7 +57,11 @@ func (l *launcherService) serveResourceUpdate(w http.ResponseWriter, r *http.Req
 		failDownload(503, "DOWNLOAD_BUSY", "resource update download limit reached")
 		return
 	}
-	file, err := os.Open(filepath.Join(l.manager.config.ServerRoot, "server_proto", "resources", "launcher", name))
+	root := filepath.Join(l.manager.config.ServerRoot, "server_proto", "resources", "launcher")
+	if l.manager.config.MySQLRehearsal != nil {
+		root = filepath.Join(l.manager.config.DataDirectory, "launcher-resources")
+	}
+	file, err := os.Open(filepath.Join(root, name))
 	if err != nil {
 		failDownload(404, "NOT_FOUND", "resource update file unavailable")
 		return
@@ -56,10 +72,10 @@ func (l *launcherService) serveResourceUpdate(w http.ResponseWriter, r *http.Req
 		failDownload(404, "NOT_FOUND", "resource update file invalid")
 		return
 	}
-	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Disposition", "attachment; filename=90US-update.zip")
+	w.Header().Set("Content-Disposition", "attachment; filename="+downloadName)
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Minute))
 	http.ServeContent(w, r, name, info.ModTime(), file)
 }

@@ -3,12 +3,18 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 from pvf import pvf_runtime
 from game.character.random_container_index import _section_token_groups
 
 
+if TYPE_CHECKING:
+    from game.character.item_metadata import ItemMetadata
+
+
 SOURCE_PATH = "etc/seria_luck.etc"
+_MALL_HAMMER_BOX = 10007368
 _LOCK = threading.RLock()
 _INDEX = None
 
@@ -27,6 +33,7 @@ class SeriaLuckIndex:
     bonuses: dict[int, SeriaPurchaseBonus]
     direct_boxes: dict[int, int] = field(default_factory=dict)
     independent_direct_boxes: frozenset[int] = field(default_factory=frozenset)
+    timed_direct_rewards: dict[int, dict[int, int]] = field(default_factory=dict)
 
 
 def parse_seria_luck_text(text: str) -> SeriaLuckIndex:
@@ -71,7 +78,25 @@ def parse_seria_luck_text(text: str) -> SeriaLuckIndex:
         if len(values) != len(set(values)) or not set(values) <= direct_boxes.keys():
             raise ValueError("independent box must be a declared direct luck box")
         independent = frozenset(values)
-    return SeriaLuckIndex(item_id, maximum, bonuses, direct_boxes, independent)
+    timed_direct_rewards: dict[int, dict[int, int]] = {}
+    timed_rows = _section_token_groups(text, "timed direct reward")
+    if timed_rows:
+        if len(timed_rows) != 1 or not timed_rows[0] or len(timed_rows[0]) % 3:
+            raise ValueError("invalid timed direct reward section width")
+        for off in range(0, len(timed_rows[0]), 3):
+            source, reward, days = map(int, timed_rows[0][off:off + 3])
+            if (
+                source not in independent
+                or not 1 <= reward <= 0xFFFFFFFF
+                or reward in (source, direct_boxes[source])
+                or not 1 <= days <= 365
+            ):
+                raise ValueError("invalid timed direct reward")
+            rewards = timed_direct_rewards.setdefault(source, {})
+            if reward in rewards:
+                raise ValueError("duplicate timed direct reward")
+            rewards[reward] = days
+    return SeriaLuckIndex(item_id, maximum, bonuses, direct_boxes, independent, timed_direct_rewards)
 
 
 def get_seria_luck_index() -> SeriaLuckIndex:
@@ -100,9 +125,9 @@ def resolve_seria_luck_max(item_id: int) -> int:
     return index.maximum if int(item_id) == index.item_id or int(item_id) in index.direct_boxes else 0
 
 
-def resolve_seria_luck_exempt_items(item_id: int) -> tuple[int, ...]:
-    exempt = get_seria_luck_index().direct_boxes.get(int(item_id))
-    return (exempt,) if exempt is not None else ()
+def resolve_seria_luck_fixed_reward_items(item_id: int) -> tuple[int, ...]:
+    fixed_reward = get_seria_luck_index().direct_boxes.get(int(item_id))
+    return (fixed_reward,) if fixed_reward is not None else ()
 
 
 def resolve_seria_purchase_bonus(product) -> tuple[tuple[int, int], ...]:
@@ -129,6 +154,10 @@ def _direct_lucky_groups_match(lucky_item_id, direct_groups, lucky_groups):
     return tuple(filtered) == lucky_groups
 
 
+def is_seria_mall_pet_egg(box_id: int, metadata: ItemMetadata) -> bool:
+    return box_id == _MALL_HAMMER_BOX and metadata.is_creature and metadata.output_index > 0
+
+
 def warmup_seria_luck_index() -> dict:
     from game.character.item_metadata import resolve_item_metadata
     from game.character.random_container_index import resolve_random_box
@@ -150,13 +179,30 @@ def warmup_seria_luck_index() -> dict:
             for group in outer.groups[1:]:
                 for reward in group.candidates:
                     meta = resolve_item_metadata(reward.item_id)
-                    if not meta.is_stackable or not str(meta.note).startswith("ok"):
+                    ordinary_equipment = (
+                        meta.is_equipment and not meta.is_avatar and meta.inventory_list_type() == 0
+                    )
+                    pet_egg = is_seria_mall_pet_egg(source, meta)
+                    if pet_egg:
+                        target = resolve_item_metadata(meta.output_index)
+                        if not target.is_creature or target.output_index or not str(target.note).startswith("ok"):
+                            raise ValueError("Seria mall pet egg hatch metadata unavailable: %d" % reward.item_id)
+                    if not (meta.is_stackable or ordinary_equipment or pet_egg) or not str(meta.note).startswith("ok"):
                         raise ValueError("independent box reward metadata unavailable: %d" % reward.item_id)
         elif not _direct_lucky_groups_match(index.item_id, outer.groups[1:], box.groups):
             raise ValueError("direct lucky box must preserve all lucky reward groups")
         fixed = outer.groups[0].candidates
         if len(fixed) != 1 or fixed[0].item_id != exempt or fixed[0].count != 2:
             raise ValueError("direct lucky box fixed reward must remain two teleport potions")
+        timed = index.timed_direct_rewards.get(source, {})
+        if timed:
+            candidates = {reward.item_id for group in outer.groups[1:] for reward in group.candidates}
+            if not timed.keys() <= candidates:
+                raise ValueError("timed direct reward is missing from the box")
+            for reward_id in timed:
+                meta = resolve_item_metadata(reward_id)
+                if not meta.is_stackable or meta.daily_delete or meta.expiration_timestamp or meta.usable_period_days:
+                    raise ValueError("timed direct reward must use existing permanent stackable metadata")
     catalog = get_cerashop_index()
     for commodity, rule in index.bonuses.items():
         product = catalog.resolve(commodity)

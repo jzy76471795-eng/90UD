@@ -55,6 +55,9 @@ def resolve_worldmap_id(town_id: int, area_id: int) -> int | None:
     key = "%d:%d" % (int(town_id) & 0xFF, int(area_id) & 0xFF)
     if key in mapping:
         return int(mapping[key])
+    if key.startswith("48:") and "48:1" in mapping:
+        # The original waiting room does not own the neighboring arena gate.
+        return None
     # If area was already forced to 0xFF, try any gate for this town.
     town_prefix = "%d:" % (int(town_id) & 0xFF)
     candidates = [

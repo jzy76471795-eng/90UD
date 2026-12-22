@@ -107,10 +107,13 @@ def apply_guild_item_compound(
 
     now_value = int(time.time()) if now_unix is None else max(0, int(now_unix))
     required_by_slot = Counter(slots)
-    repo._ensure_schema()
+    transaction_errors = (sqlite3.Error, RuntimeError, ValueError)
+    if getattr(repo, "mysql_backend", None) is not None:
+        from pymysql import MySQLError
+
+        transaction_errors += (MySQLError,)
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
                 "SELECT 1 FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -440,7 +443,7 @@ def apply_guild_item_compound(
         detail = _empty_detail()
         detail.update(exc.detail)
         return False, exc.reason, detail
-    except (sqlite3.Error, RuntimeError, ValueError) as exc:
+    except transaction_errors as exc:
         return False, "guild_item_compound_transaction_error:%s:%s" % (
             type(exc).__name__,
             exc,

@@ -78,11 +78,9 @@ class GuildNameCheck009CService:
         self._guild_repository: Optional[GuildRepository] = None
 
     def _repository(self) -> GuildRepository:
-        if self._guild_repository is None:
-            # Initialize the main repository first, so a fresh DB can still
-            # take the normal reference bootstrap path before this table exists.
-            character_repository = self.server._repo()
-            self._guild_repository = GuildRepository(character_repository.db_path)
+        self._guild_repository = GuildRepository.for_character_repository(
+            self.server._repo(), self._guild_repository
+        )
         return self._guild_repository
 
     def _respond(self, success: bool, status: int) -> tuple[list[bytes], bytes]:

@@ -16,9 +16,10 @@ MAX_CLAIM_BATCH = INBOX_LIMIT * PAGE_SIZE
 CLAIM_INVENTORY_FULL = 4  # Native attachment receipt displays DSTR 2057.
 
 
-def store_for(server):
+def store_for(server, *, repository=None):
     from game.mail_store import MailStore
-    return MailStore(server._repo().db_path)
+    repo = server._repo() if repository is None else repository
+    return MailStore(repo.db_path, mysql_backend=getattr(repo, "mysql_backend", None))
 
 
 def identity(server,session,conn):
@@ -105,11 +106,14 @@ def item_summary(row,meta):
 
 
 def mailbox_body(rows, append=False, not_loaded=0):
+    from game.mail_store import ITEM_ID_BASE, has_attachment
+
     if len(rows)>PAGE_SIZE:raise ValueError('邮件页过大。')
     summaries=[];details=[]
     for value in rows:
         row=dict(value);note=''
         if row['status']=='claimed':row.update(item_id=0,quantity=0,gold=0)
+        if not has_attachment(row):row.update(item_id=0,quantity=0)
         meta=None
         if row['item_id']:
             try:meta=metadata(int(row['item_id']))
@@ -117,9 +121,8 @@ def mailbox_body(rows, append=False, not_loaded=0):
                 row.update(item_id=0,quantity=0,gold=0)
                 note='\n附件准备中，请稍后重新打开邮箱。'
         parts=row.get('attachments',[])
-        pending=[a for a in parts if a['status']=='pending'] if row['status']=='pending' else []
+        pending=[a for a in parts if a['status']=='pending' and has_attachment(a)] if row['status']=='pending' else []
         if parts and pending:
-            from game.mail_store import ITEM_ID_BASE
             for part in pending:
                 item=dict(row,id=ITEM_ID_BASE+part['id'],letter_id=row['id'],item_id=part['item_id'],quantity=part['quantity'],gold=0,instance=part.get('instance'))
                 try:summaries.append(item_summary(item,metadata(part['item_id'])))
@@ -151,6 +154,8 @@ def mail_rows(conn,cid):
 
 
 def snapshot_packets(server, session, *, include_open_ack=False):
+    from game.mail_store import has_attachment
+
     store = store_for(server)
     with store.connect() as conn:
         cid = identity(server, session, conn)
@@ -165,7 +170,7 @@ def snapshot_packets(server, session, *, include_open_ack=False):
         ack = bytes([1]) + struct.pack('<H', min(65535, not_loaded))
         packets.append(server._codec_response(1, 0x60, ack))
     for row in visible:
-        pending = sum(part['status'] == 'pending' for part in row['attachments'])
+        pending = sum(part['status'] == 'pending' and has_attachment(part) for part in row['attachments'])
         count = max(1, pending + int(bool(pending and row.get('player_mail') and row['gold'])))
         if slots + count > PAGE_SIZE:
             pages.append(page)
@@ -199,16 +204,28 @@ def parse_ids(body,with_state=False):
 
 
 def pending_assets(conn, mail, player_mail):
+    from game.mail_store import has_attachment
+
     if mail['status'] != 'pending':
         return False
-    if conn.execute("SELECT 1 FROM gmkit_mail_items WHERE mail_id=? AND status='pending'", (mail['id'],)).fetchone():
+    if conn.execute(
+        "SELECT 1 FROM gmkit_mail_items WHERE mail_id=? AND status='pending' AND item_id>0 AND quantity>0 LIMIT 1",
+        (mail['id'],),
+    ).fetchone():
         return True
     if mail['gold'] and (player_mail is None or not player_mail['gold_claimed']):
         return True
-    return bool(mail['item_id'] and mail['quantity'] > 0)
+    return has_attachment(mail)
 
 
 def mark_read(conn, mid):
+    if getattr(conn, "dialect", None) == "mysql":
+        conn.execute(
+            "INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,2) "
+            "ON DUPLICATE KEY UPDATE read_state=CASE WHEN read_state=3 THEN 3 ELSE 2 END",
+            (mid,),
+        )
+        return
     conn.execute(
         'INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,2) '
         'ON CONFLICT(mail_id) DO UPDATE SET read_state=2 WHERE read_state<>3',
@@ -218,11 +235,11 @@ def mark_read(conn, mid):
 
 def claim(server, session, ids):
     from control.contracts import ControlApiError
-    from game.mail_store import ITEM_ID_BASE, resolve_claim, stamp
+    from game.mail_store import ITEM_ID_BASE, has_attachment, resolve_claim, stamp
     from game.player_mail import has_schema, inventory_packets, restore_attachment
 
     repo = server._repo()
-    store = store_for(server)
+    store = store_for(server, repository=repo)
     packets, touched, changed_slots = [], set(), {}
     player_items_changed = False
     with repo.inventory_transaction_scope() as conn:
@@ -241,7 +258,7 @@ def claim(server, session, ids):
             }
 
         for row in rows:
-            if row['status'] != 'pending' or not row['item_id']:
+            if row['status'] != 'pending' or not has_attachment(row):
                 continue
             legacy = row.get('legacy', False)
             mid = row['id'] if legacy else row['mail_id']
@@ -288,6 +305,13 @@ def claim(server, session, ids):
         for mid, mail in mails.items():
             if mail['status'] != 'pending':
                 continue
+            empty_parts = conn.execute(
+                "UPDATE gmkit_mail_items SET status='claimed',claimed_at=? "
+                "WHERE mail_id=? AND status='pending' AND (item_id<=0 OR quantity<=0)",
+                (stamp(), mid),
+            ).rowcount
+            if empty_parts:
+                touched.add(mid)
             player = player_mails.get(mid)
             if mid in letters and mail['gold'] and (player is None or not player['gold_claimed']):
                 try:
@@ -369,9 +393,13 @@ def change_state(server, session, ids, state):
             elif state == 2:
                 mark_read(conn, mid)
             else:
+                update_clause = (
+                    'ON DUPLICATE KEY UPDATE read_state=3'
+                    if getattr(conn, "dialect", None) == "mysql" else
+                    'ON CONFLICT(mail_id) DO UPDATE SET read_state=3'
+                )
                 conn.execute(
-                    'INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,3) '
-                    'ON CONFLICT(mail_id) DO UPDATE SET read_state=3',
+                    'INSERT INTO gmkit_native_mail_state(mail_id,read_state) VALUES(?,3) ' + update_clause,
                     (mid,),
                 )
         store.audit('mail.state', '游戏内邮件状态已变更', str(cid), conn=conn)
@@ -419,7 +447,8 @@ def _route(server,opcode,body,session):
             code = CLAIM_INVENTORY_FULL
         if type(code) is not int or not 0<=code<=255:code=19
         if opcode==0x144 and code not in (2,7,21):code=2
-        return [server._codec_response(1,opcode,bytes([0,code]))],'native mailbox rejected: '+str(error)[:200]
+        detail = "database request failed" if type(error).__module__.startswith("pymysql.") else str(error)[:200]
+        return [server._codec_response(1,opcode,bytes([0,code]))],'native mailbox rejected: '+detail
 
 
 def route(server,opcode,body,session):

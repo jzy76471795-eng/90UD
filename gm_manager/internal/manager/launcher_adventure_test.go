@@ -24,6 +24,9 @@ func TestAdventureRequestValidation(t *testing.T) {
 		{body: "{\"action\":\"buy\",\"request_id\":1,\"character_id\":1,\"connection_generation\":1,\"quantity\":1,\"item_id\":2}", operation: true, ok: true},
 		{body: "{\"action\":\"use_capsule\",\"request_id\":1,\"character_id\":1,\"connection_generation\":1,\"quantity\":100}", operation: true},
 		{body: "{\"action\":\"state\",\"request_id\":1,\"quantity\":2}", operation: true},
+		{body: "{\"action\":\"name_decoration\",\"request_id\":4294967295}", operation: true, ok: true},
+		{body: "{\"action\":\"name_decoration\",\"request_id\":4294967296}", operation: true},
+		{body: "{\"action\":\"name_decoration\",\"request_id\":1,\"character_id\":2}", operation: true},
 	}
 	for _, item := range cases {
 		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(item.body))

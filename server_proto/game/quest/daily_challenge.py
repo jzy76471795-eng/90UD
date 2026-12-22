@@ -769,12 +769,34 @@ def handle_daily_challenge_entry_reward(
         index=index,
     )
     ledger = DailyChallengeRepository(character_repo)
-    reservation = ledger.reserve_entry_claim(
-        character_id=int(character_id),
-        day_key=state.day_key,
-        pvf_sha256=state.pvf_sha256,
-        quest_id=int(quest_id),
-    )
+    try:
+        with character_repo.inventory_transaction_scope():
+            reservation = ledger.reserve_entry_claim(
+                character_id=int(character_id),
+                day_key=state.day_key,
+                pvf_sha256=state.pvf_sha256,
+                quest_id=int(quest_id),
+            )
+            if reservation.status == "reserved":
+                grant = _grant_items(
+                    character_repo,
+                    character_id=character_id,
+                    quest_id=quest_id,
+                    rewards=definition.reward_items,
+                    reason="daily_challenge_entry_reward",
+                )
+    except Exception as exc:
+        return [
+            server._codec_response(
+                1,
+                0x0022,
+                build_finish_quest_ack(success=False, error_code=0x16),
+            )
+        ], "daily_challenge entry quest=%d grant_failed=%s:%s" % (
+            int(quest_id) & 0xFFFF,
+            type(exc).__name__,
+            exc,
+        )
     if reservation.status == "already_claimed":
         packets: list[bytes] = [
             server._codec_response(
@@ -807,30 +829,6 @@ def handle_daily_challenge_entry_reward(
         ], "daily_challenge entry quest=%d reject=%s" % (
             int(quest_id) & 0xFFFF,
             reservation.status,
-        )
-
-    try:
-        grant = _grant_items(
-            character_repo,
-            character_id=character_id,
-            quest_id=quest_id,
-            rewards=definition.reward_items,
-            reason="daily_challenge_entry_reward",
-        )
-    except Exception as exc:
-        ledger.release_entry_claim(
-            character_id=int(character_id), quest_id=int(quest_id)
-        )
-        return [
-            server._codec_response(
-                1,
-                0x0022,
-                build_finish_quest_ack(success=False, error_code=0x16),
-            )
-        ], "daily_challenge entry quest=%d grant_failed=%s:%s" % (
-            int(quest_id) & 0xFFFF,
-            type(exc).__name__,
-            exc,
         )
 
     packets = [
@@ -913,13 +911,35 @@ def handle_daily_challenge_group_reward(
         index=index,
     )
     ledger = DailyChallengeRepository(character_repo)
-    reservation = ledger.reserve_group_claim(
-        index,
-        character_id=int(character_id),
-        day_key=state.day_key,
-        pvf_sha256=state.pvf_sha256,
-        group_index=int(group_index),
-    )
+    try:
+        with character_repo.inventory_transaction_scope():
+            reservation = ledger.reserve_group_claim(
+                index,
+                character_id=int(character_id),
+                day_key=state.day_key,
+                pvf_sha256=state.pvf_sha256,
+                group_index=int(group_index),
+            )
+            if reservation.status == "reserved" and reservation.reward is not None:
+                grant = _grant_items(
+                    character_repo,
+                    character_id=character_id,
+                    quest_id=0,
+                    rewards=(reservation.reward,),
+                    reason="daily_challenge_group_reward",
+                )
+    except Exception as exc:
+        return [
+            server._codec_response(
+                1,
+                0x02BC,
+                build_daily_challenge_group_reward_ack(success=False, error_code=0x16),
+            )
+        ], "daily_challenge group=%d grant_failed=%s:%s" % (
+            int(group_index),
+            type(exc).__name__,
+            exc,
+        )
     if reservation.status == "already_claimed":
         return [
             server._codec_response(
@@ -947,32 +967,6 @@ def handle_daily_challenge_group_reward(
             reservation.status,
             reservation.completed_count,
             reservation.required_count,
-        )
-
-    try:
-        grant = _grant_items(
-            character_repo,
-            character_id=character_id,
-            quest_id=0,
-            rewards=(reservation.reward,),
-            reason="daily_challenge_group_reward",
-        )
-    except Exception as exc:
-        ledger.release_group_claim(
-            character_id=int(character_id), group_index=int(group_index)
-        )
-        return [
-            server._codec_response(
-                1,
-                0x02BC,
-                build_daily_challenge_group_reward_ack(
-                    success=False, error_code=0x16
-                ),
-            )
-        ], "daily_challenge group=%d grant_failed=%s:%s" % (
-            int(group_index),
-            type(exc).__name__,
-            exc,
         )
 
     packets = [

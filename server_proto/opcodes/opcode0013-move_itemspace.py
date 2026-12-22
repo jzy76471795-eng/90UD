@@ -26,6 +26,8 @@ from typing import Any
 from game.character.amplify_option import parse_amplify_state
 from game.shop.cerashop_index import resolve_mileage_inventory_item
 from game.character.enchant_by_bead import parse_enchant_state
+from game.character.inventory_item_view import InventoryItemView
+from game.character.item_metadata import SLOT_RANGE_AVATAR_EMBLEM, SLOT_RANGE_QUICK
 from game.character.inventory_equipment_lock_ui import (
     build_equipment_lock_restore_packets,
 )
@@ -52,6 +54,7 @@ from game.quest.quest_common import env_bool
 from game.quest.quest_session import resolve_selected_character_detail
 from game.shop.premium_contract_index import get_active_premium_effects
 from game.titlebook.titlebook_repository import TitleBookCustomRepository
+from game.town_social import appearance_changed
 
 
 _tower_inventory = load_chain("helper-death_tower_inventory.py")
@@ -197,6 +200,46 @@ def _main_equipment_refresh_slots(result: dict[str, Any]) -> tuple[int, ...]:
     return tuple(slot for slot in slots if slot >= 0)
 
 
+def _physical_move_updates(repo: Any, character_id: int, result: dict[str, Any]) -> dict[int, list[bytes]]:
+    """Build slot updates where the authoritative changed cells are all known."""
+    src = int(result["source_list_type"])
+    dst = int(result["destination_list_type"])
+    if not result.get("mutated") or not {src, dst} <= {0, 2}:
+        return {}
+    slots: dict[int, set[int]] = {}
+    slots.setdefault(src, set()).add(int(result["source_slot"]))
+    slots.setdefault(dst, set()).add(int(result["destination_slot"]))
+    if "ejected_bag_slot" in result:
+        slots.setdefault(0, set()).add(int(result["ejected_bag_slot"]))
+    if any(not SLOT_RANGE_QUICK[0] <= slot <= SLOT_RANGE_AVATAR_EMBLEM[1] for slot in slots.get(0, ())):
+        return {}
+    # Automatic cargo consolidation can update more stacks than the ACK names.
+    if result.get("cargo_multi_slot_refresh"):
+        slots.pop(2, None)
+    reader = getattr(repo, "read_inventory_move_slots", None)
+    if not slots or reader is None:
+        return {}
+    rows = reader(character_id, slots)
+    if rows is None or any(
+        row["item_kind"] != "stackable" or row["sort_lock_flag"] or row["equipment_lock_id"]
+        or row["expire_time"] or row["extra_json"] not in (None, "", "{}", b"{}")
+        for row in rows.values()
+    ):
+        return {}
+    updates = {}
+    for list_type, changed in slots.items():
+        keys = [(list_type, slot) for slot in sorted(changed)]
+        cleared = [(slot, -1, 0) for key_list, slot in keys if (key_list, slot) not in rows]
+        occupied = [InventoryItemView(rows[key]) for key in keys if key in rows]
+        bodies = []
+        if cleared:
+            bodies.append(build_item_list_update_000e(cleared, list_type=list_type))
+        if occupied:
+            bodies.append(build_common_item_list_update_000e(occupied, list_type=list_type))
+        updates[list_type] = bodies
+    return updates
+
+
 def _uses_dungeon_weapon_avatar_native_commit(
     result: dict[str, Any],
     session: Any,
@@ -280,6 +323,35 @@ def _uses_dungeon_physical_weapon_skip_000e(
 class MoveItemspace0013Service:
     def __init__(self, server: Any) -> None:
         self.server = server
+
+    @staticmethod
+    def _move_worn_title_to_main(repo, character_id, source_value, move_count, destination_slot,
+                                 job, level, equipment_level_reduction):
+        class TitleMoveRejected(Exception):
+            pass
+
+        titles = TitleBookCustomRepository(repo)
+        try:
+            with repo.inventory_transaction_scope():
+                ok, preparation_note, prepared = titles.prepare_equipped_custom_for_main(character_id, equip_slot=13)
+                if not ok:
+                    raise TitleMoveRejected(preparation_note)
+                ok, note, result = repo.try_move_itemspace(
+                    character_id, source_list_type=3, source_slot=13, source_instance_value=source_value,
+                    move_count=move_count, destination_list_type=0, destination_slot=destination_slot,
+                    job=job, level=level, equipment_level_reduction=equipment_level_reduction,
+                )
+                if not ok:
+                    raise TitleMoveRejected(note)
+                if prepared["prepared"]:
+                    restored, restore_note, _ = titles.capture_unequipped_main_title(
+                        character_id, equip_slot=13, main_slot=destination_slot, item_id=prepared["item_id"])
+                    if not restored:
+                        raise TitleMoveRejected(restore_note)
+                    note = f"{note}; {restore_note}"
+                return ok, note, result
+        except TitleMoveRejected as exc:
+            return False, str(exc), {}
 
     def handle_move_itemspace_0013(
         self,
@@ -509,7 +581,12 @@ class MoveItemspace0013Service:
                     source_item_id=source_value & 0xFFFFFFFF,
                     move_count=move_count,
                 )
-            if merged is None:
+            if (source_list_type, source_slot, destination_list_type) == (3, 13, 0):
+                merged = self._move_worn_title_to_main(
+                    repo, int(cid), source_value, move_count, destination_slot,
+                    int(job), int(level), equip_level_reduction,
+                )
+            elif merged is None:
                 merged = repo.try_move_itemspace(
                     int(cid),
                     source_list_type=source_list_type,
@@ -592,6 +669,9 @@ class MoveItemspace0013Service:
                 response_note += "; " + title_transition_note
             return packets, response_note
 
+        if result.get("avatar_changed") and result.get("equipment_changed"):
+            appearance_changed(session)
+
         native_loadout_note = ""
         if session is not None:
             try:
@@ -617,6 +697,11 @@ class MoveItemspace0013Service:
                 ),
             )
         )
+
+        if (not result.get("mutated") and result["source_list_type"] in (0, 2)
+                and result["source_list_type"] == result["destination_list_type"]
+                and result["source_slot"] == result["destination_slot"]):
+            return packets, f"{base}; OK {note}; unchanged inventory; {native_loadout_note}"
 
         # Stage3 S1/0013 calls the native container-to-equipment mover before
         # returning from the success callback. For dungeon weapon-avatar slot
@@ -677,6 +762,7 @@ class MoveItemspace0013Service:
             env_bool("USDOF_GAME_MOVE_ITEMSPACE_SEND_ITEMLIST", True)
             and not knight_shield_only
         ):
+            slot_updates = _physical_move_updates(repo, int(cid), result)
             try:
                 from game.chain_loader import load_chain as _load_ro
 
@@ -696,6 +782,10 @@ class MoveItemspace0013Service:
                 or int(result.get("destination_list_type", -1)) == lt
             ]
             for lt in touched_container_types:
+                if lt in slot_updates:
+                    packets.extend(self.server._codec_response(0, 0x000E, body) for body in slot_updates[lt])
+                    list_notes.append("000E/list%d move slots" % lt)
+                    continue
                 rows = repo.list_inventory_items(int(cid), list_type=lt)
                 items = [
                     SimpleInventoryItem(
@@ -803,6 +893,8 @@ class MoveItemspace0013Service:
                                 repo,
                                 character_id=int(cid),
                                 list_type=lt,
+                                inventory_rows=rows,
+                                avatar_expansion=list_param16,
                             )
                         )
                         packets.extend(restore_packets)
@@ -838,9 +930,11 @@ class MoveItemspace0013Service:
                 int(result.get("source_list_type", 0)) == 2
                 or int(result.get("destination_list_type", 0)) == 2
             )
-            if touched_cargo and env_bool(
-                "USDOF_GAME_MOVE_ITEMSPACE_SEND_CARGO_ITEMLIST", True
-            ):
+            refresh_cargo = touched_cargo and env_bool("USDOF_GAME_MOVE_ITEMSPACE_SEND_CARGO_ITEMLIST", True)
+            if refresh_cargo and 2 in slot_updates:
+                packets.extend(self.server._codec_response(0, 0x000E, body) for body in slot_updates[2])
+                list_notes.append("000E/list2 move slots")
+            elif refresh_cargo:
                 rows2 = repo.list_inventory_items(int(cid), list_type=2)
                 items2 = [
                     SimpleInventoryItem(
@@ -937,6 +1031,10 @@ class MoveItemspace0013Service:
             )
         )
         creature_note = ""
+        if pet_creature_changed:
+            from game.character.pet_progression import reset_satiety_clock
+
+            reset_satiety_clock(session)
         if pet_equipment_changed:
             try:
                 creature_states = repo.list_creature_states(int(cid))
@@ -1162,4 +1260,10 @@ class MoveItemspace0013Service:
             response_note += "; " + native_loadout_note
         if title_transition_note:
             response_note += "; " + title_transition_note
+        if (getattr(session, "in_dungeon_run", False)
+                and 3 in (result["source_list_type"], result["destination_list_type"])):
+            from game.character.buff_cast_sync import sync as sync_registered_cast_status
+            from game.character.collectbox_buff_panel import refresh_dungeon_skills
+            packets.extend(refresh_dungeon_skills(self.server, session, getattr(session, 'selected_character_id', None)))
+            packets.extend(sync_registered_cast_status(self.server, session, in_dungeon=True))
         return packets, response_note

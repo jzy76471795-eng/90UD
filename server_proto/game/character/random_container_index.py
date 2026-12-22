@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Callable, Iterable
 
 from game.character.item_metadata import resolve_item_metadata
+from game.content_blocking import UNAVAILABLE_JOB_CONTAINERS, unavailable_job_reward_ids
 from pvf import pvf_runtime
 
 
@@ -113,7 +114,9 @@ def _first_section_token(text: str, section_name: str) -> str:
     return ""
 
 
-def _section_token_groups(text: str, section_name: str) -> tuple[tuple[str, ...], ...]:
+def _section_token_groups(
+    text: str, section_name: str, *, implicit_end: bool = False
+) -> tuple[tuple[str, ...], ...]:
     target = _normalize_label(section_name)
     groups: list[tuple[str, ...]] = []
     active = False
@@ -137,9 +140,15 @@ def _section_token_groups(text: str, section_name: str) -> tuple[tuple[str, ...]
             active = False
             lines = []
             continue
-        raise ValueError("nested or mismatched [%s] section at tag=%s" % (target, line))
+        if not implicit_end:
+            raise ValueError("nested or mismatched [%s] section at tag=%s" % (target, line))
+        groups.append(tuple(_tokens(lines)))
+        active = not closing and name == target
+        lines = []
     if active:
-        raise ValueError("unclosed [%s] section" % target)
+        if not implicit_end:
+            raise ValueError("unclosed [%s] section" % target)
+        groups.append(tuple(_tokens(lines)))
     return tuple(groups)
 
 
@@ -243,7 +252,8 @@ class RandomRewardGroup:
         now: datetime,
         randbelow: Callable[[int], int] = secrets.randbelow,
     ) -> RandomRewardCandidate | None:
-        eligible = self.candidates
+        unavailable = unavailable_job_reward_ids()
+        eligible = tuple(row for row in self.candidates if row.item_id not in unavailable)
         if self.is_monthly:
             eligible = tuple(row for row in eligible if row.active_at(now))
             if not eligible:
@@ -265,13 +275,17 @@ class LotteryContainerDefinition:
     candidates: tuple[RandomRewardCandidate, ...]
     source_path: str = ""
     gold_cost: int = 0
+    required_item: SealingRemovalItem | None = None
 
     def roll(
         self,
         *,
         randbelow: Callable[[int], int] = secrets.randbelow,
+        excluded_item_ids: frozenset[int] = frozenset(),
     ) -> RandomRewardCandidate:
-        return _select_weighted(self.candidates, randbelow=randbelow)
+        excluded = excluded_item_ids | unavailable_job_reward_ids()
+        candidates = tuple(row for row in self.candidates if row.item_id not in excluded)
+        return _select_weighted(candidates, randbelow=randbelow)
 
 
 @dataclass(frozen=True)
@@ -378,6 +392,18 @@ def parse_lottery_container_text(
         if not 1 <= gold_cost <= 0xFFFFFFFF:
             raise ValueError(f"invalid tarot gold cost source={item_id} cost={gold_cost}")
 
+    required_item = None
+    material_rows = _section_token_groups(text, "lottery use need item", implicit_end=True)
+    if material_rows:
+        if len(material_rows) != 1 or len(material_rows[0]) != 2:
+            raise ValueError(f"invalid lottery material shape source={item_id}")
+        material_id, material_count = (
+            _parse_int(value, context=f"lottery material source={item_id}") for value in material_rows[0]
+        )
+        if not 1 <= material_id <= 0xFFFFFFFF or not 1 <= material_count <= 0xFFFFFFFF:
+            raise ValueError(f"invalid lottery material source={item_id} item={material_id} count={material_count}")
+        required_item = SealingRemovalItem(material_id, material_count)
+
     sections = _section_token_groups(text, "int data")
     if not sections:
         raise ValueError("missing [int data] source=%d" % item_id)
@@ -407,6 +433,7 @@ def parse_lottery_container_text(
         candidates=_validate_candidate_values(item_id, candidates, group_name="int data"),
         source_path=str(source_path or ""),
         gold_cost=gold_cost,
+        required_item=required_item,
     )
 
 
@@ -537,12 +564,16 @@ def _deliverable_candidates(
 ) -> tuple[tuple[RandomRewardCandidate, ...], int]:
     accepted: list[RandomRewardCandidate] = []
     filtered = 0
+    unavailable = unavailable_job_reward_ids()
     for candidate in candidates:
         if candidate.item_id == 0:
             if allow_gold:
                 accepted.append(candidate)
             else:
                 filtered += 1
+            continue
+        if candidate.item_id in unavailable:
+            filtered += 1
             continue
         metadata = resolve_item_metadata(candidate.item_id)
         if candidate.item_id < 0 or metadata.item_kind not in {"equipment", "stackable"}:
@@ -601,6 +632,8 @@ def _load_index_from_shared_reader() -> RandomContainerIndex:
     filtered_reward_count = 0
 
     for item_id, source_path in entries:
+        if item_id in UNAVAILABLE_JOB_CONTAINERS:
+            continue
         text = pvf_runtime.read_text(source_path)
         stackable_type = _first_section_token(text, "stackable type")
         if stackable_type not in (*LOTTERY_TYPES, RANDOM_BOX_TYPE):
@@ -698,6 +731,8 @@ def _resolve_single_container(
     """Load only one requested lottery/random box on the normal game path."""
     global _INDEX
     template_id = int(item_id) & 0xFFFFFFFF
+    if template_id in UNAVAILABLE_JOB_CONTAINERS:
+        return None, None
     with _LOCK:
         existing = _INDEX
         if existing is not None and existing.scanned_stackable_count > 0:

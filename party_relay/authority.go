@@ -18,24 +18,30 @@ type Member struct {
 	Active bool   `json:"active"`
 }
 type Snapshot struct {
-	Boot    string   `json:"boot"`
-	Version uint64   `json:"version"`
-	Issued  int64    `json:"issued_ms"`
-	Lease   int64    `json:"lease_ms"`
-	Members []Member `json:"members"`
-	Pending []Member `json:"pending"`
-	MAC     string   `json:"mac"`
+	Boot                 string   `json:"boot"`
+	Version              uint64   `json:"version"`
+	Issued               int64    `json:"issued_ms"`
+	Lease                int64    `json:"lease_ms"`
+	Members              []Member `json:"members"`
+	Pending              []Member `json:"pending"`
+	MAC                  string   `json:"mac"`
+	idleProbePolicy      bool
+	establishedUDPBudget bool
+	warmProbeMembers     map[uint32]bool
+	town                 map[uint32]bool
+	mediaGate            peerMediaGate
 }
 
 func (s Snapshot) body() []byte {
 	// Authority MAC v1: fixed struct field order, decimal integers, ASCII boot,
 	// explicit empty arrays, ID-sorted rows and an empty MAC string.
-	s.MAC=""
-	s.Members=append([]Member{},s.Members...)
-	s.Pending=append([]Member{},s.Pending...)
-	sort.Slice(s.Members,func(i,j int)bool{return s.Members[i].ID<s.Members[j].ID})
-	sort.Slice(s.Pending,func(i,j int)bool{return s.Pending[i].ID<s.Pending[j].ID})
-	b,_:=json.Marshal(s);return b
+	s.MAC = ""
+	s.Members = append([]Member{}, s.Members...)
+	s.Pending = append([]Member{}, s.Pending...)
+	sort.Slice(s.Members, func(i, j int) bool { return s.Members[i].ID < s.Members[j].ID })
+	sort.Slice(s.Pending, func(i, j int) bool { return s.Pending[i].ID < s.Pending[j].ID })
+	b, _ := json.Marshal(s)
+	return b
 }
 func (s *Snapshot) sign(key []byte) {
 	m := hmac.New(sha256.New, key)
@@ -44,16 +50,22 @@ func (s *Snapshot) sign(key []byte) {
 }
 
 type Authority struct {
-	mu                 sync.RWMutex
-	boot               string
-	version            uint64
-	expires, heartbeat time.Time
-	members            map[uint32]Member
-	pending            map[uint32]Member
-	tombstones         map[uint32]uint64
-	key                []byte
-	allowed            map[uint32]bool
-	purge              func([]uint32)
+	traffic              mediaTraffic
+	mu                   sync.RWMutex
+	boot                 string
+	version              uint64
+	idleProbePolicy      bool
+	establishedUDPBudget bool
+	warmProbeMembers     map[uint32]bool
+	town                 map[uint32]bool
+	mediaGate            peerMediaGate
+	expires, heartbeat   time.Time
+	members              map[uint32]Member
+	pending              map[uint32]Member
+	tombstones           map[uint32]uint64
+	key                  []byte
+	allowed              map[uint32]bool
+	purge                func([]uint32)
 }
 
 func newAuthority(boot string, key []byte, ids []uint32, purge func([]uint32)) *Authority {
@@ -71,7 +83,7 @@ func (a *Authority) apply(s Snapshot, now time.Time) error {
 		return errors.New("untrusted/expired authority snapshot")
 	}
 	changed := false
-	affected:=[]uint32{}
+	affected := []uint32{}
 	a.mu.Lock()
 	defer func() {
 		a.mu.Unlock()
@@ -100,26 +112,41 @@ func (a *Authority) apply(s Snapshot, now time.Time) error {
 		}
 		pending[r.ID] = r
 	}
-	changedScopes:=map[[2]uint64]bool{}
+	changedScopes := map[[2]uint64]bool{}
 	for id, old := range a.members {
 		if next[id] != old {
 			if next[id].ID == 0 || next[id].Scope != old.Scope || next[id].Epoch != old.Epoch || (old.Active && !next[id].Active) {
 				a.tombstones[id] = old.Epoch
 			}
 			changed = true
-			changedScopes[[2]uint64{old.Scope,old.Epoch}]=true
+			changedScopes[[2]uint64{old.Scope, old.Epoch}] = true
 		}
 	}
-	for id,old:=range a.members {
-		if changedScopes[[2]uint64{old.Scope,old.Epoch}] {affected=append(affected,id)}
+	for id, old := range a.members {
+		if changedScopes[[2]uint64{old.Scope, old.Epoch}] {
+			affected = append(affected, id)
+		}
 	}
 	// Purge affected old scopes before ACK. Other teams retain their queues and
 	// in-progress reassemblies. The global authority lock is released first.
+	if changed || len(next) != len(a.members) {
+		a.traffic.install(next)
+	}
 	a.members = next
 	a.pending = pending
 	a.version = s.Version
+	a.idleProbePolicy = s.idleProbePolicy
+	a.establishedUDPBudget = s.establishedUDPBudget
+	a.warmProbeMembers = s.warmProbeMembers
+	a.town = s.town
+	for id := range a.town {
+		if !next[id].Active {
+			delete(a.town, id)
+		}
+	}
 	a.heartbeat = now
 	a.expires = now.Add(time.Duration(min(s.Lease, s.Issued+s.Lease-now.UnixMilli())) * time.Millisecond)
+	a.installMediaGate(s, now)
 	return nil
 }
 func (a *Authority) permits(h Header, now time.Time) bool {
@@ -128,8 +155,12 @@ func (a *Authority) permits(h Header, now time.Time) bool {
 	return a.permitsLocked(h, now)
 }
 func (a *Authority) permitsLocked(h Header, now time.Time) bool {
-	s, t := a.members[h.Source], a.members[h.Target]
-	return now.Before(a.expires) && now.Sub(a.heartbeat) < 3*time.Second && h.Source != h.Target && s.ID != 0 && t.ID != 0 && s.Active && t.Active && s.Scope == t.Scope && s.Epoch == t.Epoch && h.Scope == s.Scope && h.Epoch == s.Epoch
+	return now.Before(a.expires) && now.Sub(a.heartbeat) < 3*time.Second && permitsMemberRoute(a.members, h)
+}
+
+func permitsMemberRoute(members map[uint32]Member, h Header) bool {
+	s, t := members[h.Source], members[h.Target]
+	return h.Source != h.Target && s.ID != 0 && t.ID != 0 && s.Active && t.Active && s.Scope == t.Scope && s.Epoch == t.Epoch && h.Scope == s.Scope && h.Epoch == s.Epoch
 }
 func (a *Authority) route(source, target uint32, now time.Time) (Member, bool) {
 	a.mu.RLock()

@@ -1,6 +1,7 @@
 """C1/0066 hatch one creature egg in Pet inventory list 7."""
 from __future__ import annotations
 
+import sqlite3
 import struct
 from typing import Any
 
@@ -36,19 +37,26 @@ def handle_hatch_creature_0066(
     base = "C1/0066 HATCH_CREATURE plain_len=%d" % len(body or b"")
     if parsed is None:
         return [server._codec_response(1, HATCH_CREATURE_OPCODE, build_hatch_creature_ack(False))], base + "; reject=malformed"
-    detail = resolve_selected_character_detail(server, session)
+    detail = resolve_selected_character_detail(server, session, maintain_inventory=False)
     cid = int(detail.get("character_id") or 0)
-    if cid <= 0:
+    if cid <= 0 or detail.get("record") is None:
         return [server._codec_response(1, HATCH_CREATURE_OPCODE, build_hatch_creature_ack(False))], base + "; reject=no_character"
     repo = server._repo()
-    source = repo.get_inventory_item_at(cid, list_type=PET_LIST_TYPE, slot_index=parsed["slot_index"])
-    source_id = int(source.get("item_template_id") or 0) if source else 0
-    ok, note, result = repo.hatch_pet_egg(
-        cid,
-        list_type=PET_LIST_TYPE,
-        slot_index=parsed["slot_index"],
-        expected_item_id=source_id,
-    )
+    database_errors = (sqlite3.Error,)
+    if getattr(repo, "mysql_backend", None) is not None:
+        from pymysql import MySQLError
+        database_errors += (MySQLError,)
+    try:
+        source = repo.get_inventory_item_at(cid, list_type=PET_LIST_TYPE, slot_index=parsed["slot_index"])
+        source_id = int(source.get("item_template_id") or 0) if source else 0
+        ok, note, result = repo.hatch_pet_egg(
+            cid,
+            list_type=PET_LIST_TYPE,
+            slot_index=parsed["slot_index"],
+            expected_item_id=source_id,
+        )
+    except database_errors as exc:
+        ok, note = False, "pet_hatch_storage_error:%s" % type(exc).__name__
     if not ok:
         return [server._codec_response(1, HATCH_CREATURE_OPCODE, build_hatch_creature_ack(False))], base + "; reject=%s" % note
     pet_rows = repo.list_inventory_items(cid, list_type=PET_LIST_TYPE)

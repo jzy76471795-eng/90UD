@@ -8,10 +8,11 @@ import (
 )
 
 type Packet struct {
-	H    Header
-	Data []byte
-	At   time.Time
-	UDP  bool // Session probes must return over the transport they measured.
+	H          Header
+	Data       []byte
+	At         time.Time
+	UDP        bool // Session probes must return over the transport they measured.
+	OrderedWSS bool // Both endpoints negotiated reliable record references for this authenticated WSS pair.
 }
 
 // One complete current measurement for each carrier. The old 16 KiB bound
@@ -27,6 +28,19 @@ type Queue struct {
 	budget                 *Budget
 	limitCount, limitBytes int
 }
+
+type queueOffer uint8
+
+const (
+	queueAccepted queueOffer = iota
+	queueClosed
+	queueCountLimit
+	queueByteLimit
+	queueOfferExpired
+	queueSharedBudgetLimit
+	queueWriteExpired
+	queueReasonCount
+)
 
 func newQueue() *Queue                { return &Queue{wake: make(chan struct{}, 1)} }
 func newBudgetQueue(b *Budget) *Queue { q := newQueue(); q.budget = b; return q }
@@ -44,7 +58,7 @@ func (q *Queue) dropLocked() {
 	q.bytes = 0
 }
 func (q *Queue) put(p Packet) bool {
-	return q.offer(p, false)
+	return q.offer(p, false) == queueAccepted
 }
 
 // Capability probes are replaceable measurements, never native game data.
@@ -53,10 +67,10 @@ func (q *Queue) putProbe(p Packet) bool {
 	if p.H.Source == 0 || !isSessionProbe(p.H, p.H.Source) {
 		return false
 	}
-	return q.offer(p, true)
+	return q.offer(p, true) == queueAccepted
 }
 
-func (q *Queue) offer(p Packet, expendable bool) bool {
+func (q *Queue) offer(p Packet, expendable bool) queueOffer {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	count, bytes := q.limitCount, q.limitBytes
@@ -66,9 +80,22 @@ func (q *Queue) offer(p Packet, expendable bool) bool {
 	if bytes == 0 {
 		bytes = 256 * 1024
 	}
-	if q.closed || len(q.items) >= count || q.bytes+len(p.Data) > bytes || (!p.At.IsZero() && time.Since(p.At) >= 100*time.Millisecond) || (q.budget != nil && !q.budget.reserve(int64(len(p.Data)))) {
+	reason := queueAccepted
+	switch {
+	case q.closed:
+		reason = queueClosed
+	case len(q.items) >= count:
+		reason = queueCountLimit
+	case q.bytes+len(p.Data) > bytes:
+		reason = queueByteLimit
+	case !p.At.IsZero() && time.Since(p.At) >= 100*time.Millisecond:
+		reason = queueOfferExpired
+	case q.budget != nil && !q.budget.reserve(int64(len(p.Data))):
+		reason = queueSharedBudgetLimit
+	}
+	if reason != queueAccepted {
 		if expendable {
-			return false
+			return reason
 		}
 		q.closed = true
 		q.dropLocked()
@@ -76,7 +103,7 @@ func (q *Queue) offer(p Packet, expendable bool) bool {
 		case q.wake <- struct{}{}:
 		default:
 		}
-		return false
+		return reason
 	}
 	q.items = append(q.items, p)
 	q.bytes += len(p.Data)
@@ -84,7 +111,7 @@ func (q *Queue) offer(p Packet, expendable bool) bool {
 	case q.wake <- struct{}{}:
 	default:
 	}
-	return true
+	return queueAccepted
 }
 func (q *Queue) pop() (Packet, bool) {
 	q.mu.Lock()
@@ -101,7 +128,30 @@ func (q *Queue) pop() (Packet, bool) {
 	}
 	return p, true
 }
-func (q *Queue) clear()       { q.mu.Lock(); q.dropLocked(); q.mu.Unlock() }
+func (q *Queue) clear() { q.mu.Lock(); q.dropLocked(); q.mu.Unlock() }
+
+func (q *Queue) purgeInactiveRoutes(isCurrent func(Header) bool) uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	kept := q.items[:0]
+	removedBytes := 0
+	for _, p := range q.items {
+		if isCurrent(p.H) {
+			kept = append(kept, p)
+		} else {
+			removedBytes += len(p.Data)
+		}
+	}
+	removed := len(q.items) - len(kept)
+	clear(q.items[len(kept):])
+	q.items = kept
+	q.bytes -= removedBytes
+	if q.budget != nil {
+		q.budget.bytes.Add(-int64(removedBytes))
+	}
+	return uint64(removed)
+}
+
 func (q *Queue) failed() bool { q.mu.Lock(); defer q.mu.Unlock(); return q.closed }
 func (q *Queue) fail() {
 	q.mu.Lock()

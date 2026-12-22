@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"modernc.org/sqlite"
 	"newadmin/internal/adminapi"
@@ -69,7 +70,7 @@ func recordSource(from, note string, order int, fields map[string]string) record
 		if !ok {
 			expression = "''"
 		}
-		columns = append(columns, expression+" AS "+name)
+		columns = append(columns, expression+" AS `"+name+"`")
 	}
 	return recordSQLSource{query: "SELECT " + strings.Join(columns, ",") + " FROM " + from, note: note}
 }
@@ -199,9 +200,37 @@ func (s *Service) records(w http.ResponseWriter, r *http.Request) {
 		kind = "all"
 	}
 	switch kind {
+	case "cdk":
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		q := r.URL.Query()
+		page, err := s.cdkRedemptionPage(ctx, mysqlRecordFilter{
+			from: from, to: to, page: p, size: size, direction: q.Get("direction"),
+			account: strings.TrimSpace(q.Get("account")), keyword: strings.TrimSpace(q.Get("keyword")),
+		})
+		if err != nil {
+			writeError(w, err, "")
+			return
+		}
+		write(w, 200, adminapi.Envelope{OK: true, Data: page})
+		return
 	case "all", "mail", "cera", "scene", "chat":
 	default:
 		writeError(w, fail(400, "unknown_record", "记录类型无效"), "")
+		return
+	}
+	if s.mysqlGMAccounts != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		page, e := s.mysqlRecordPage(ctx, mysqlRecordFilter{
+			kind: kind, from: from, to: to, page: p, size: size, direction: r.URL.Query().Get("direction"),
+			account: strings.TrimSpace(r.URL.Query().Get("account")), keyword: strings.TrimSpace(r.URL.Query().Get("keyword")),
+		})
+		if e != nil {
+			writeError(w, e, "")
+			return
+		}
+		write(w, 200, adminapi.Envelope{OK: true, Data: page})
 		return
 	}
 	db, err := s.reader.open()

@@ -10,6 +10,7 @@ from time import monotonic
 
 from .ingress_protocol import (N_JOIN_REQUEST, C_JOIN_RAID_VIA_PARTY, C_JOIN_RAID_APPROVAL,
     encode_join_request_notice, join_approval_ack_extra, parse_join_request, parse_join_approval_request)
+from .native_party import NativePublicationPending
 from .runtime import RaidError
 
 PENDING_JOIN_SECONDS = 120  # Server timeout policy, not a recovered native enum.
@@ -317,7 +318,7 @@ class NativeJoin:
                 self.service.require_session(entry, session, cid, account)
                 actor = self.service.native_lobby.lookup(session, cid)
                 if getattr(session, '_raid_native_approval_pending', None) is not None:
-                    raise RaidError('native approval success ACK has not been delivered')
+                    raise NativePublicationPending('native approval success ACK has not been delivered')
                 groups.setdefault(member.group if member.group else ('unassigned', cid), []).append(actor)
             waiting = False
             for actors in groups.values():
@@ -329,7 +330,7 @@ class NativeJoin:
                             self.service.native_lobby.queue_peer(recipient.session, subject.session)
                             waiting = True
             if waiting:
-                raise RaidError('native same-group selected actor bodies are awaiting recipient delivery')
+                raise NativePublicationPending('native same-group selected actor bodies are awaiting recipient delivery')
 
     def forget_session(self, session):
         with self.service._lock:

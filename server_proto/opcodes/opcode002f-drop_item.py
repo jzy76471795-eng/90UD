@@ -38,6 +38,7 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.chain_loader import load_chain
 from game.character.inventory_item_view import InventoryItemView
 from game.character.payloads import build_item_list_mode0
@@ -283,7 +284,9 @@ class DropItem002FService:
             notes.append("000E/%s list=%s slot=%s" % (mode_e, list_type, slot))
         if main_discard_in_run:
             delete_item = load_chain("opcode0012-delete_item.py")
-            pkt_done, mode_done = self._emit(0, 0x0012, delete_item.build_delete_item_completion_0012(), "codec")
+            pkt_done, mode_done = self._emit(
+                0, 0x0012, delete_item.build_delete_item_completion_0012(quiet=True), "codec",
+            )
             packets.append(pkt_done)
             notes.append("0012_COMPLETE/%s clear_inventory_wait" % mode_done)
 
@@ -303,6 +306,9 @@ class DropItem002FService:
                 )
                 pkt_d, mode_d = self._emit(0, 0x000D, body_d, "codec")
                 packets.append(pkt_d)
+                append_inventory_refresh_locks(
+                    self.server, repo, cid, 0, packets, notes,
+                )
                 notes.append("000D/%s entries=%d" % (mode_d, len(items)))
             except Exception as exc:
                 notes.append("000D_err=%r" % (exc,))

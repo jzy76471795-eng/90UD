@@ -8,14 +8,13 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,13 +22,18 @@ import (
 )
 
 type launcherService struct {
-	manager   *Service
-	key       *rsa.PrivateKey
-	host      string
-	slots     chan struct{}
-	downloads chan struct{}
-	rateMu    sync.Mutex
-	rates     map[string]launcherRate
+	noticeCache         launcherNoticeCache
+	patchSignatures     launcherPatchSignatureCache
+	manager             *Service
+	mysqlAccounts       *sql.DB
+	mysqlCDK            *sql.DB
+	key                 *rsa.PrivateKey
+	host                string
+	slots               chan struct{}
+	downloads           chan struct{}
+	announcementStreams chan struct{}
+	rateMu              sync.Mutex
+	rates               map[string]launcherRate
 }
 type launcherRate struct {
 	start time.Time
@@ -62,10 +66,16 @@ func (s *Service) LauncherHandler() (http.Handler, error) {
 	if !ok || key.N.BitLen() < 2048 {
 		return nil, fmt.Errorf("launcher signing identity requires RSA 2048 or stronger")
 	}
-	if err := s.validateLauncherMigration(context.Background()); err != nil {
-		return nil, err
+	l := newLauncherService(s, key, ip.String())
+	if s.config.usesMySQL() {
+		l.mysqlAccounts = s.mysqlGMAccounts
+		l.mysqlCDK = s.mysqlGMAccounts
+	} else {
+		if err := s.validateLauncherMigration(context.Background()); err != nil {
+			return nil, err
+		}
 	}
-	return newLauncherService(s, key, ip.String()), nil
+	return s.launcherTraffic.observe(l), nil
 }
 
 // Retiring a worker must never silently discard queued awards or enabled legacy
@@ -100,10 +110,15 @@ CREATE TABLE IF NOT EXISTS launcher_security_questions(account_id INTEGER PRIMAR
 }
 
 func newLauncherService(s *Service, key *rsa.PrivateKey, host string) *launcherService {
-	return &launcherService{manager: s, key: key, host: host, slots: make(chan struct{}, 3), downloads: make(chan struct{}, 3), rates: map[string]launcherRate{}}
+	return &launcherService{manager: s, key: key, host: host, slots: make(chan struct{}, 3), downloads: make(chan struct{}, 3), announcementStreams: make(chan struct{}, 256), rates: map[string]launcherRate{}}
 }
 
 func (l *launcherService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	mysqlMode := l.manager.config.usesMySQL()
+	if r.Method == http.MethodGet && r.URL.Path == "/launcher/v1/client-repair" && r.TLS != nil {
+		l.redirectClientRepair(w, r)
+		return
+	}
 	if r.URL.Path == "/recharge" {
 		l.serveRecharge(w, r)
 		return
@@ -120,10 +135,20 @@ func (l *launcherService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if r.TLS == nil {
 		err = fail(426, "HTTPS_REQUIRED", "HTTPS required")
+	} else if mysqlMode && !mysqlRehearsalLauncherRoute(r) {
+		err = fail(503, "MYSQL_ENDPOINT_UNAVAILABLE", "endpoint unavailable for MySQL")
+		if l.manager.config.MySQLRehearsal != nil {
+			err = fail(503, "MYSQL_REHEARSAL_ENDPOINT_UNAVAILABLE", "endpoint unavailable for MySQL rehearsal")
+		}
 	} else {
 		ip, e := launcherRemoteIP(r)
 		if e != nil {
 			err = e
+		} else if r.URL.Path == launcherAnnouncementStream {
+			err = l.serveAnnouncementStream(w, r, ip, announcementHeartbeat)
+			if err == nil {
+				return
+			}
 		} else {
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			defer cancel()
@@ -138,6 +163,10 @@ func (l *launcherService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		status = failure.Status
 		result = map[string]any{"error": map[string]string{"code": failure.Code, "message": failure.Message}}
+	}
+	if document, ok := result.(launcherNoticeDocument); ok && err == nil && status == http.StatusOK {
+		writeLauncherNotice(w, r, document)
+		return
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(result)
@@ -256,24 +285,15 @@ func (l *launcherService) release() { <-l.slots }
 
 func (l *launcherService) engine(ctx context.Context, action string, body any, out any) error {
 	// Read the current per-process control token; it is never sent to players.
-	raw, err := os.ReadFile(l.manager.config.ControlEndpointFile)
-	if err != nil || len(raw) > 16384 {
+	endpoint, err := l.manager.game.resolveEndpoint(ctx, 16, false)
+	if err != nil {
 		return fail(503, "SERVER_NOT_READY", "game service unavailable")
-	}
-	var endpoint struct {
-		Version int    `json:"api_version"`
-		Host    string `json:"host"`
-		Port    int    `json:"port"`
-		Token   string `json:"token"`
-	}
-	if json.Unmarshal(raw, &endpoint) != nil || endpoint.Version != 1 || endpoint.Port < 1 || endpoint.Port > 65535 || len(endpoint.Token) < 16 || (endpoint.Host != "127.0.0.1" && endpoint.Host != "localhost" && endpoint.Host != "0.0.0.0") {
-		return fail(503, "SERVER_NOT_READY", "invalid game endpoint")
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+strconv.Itoa(endpoint.Port)+"/api/v1/launcher/"+action, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint.address()+"/api/v1/launcher/"+action, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -291,7 +311,7 @@ func (l *launcherService) engine(ctx context.Context, action string, body any, o
 		return fail(503, "SERVER_NOT_READY", "game service unavailable")
 	}
 	defer resp.Body.Close()
-	raw, err = io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
 	if err != nil || len(raw) > 2<<20 {
 		return fail(502, "SERVER_NOT_READY", "incomplete game response")
 	}
@@ -329,6 +349,25 @@ func (l *launcherService) identity(ctx context.Context, r *http.Request, ip stri
 	if !strings.HasPrefix(auth, "Bearer ") || len(auth) > 4103 {
 		return id, fail(401, "AUTH_FAILED", "game login required")
 	}
+	policyDB := l.accountsDatabase()
+	switch r.URL.Path {
+	case "/launcher/v1/sessions/current", "/launcher/v1/pvf/key":
+	case "/launcher/v1/announcements", "/launcher/v1/announcements/receipt", launcherAnnouncementStream,
+		"/launcher/v1/adventure/collection", "/launcher/v1/adventure/operation", "/launcher/v1/party-relay/grants",
+		"/launcher/v1/assist":
+		if l.mysqlAccounts != nil && !l.manager.config.usesMySQL() {
+			return id, fail(503, "ACCOUNT_STORAGE_UNAVAILABLE", "endpoint requires the current account database")
+		}
+	case "/launcher/v1/cdk/characters", "/launcher/v1/cdk/redemptions":
+		policyDB = l.cdkDatabase()
+		if l.mysqlAccounts != nil && l.mysqlAccounts != policyDB {
+			return id, fail(503, "ACCOUNT_STORAGE_UNAVAILABLE", "endpoint requires the current account database")
+		}
+	default:
+		if l.mysqlAccounts != nil {
+			return id, fail(503, "ACCOUNT_STORAGE_UNAVAILABLE", "endpoint requires the current account database")
+		}
+	}
 	err := l.engine(ctx, "resolve", map[string]any{"token": strings.TrimPrefix(auth, "Bearer "), "remote_ip": ip}, &id)
 	if err != nil {
 		return id, err
@@ -336,7 +375,7 @@ func (l *launcherService) identity(ctx context.Context, r *http.Request, ip stri
 	if id.AccountID < 1 || id.RemoteIP != ip {
 		return id, fail(401, "AUTH_FAILED", "invalid game identity")
 	}
-	err = l.policy(ctx, l.manager.store.db, id.AccountID, ip, id.DeviceID, true)
+	err = l.policy(ctx, policyDB, id.AccountID, ip, id.DeviceID, true)
 	return id, err
 }
 
@@ -364,11 +403,11 @@ func (l *launcherService) dispatch(ctx context.Context, r *http.Request, ip stri
 		return result, 200, err
 	}
 	if path == "/launcher/v1/registration" && method == "GET" {
-		doc, err := l.registrationPolicy(ctx, l.manager.store.db)
+		doc, err := l.registrationPolicy(ctx, l.accountsDatabase())
 		return map[string]any{"closed": doc.Closed, "code_required": doc.CodeRequired}, 200, err
 	}
 	if path == "/launcher/v1/multi-open" && method == "GET" {
-		doc, err := getGameConfig(ctx, l.manager.store.db, "multiOpenPolicy")
+		doc, err := getGameConfig(ctx, l.accountsDatabase(), "multiOpenPolicy")
 		enabled := doc["enabled"] != false
 		limit := 1
 		if enabled {
@@ -394,6 +433,14 @@ func (l *launcherService) dispatch(ctx context.Context, r *http.Request, ip stri
 	if path == "/launcher/v1/sessions" && method == "POST" {
 		result, err := l.createSession(ctx, r, ip)
 		return result, 201, err
+	}
+	if path == clientReleasePlayer && method == http.MethodGet {
+		after := r.URL.Query().Get("after")
+		if _, err := hex.DecodeString(after); after != "" && (len(after) != 24 || err != nil) {
+			return nil, 400, fail(400, "CLIENT_RELEASE_CURSOR", "客户端发布记录编号无效")
+		}
+		result, err := l.activeClientRelease(ctx, after)
+		return result, 200, err
 	}
 	if path == "/launcher/v1/pvf/latest" && method == "GET" {
 		result, err := l.pvfLatest(ctx)
@@ -434,7 +481,7 @@ func (l *launcherService) dispatch(ctx context.Context, r *http.Request, ip stri
 		err = l.engine(ctx, "relay_grant", map[string]any{"request_id": rid, "token": strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), "remote_ip": ip}, &result)
 		return result, 200, err
 	case path == "/launcher/v1/assist" && method == "POST":
-		body, err := launcherBody(r, []string{"action", "request_id"}, "pickup", "target", "rarities")
+		body, err := launcherBody(r, []string{"action", "request_id"}, "pickup", "target", "rarities", "pickup_session")
 		if err != nil {
 			return nil, 400, err
 		}

@@ -5,6 +5,7 @@ import struct
 from dataclasses import dataclass
 from typing import Any
 
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.chain_loader import load_chain
 from game.character.equipment_regeneration_index import (
     EquipmentRegenerationIndex,
@@ -307,6 +308,9 @@ class RegenerationRandomOption0197Service:
         )
         full_packet, full_mode = self._emit(0, 0x000D, full_body)
         packets.append(full_packet)
+        append_inventory_refresh_locks(
+            self.server, repo, character_id, 0, packets, notes,
+        )
         notes.append(
             "000D_list0/%s entries=%d param=%d plain_len=%d"
             % (full_mode, len(full_views), list_param16, len(full_body))

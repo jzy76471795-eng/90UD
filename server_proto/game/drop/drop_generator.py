@@ -21,6 +21,7 @@ import os
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from game.character.item_metadata import resolve_item_metadata
+from game.content_blocking import is_unavailable_job_reward
 from game.drop.area_material_drop import area_material_item_id, roll_area_material_item
 from game.drop.dnf_lcg import DnfLcg, roll_weighted_occurrences
 from game.drop.equip_stackable_pools import get_equip_stackable_pools
@@ -49,9 +50,9 @@ def _env_bool(name: str, default: bool = True) -> bool:
 
 
 def _allow_configured_item(item_id: int) -> bool:
-    """Only accept IDs registered by equipment.lst or stackable.lst."""
+    """Allow only registered items compatible with the current client."""
     iid = int(item_id)
-    if iid <= 0:
+    if iid <= 0 or is_unavailable_job_reward(iid):
         return False
     try:
         return get_equip_stackable_pools().is_registered_item(iid)

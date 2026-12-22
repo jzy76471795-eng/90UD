@@ -60,6 +60,8 @@ class Cycle:
     first: object = None
     previous: object = None
     queued_at: float = field(default_factory=monotonic)
+    life_revisions: dict = field(default_factory=dict)
+    member_life_reports: dict = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -83,6 +85,10 @@ class Run:
 
 
 class NormalPartyRuns:
+    # RaidSquadRuns has its own initializer. An absent optional transport
+    # must use the normal server writer for both ordinary and raid actors.
+    equipment_profile_port = None
+    profile_shadow = None
     def __init__(self, parties):
         self.parties, self.server = parties, parties.server
         self._lock, self._scope = RLock(), local()
@@ -90,6 +96,12 @@ class NormalPartyRuns:
         self.packet_key = _packet_key
         from game.normal_party_profiles import build_profiles
         self.profile_builder = build_profiles
+        self.equipment_profile_port = None
+        self.profile_shadow = None
+        import os
+        if os.environ.get('NINETYUS_PROFILE_SHADOW')=='1':
+            from game.character.profile_shadow import ProfileShadow
+            self.profile_shadow=ProfileShadow()
 
     @contextmanager
     def _metadata(self):
@@ -250,6 +262,11 @@ class NormalPartyRuns:
             member = self._member(run, session)
             if run.generations.get(member.selection[0]) == getattr(session, 'dungeon_run_generation', None):
                 self.detach(session)
+                # A sole survivor continuing via the native result menu has
+                # no group-return ticket. Retire its completed board here.
+                cards = getattr(self.parties, 'cards', None)
+                if cards is not None and not self._members(run):
+                    cards.forget(session)
 
     def route(self, opcode, body, session):
         if opcode == 0x10:
@@ -263,9 +280,16 @@ class NormalPartyRuns:
                 return ([self.server._codec_response(1, 0x2d, b'\0')] if opcode == 0x2d else []), 'ordinary shared scene cancellation pending'
             cycle = run.cycle
             if opcode == 0x25:
+                if getattr(session,'_pending_room',None) and member.selection[0] not in cycle.sent:
+                    return [],'reentry waits for actual START_MAP write'
                 if member.selection[0] not in cycle.loaded:
                     self._queue(member, 'loading', run, cycle, body)
                 return [], 'ordinary shared loading queued on the actual member thread'
+            if getattr(getattr(session,'_pending_room',None),'live',False):
+                if opcode == 0x27:
+                    return [], 'live reentry awaits confirmed combat projection'
+                if opcode == 0x2d:
+                    return [self.server._codec_response(1,0x2d,b'\0')], 'live reentry cannot initiate movement'
             if opcode == 0x27:
                 if not self._scene(run, member) or member.selection[0] not in cycle.loaded:
                     return [], 'ordinary shared combat awaits owned scene loading'
@@ -316,6 +340,23 @@ class NormalPartyRuns:
         dungeon = parsed['dungeon_id']
         if type(dungeon) is not int or not 1 <= dungeon <= 65535 or parsed['difficulty'] not in range(6):
             raise ValueError('invalid ordinary shared dungeon selection')
+
+        # The native handler resolves a one-shot linked selection independently
+        # for each actor. Preview only immutable fields; each real SELECT still
+        # performs the authorization and consumes its own pending transition.
+        if any(getattr(m.session, 'linked_dungeon_retry_pending', None) is not None for m in members):
+            from types import SimpleNamespace
+            resolve = load_chain('helper-dungeon_linked_chain.py').resolve_linked_dungeon_retry
+            targets = set()
+            for m in members:
+                s = m.session
+                snapshot = SimpleNamespace(linked_dungeon_retry_pending=getattr(s, 'linked_dungeon_retry_pending', None),
+                    dungeon_run_generation=getattr(s, 'dungeon_run_generation', None),
+                    selected_character_id=getattr(s, 'selected_character_id', None))
+                targets.add(resolve(snapshot, dungeon, parsed['difficulty'])[0])
+            if len(targets) != 1 or not 1 <= next(iter(targets)) <= 65535:
+                raise RaidError('ordinary group linked destinations disagree')
+            dungeon = targets.pop()
         self.parties._peer_addresses(m.selection for m in members)
         world = SharedRunWorld(dungeon, tuple(m.character_id for m in members))
         ticket = Ticket(uuid4().hex, dungeon, members)
@@ -402,6 +443,11 @@ class NormalPartyRuns:
                 elif kind == 'cancel':
                     self._restore(m,run,client)
             except Exception as exc:
+                recovering=getattr(m.session,'_pending_room',None)
+                if recovering:
+                    from game.party_reentry import close
+                    close(recovering)
+                    raise OSError('replacement room delivery failed') from None
                 with self._metadata():
                     detail = str(exc).replace('\r',' ').replace('\n',' ')[:512]
                     if m.selection[0] not in run.departed:
@@ -413,6 +459,7 @@ class NormalPartyRuns:
                 if isinstance(exc,OSError):
                     raise
         self._drain_deaths(session,client)
+        self._sync_member_life(member,run,client)
 
     def _prepare(self,m,run,cycle,client):
         preparation_started = monotonic()
@@ -459,7 +506,10 @@ class NormalPartyRuns:
                             client.sendall(p)
                 raise RaidError('native member admission did not commit the shared scene: '+str(native_note))
             room = SharedRunWorld.room_key(s)
-            profiles = self.profile_builder(self.server,m)
+            if self.equipment_profile_port is None and self.profile_shadow is None:
+                profiles = self.profile_builder(self.server,m)
+            else:
+                profiles = self.profile_builder(self.server,m,record_equipment_layout=True)
             with self._metadata():
                 if c in run.departed:
                     return
@@ -485,6 +535,17 @@ class NormalPartyRuns:
                        (m.character_id,run.dungeon_id,(monotonic()-preparation_started)*1000,
                         (preparation_started-cycle.queued_at)*1000))
 
+    def _send_combat_profile(self, member, run, cycle, client, combat):
+        def deliver(native):
+            client.sendall(self.server._codec_response(0,2,native))
+        if self.equipment_profile_port is not None and self.equipment_profile_port.deliver(
+                member,run,cycle,combat,deliver):
+            return
+        deliver(combat)
+        shadow=getattr(self,'profile_shadow',None)
+        if shadow is not None:
+            shadow.observe(member,run,cycle,combat)
+
     def _stage_start(self,m,run,cycle,client):
         with self._metadata():
             if m.selection[0] in cycle.staged:return
@@ -501,7 +562,8 @@ class NormalPartyRuns:
         # real slot membership (01E861C0), then bind peer characters.
         for public,_ in profiles:client.sendall(self.server._codec_response(0,2,public))
         client.sendall(self.server._codec_response(0,9,roster))
-        for _,combat in profiles:client.sendall(self.server._codec_response(0,2,combat))
+        for _,combat in profiles:
+            self._send_combat_profile(m,run,cycle,client,combat)
         with self._metadata():
             if self._owned(run,m) and run.active and run.cycle is cycle:
                 cycle.staged.add(m.selection[0])
@@ -515,6 +577,12 @@ class NormalPartyRuns:
                 self._cancel(run,'shared member expired before START_MAP delivery');return
             packets = cycle.prepared[m.selection[0]]
             split = next(i for i,p in enumerate(packets) if self.packet_key(p) == (0,0x1d))
+        pending=getattr(m.session,'_pending_room',None)
+        if getattr(pending,'live',False):
+            from game.party_reentry import still_clear
+            from game.party_live_checkpoint import ready
+            still_clear(pending)
+            ready(pending,m.session)
         for packet in packets[split:]:client.sendall(packet)
         logger = getattr(self.server,'log',None)
         if cycle.kind == 'entry' and callable(logger):
@@ -562,25 +630,85 @@ class NormalPartyRuns:
             cycle.loaded.add(c)
             self._advance(run,cycle)
 
+    def record_member_life(self, session, alive):
+        # Only the actor's death report or a committed coin revival calls here.
+        with self._metadata():
+            run = self._current(session)
+            if run is None or not run.active:
+                return
+            member = next((p for p in self._members(run) if p.session is session), None)
+            if member is None or not self._scene(run, member):
+                return
+            cycle = run.cycle
+            connection = member.selection[0]
+            if (cycle.previous is not None and connection not in cycle.loaded
+                    and connection not in cycle.loading_tails):
+                # Reports can still belong to the original room while a door
+                # request is pending, including when the native door refuses it.
+                cycle = cycle.previous
+            if ((connection not in cycle.loaded and connection not in cycle.loading_tails)
+                    or SharedRunWorld.room_key(session) != cycle.room):
+                return
+            revision, previous = cycle.member_life_reports.get(member.character_id, (0, None))
+            if previous != alive:
+                cycle.member_life_reports[member.character_id] = (revision + 1, alive)
+
+    def _member_life(self, run, cycle, member, *, reconstruct=False):
+        # Native skill revival has no target acknowledgement on the game session.
+        # Evidence from another visit cannot establish this actor's current pose.
+        if reconstruct and (not self._scene(run, member) or SharedRunWorld.room_key(member.session) != cycle.room):
+            return 0, None
+        return cycle.member_life_reports.get(member.character_id, (0, None))
+
+    def _sync_member_life(self, member, run, client):
+        """Publish accepted death/revive changes through the receiving member's codec."""
+        connection = member.selection[0]
+        with self._metadata():
+            cycle = run.cycle
+            if (connection not in cycle.projected or not self._valid(run)
+                    or not self._scene(run, member)
+                    or SharedRunWorld.room_key(member.session) != cycle.room):
+                return
+            known = cycle.life_revisions.setdefault(connection, {})
+            updates = []
+            for peer in self._members(run):
+                if peer is member or not self._scene(run, peer) or SharedRunWorld.room_key(peer.session) != cycle.room:
+                    continue
+                revision, alive = self._member_life(run, cycle, peer)
+                if revision == known.get(peer.character_id, 0):
+                    continue
+                updates.append((peer.character_id, revision, alive))
+        for cid, revision, alive in updates:
+            client.sendall(self.server._codec_response(0, 0x20, struct.pack('<HBB', cid & 0xffff, alive, 0)))
+            known[cid] = revision
+
     def _project(self,m,run,cycle,client):
+        recovering=getattr(m.session,'_pending_room',None)
+        if recovering:
+            from game.party_reentry import finish,committed
+            if not finish(recovering,m,client):return
         with self._metadata():
             if (not self._valid(run) or not self._scene(run,m) or
                     cycle.loaded != self._connections(run) or m.selection[0] in cycle.projected):return
             profiles = tuple(cycle.profiles[p.selection[0]] for p in self._members(run) if p is not m)
             roster = self.parties._roster(run.party)
-            dead = tuple(p.character_id for p in self._members(run)
-                         if getattr(p.session, 'dungeon_death_pending', False)
-                         and getattr(p.session, 'dungeon_death_actor_id', None) == p.character_id)
+            life = {p.character_id: self._member_life(run, cycle, p, reconstruct=True)
+                    for p in self._members(run)}
+            revisions = {cid: revision for cid, (revision, _) in life.items() if cid != m.character_id}
+            restore_life = tuple((cid, alive) for cid, (_, alive) in life.items()
+                                 if alive is not None and (cid != m.character_id or not alive))
         # Keep membership before character binding in both publication phases.
         # Each recipient uses its own codec, never host ciphertext.
         for public,_ in profiles:client.sendall(self.server._codec_response(0,2,public))
         client.sendall(self.server._codec_response(0,9,roster))
-        for _,combat in profiles:client.sendall(self.server._codec_response(0,2,combat))
-        # Restore accepted deaths after loading and actor reconstruction.
-        for cid in dead:
-            client.sendall(self.server._codec_response(0,0x20,struct.pack('<HB',cid,0)))
+        for _,combat in profiles:
+            self._send_combat_profile(m,run,cycle,client,combat)
+        for cid, alive in restore_life:
+            client.sendall(self.server._codec_response(0, 0x20, struct.pack('<HBB', cid & 0xffff, alive, 0)))
+        if recovering:committed(recovering)
         with self._metadata():
             if self._scene(run,m) and run.cycle is cycle:
+                cycle.life_revisions[m.selection[0]] = revisions
                 cycle.projected.add(m.selection[0])
         logger = getattr(self.server,'log',None)
         if callable(logger):
@@ -644,6 +772,17 @@ class NormalPartyRuns:
             if 0 in keys or len(keys) != len(members):
                 return None
             return run.ticket.run_id, keys
+
+    def settlement_ready(self, session):
+        with self._metadata():
+            run = self._current(session)
+            if run is None:
+                return None
+            member = next((row for row in self._members(run) if row.session is session), None)
+            return (member is not None and self._valid(run) and self._scene(run, member)
+                    and self.server.account_id == member.account_id
+                    and member.selection[0] in run.cycle.loaded
+                    and int(getattr(session, 'dungeon_clear_phase', 0) or 0) == 1)
 
     def bind_room(self,session):
         with self._metadata():
@@ -750,6 +889,11 @@ def result_context_for(server, session):
     return service.result_context(session) if service is not None else None
 
 
+def settlement_ready_for(server, session):
+    service = _service(server)
+    return service.settlement_ready(session) if service is not None else None
+
+
 def room_definition_for(server,session,x,y,room):
     s=_service(server)
     if s is None or s._current(session) is None:
@@ -759,6 +903,12 @@ def room_definition_for(server,session,x,y,room):
 def room_plan_for(server,session,key):
     s=_service(server)
     return s.room_plan(session,key) if s else None
+
+def record_member_life(server, session, *, alive):
+    service = _service(server)
+    if service is not None:
+        service.record_member_life(session, alive)
+
 
 def note_actor_death(server,session,row,*,count_for_adventure=False):
     s=_service(server)

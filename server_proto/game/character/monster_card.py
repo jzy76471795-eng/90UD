@@ -3,6 +3,7 @@ from collections import Counter
 from functools import lru_cache
 import json
 import re
+import sqlite3
 from secrets import randbelow
 from time import time
 
@@ -18,6 +19,16 @@ from pvf.pvf_runtime import read_text
 # Tier-up rates from the local 90-compatible reference. The active PVF owns
 # the input limits and weighted output pools.
 TIER_UP_PERCENT = {0: (20, 40, 60, 80), 1: (10, 25, 40), 2: (5, 15), 3: (0,)}
+
+
+def settlement_rejection_errors(repo):
+    errors = (ValueError, sqlite3.Error)
+    if getattr(repo, "mysql_backend", None) is not None:
+        from pymysql import MySQLError
+        from mysql_backend import MySQLWriteGateUnavailable
+
+        errors += (MySQLError, MySQLWriteGateUnavailable)
+    return errors
 
 
 @lru_cache(maxsize=1)

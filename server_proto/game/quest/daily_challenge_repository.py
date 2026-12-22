@@ -1,4 +1,4 @@
-"""SQLite persistence for the current Daily Challenge day."""
+"""Persistence for the current Daily Challenge day."""
 from __future__ import annotations
 
 import threading
@@ -81,6 +81,10 @@ class DailyChallengeRepository:
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
+        if getattr(self.character_repo, "mysql_backend", None) is not None:
+            # MySQL tables are provisioned by the database migration. Do not run
+            # SQLite DDL when projecting claimed entries for a live session.
+            return
         if bool(getattr(self.character_repo, "_daily_challenge_schema_ready", False)):
             return
         with _SCHEMA_LOCK:
@@ -221,8 +225,7 @@ class DailyChallengeRepository:
         if cid <= 0 or not day or not fingerprint:
             raise ValueError("daily challenge state identity is incomplete")
 
-        with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.character_repo.inventory_transaction_scope() as conn:
             parent = conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
@@ -305,8 +308,7 @@ class DailyChallengeRepository:
     ) -> DailyChallengeMutation:
         cid = int(character_id)
         qid = int(quest_id) & 0xFFFF
-        with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.character_repo.inventory_transaction_scope() as conn:
             if not self._run_matches(conn, cid, day_key, pvf_sha256):
                 return DailyChallengeMutation(
                     status="unavailable",
@@ -377,8 +379,7 @@ class DailyChallengeRepository:
     ) -> DailyChallengeClaimReservation:
         cid = int(character_id)
         qid = int(quest_id) & 0xFFFF
-        with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.character_repo.inventory_transaction_scope() as conn:
             if not self._run_matches(conn, cid, day_key, pvf_sha256):
                 return DailyChallengeClaimReservation("unavailable", None)
             row = conn.execute(
@@ -418,7 +419,7 @@ class DailyChallengeRepository:
             return DailyChallengeClaimReservation("reserved", state, entry)
 
     def release_entry_claim(self, *, character_id: int, quest_id: int) -> None:
-        with self.character_repo.open() as conn:
+        with self.character_repo.inventory_transaction_scope() as conn:
             conn.execute(
                 "UPDATE character_daily_challenge_entries "
                 "SET reward_claimed = 0, updated_at = CURRENT_TIMESTAMP "
@@ -437,8 +438,7 @@ class DailyChallengeRepository:
     ) -> DailyChallengeClaimReservation:
         cid = int(character_id)
         group_id = int(group_index)
-        with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.character_repo.inventory_transaction_scope() as conn:
             if not self._run_matches(conn, cid, day_key, pvf_sha256):
                 return DailyChallengeClaimReservation("unavailable", None)
             state = self._load_state_tx(conn, cid)
@@ -508,7 +508,7 @@ class DailyChallengeRepository:
             )
 
     def release_group_claim(self, *, character_id: int, group_index: int) -> None:
-        with self.character_repo.open() as conn:
+        with self.character_repo.inventory_transaction_scope() as conn:
             conn.execute(
                 "UPDATE character_daily_challenge_group_claims "
                 "SET claimed = 0, updated_at = CURRENT_TIMESTAMP "

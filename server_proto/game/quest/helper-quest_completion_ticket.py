@@ -156,6 +156,10 @@ class QuestCompletionTicketRule:
         grade = _normalize_tag(getattr(meta, "grade", ""))
         if self.main_story_only:
             return grade == EPIC_QUEST_GRADE and not int(getattr(meta, "jcq", 0) or 0)
+        if self.action_type == ACHIEVEMENT_CLEAR_ACTION:
+            from game.quest.achievement_refresh import is_player_achievement
+
+            return is_player_achievement(meta)
         if self.awakening_jcq:
             if int(getattr(meta, "jcq", 0) or 0) != self.awakening_jcq:
                 return False
@@ -292,6 +296,9 @@ def auto_complete_quest_completion_ticket(
     current_grow = int(grow_type) & 0xFF
     if not injected_index:
         activate_character_content_blocks(repo, cid, session=session)
+    candidate_ids = rule.quest_ids or None
+    if rule.main_story_only and not injected_index:
+        candidate_ids = index.epic_sequence_ids
     for _pass_index in range(max_passes):
         current_job, current_level, current_grow = _current_character_state(
             server,
@@ -310,6 +317,21 @@ def auto_complete_quest_completion_ticket(
             if int(flag) != 0
         }
         daily_completed_ids = list_today_daily_completion_ids(repo, cid)
+        ticket_route = {}
+        route_only = set()
+        historical = {}
+        if rule.main_story_only and not injected_index:
+            from game.quest.achievement_refresh import archived_achievement_flags
+            historical = archived_achievement_flags(repo, cid)
+            if not any(q in finished_flags or q in historical for q in (3055, 3056, 3057)):
+                # The faction story can precede its optional achievement. Follow only
+                # an unambiguous branch; never complete the achievement with a story ticket.
+                for marker in (3055, 3056, 3057):
+                    quest = index.get_meta(marker)
+                    if quest and any(group and all(q in finished_flags for q in group) for group in quest.pre_groups):
+                        ticket_route[marker] = 1
+                if len(ticket_route) != 1:
+                    ticket_route.clear()
         if injected_index:
             acceptable_ids = index.compute_acceptable(
                 level=current_level,
@@ -329,7 +351,19 @@ def auto_complete_quest_completion_ticket(
                 finished_flags=finished_flags,
                 active_ids=active_ids,
                 daily_completed_ids=daily_completed_ids,
+                archived_flags=historical,
+                candidate_ids=candidate_ids,
             )
+            if ticket_route:
+                route_ids = resolve_acceptable_ids(
+                    level=current_level, job=current_job, grow_type=current_grow,
+                    finished_ids=finished_ids, finished_flags=finished_flags,
+                    archived_flags=historical | ticket_route, active_ids=active_ids,
+                    daily_completed_ids=daily_completed_ids,
+                    candidate_ids=candidate_ids,
+                )
+                route_only = set(route_ids).difference(acceptable_ids)
+                acceptable_ids.extend(q for q in route_ids if q in route_only and rule.matches(q, index.get_meta(q)))
 
         candidates: list[int] = []
         candidate_seen: set[int] = set()
@@ -379,6 +413,7 @@ def auto_complete_quest_completion_ticket(
                     struct.pack("<H", qid),
                     session=session,
                     force_accept=False,
+                    **({"metro_ticket_access": ticket_route} if qid in route_only else {}),
                     reward_policy="state_only",
                     emit_packets=False,
                 )

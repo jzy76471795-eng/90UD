@@ -13,19 +13,26 @@ def record_raid_clear(repo, members):
     """Credit active quest instances for the admitted roster at final settlement."""
     changed_inventory = []
     with repo.inventory_transaction_scope() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS anton_volcano_quest_credit (
-            character_id INTEGER PRIMARY KEY, accepted_at INTEGER NOT NULL
-        )""")
-        conn.execute("""CREATE TRIGGER IF NOT EXISTS clear_anton_credit_on_quest_removal
-            AFTER DELETE ON character_active_quests WHEN OLD.quest_id = 10019
-            BEGIN DELETE FROM anton_volcano_quest_credit WHERE character_id = OLD.character_id; END""")
+        mysql = getattr(conn, "dialect", None) == "mysql"
+        if not mysql:
+            conn.execute("""CREATE TABLE IF NOT EXISTS anton_volcano_quest_credit (
+                character_id INTEGER PRIMARY KEY, accepted_at INTEGER NOT NULL
+            )""")
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS clear_anton_credit_on_quest_removal
+                AFTER DELETE ON character_active_quests WHEN OLD.quest_id = 10019
+                BEGIN DELETE FROM anton_volcano_quest_credit WHERE character_id = OLD.character_id; END""")
+        conflict = (
+            "ON DUPLICATE KEY UPDATE accepted_at=a.accepted_at" if mysql else
+            "ON CONFLICT(character_id) DO UPDATE SET accepted_at=excluded.accepted_at"
+        )
         for character_id, account_id in members:
             added = conn.execute("""INSERT INTO anton_volcano_quest_credit (character_id, accepted_at)
                 SELECT a.character_id, a.accepted_at FROM character_active_quests a
                 JOIN characters c ON c.character_id = a.character_id
+                LEFT JOIN anton_volcano_quest_credit existing ON existing.character_id = a.character_id
                 WHERE a.character_id = ? AND a.quest_id = ? AND c.account_id = ? AND c.delete_flag=0
-                ON CONFLICT(character_id) DO UPDATE SET accepted_at=excluded.accepted_at
-                WHERE anton_volcano_quest_credit.accepted_at <> excluded.accepted_at""",
+                  AND (existing.character_id IS NULL OR existing.accepted_at <> a.accepted_at)
+                """ + conflict,
                 (character_id, QUEST_ID, account_id))
             if not added.rowcount:
                 continue
@@ -42,7 +49,9 @@ def record_raid_clear(repo, members):
 
 def has_quest_clear(repo, character_id):
     with repo.open() as conn:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='anton_volcano_quest_credit'").fetchone():
+        if getattr(conn, "dialect", None) != "mysql" and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='anton_volcano_quest_credit'"
+        ).fetchone():
             return False
         return conn.execute("""SELECT 1 FROM anton_volcano_quest_credit c
             JOIN character_active_quests a ON a.character_id=c.character_id AND a.accepted_at=c.accepted_at

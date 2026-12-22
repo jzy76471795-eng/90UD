@@ -8,6 +8,7 @@ from game.character import adventure_raid_shop, cn2018_capsule, cn2018_shop
 from game.character.adventure_group_features import build_main_inventory_refresh_packet, selected_target_key
 from game.player_assist import _town_target
 from game.quest.weekly_attendance import Action, AttendanceError, activity_end, activity_start
+from game.shop.name_decoration import get_active_name_decorations
 
 
 WEEKLY_ACTIONS = {
@@ -19,6 +20,37 @@ WEEKLY_ACTIONS = {
 
 
 def install(game, handlers, live_contexts):
+    def name_decoration_snapshot(context, identity):
+        session = context.session
+
+        def selection():
+            return (
+                session.login_session_id, session.selected_character_id,
+                getattr(session, "chat_selection_generation", 0),
+                getattr(session, "town_scene_generation", 0),
+            )
+
+        before = selection()
+        character_id = before[1]
+        if before[0] != identity.login_session_id or not character_id or not (
+            getattr(session, "enter_seria_settled", False) or getattr(session, "in_dungeon_run", False)
+        ):
+            raise ControlApiError("SESSION_NOT_READY", "请先进入游戏角色")
+        now = int(time.time())
+        town = getattr(game, "town_social", None)
+        peers = town.visible_character_ids(session, limit=127) if town is not None else ()
+        active = get_active_name_decorations(game._repo(), (character_id, *peers), now_unix=now)
+        if before != selection() or not any(entry["context"] is context for entry in live_contexts()):
+            raise ControlApiError("TARGET_CHANGED", "游戏角色已改变")
+        return {
+            "character_id": character_id,
+            "server_time": now,
+            "decorations": [
+                {"character_id": state.character_id, "item_id": state.item_id, "expires_at": state.expires_at}
+                for state in active
+            ],
+        }
+
     def handle(params, session):
         if not _town_target(session):
             raise ControlApiError("SESSION_NOT_READY", "请在当前角色的城镇中使用")
@@ -115,6 +147,8 @@ def install(game, handlers, live_contexts):
         if len(contexts) != 1:
             raise ControlApiError("SESSION_NOT_READY", "请先进入游戏角色")
         context = contexts[0]
+        if body["action"] == "name_decoration":
+            return name_decoration_snapshot(context, identity)
         character = context.session.selected_character_id
         if "character_id" in body and (body["character_id"], body["connection_generation"]) != (
                 character, context.generation):

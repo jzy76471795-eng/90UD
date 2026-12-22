@@ -24,8 +24,9 @@ from __future__ import annotations
 import struct
 from typing import Any
 
-from game.character.character_db import EQUIP_TOP_QUALITY_SEED
+from game.character.character_db import EQUIP_TOP_QUALITY_SEED, current_equipment_durability
 from game.character.customability_state import apply_customability_state_to_entry108
+from game.character.random_title_enchant import apply_random_title_to_entry108
 from game.character.item_metadata import (
     AURA_SKIN_EQUIP_SLOT,
     GUILD_MEDAL_EQUIP_SLOT,
@@ -153,7 +154,7 @@ def list_equipment_bar_items(repo: Any, character_id: int) -> list[EquipBarInven
         is_avatar = bool(getattr(meta, "is_avatar", False))
         is_creature = bool(getattr(meta, "is_creature", False))
         marker_16 = int(row.get("marker_16", 0) or 0)
-        dura = int(getattr(meta, "durability", 0) or 0) & 0xFFFF
+        dura = current_equipment_durability(row.get("durability"), getattr(meta, "durability", 0))
         ro = _row_ro(row.get("extra_json"))
         from game.character.amplify_option import parse_amplify_state
         from game.character.weapon_forging import parse_forging_level
@@ -272,12 +273,15 @@ def pack_equipment_update_entry_108(
             pass
     _guardian_gem_socket.apply_guardian_gem_sockets_to_entry108(row, extra_json)
     apply_customability_state_to_entry108(row, extra_json)
+    apply_random_title_to_entry108(row, extra_json)
     return bytes(row)
 
 
 def build_equipment_bar_update_000e_body(
     repo: Any,
     character_id: int,
+    *,
+    only_slot: int | None = None,
 ) -> tuple[bytes, int, str]:
     """构造 S0/000E 已穿栏 body（list_type=3）。
 
@@ -292,6 +296,8 @@ def build_equipment_bar_update_000e_body(
         (body, count, note)
     """
     items = list_equipment_bar_items(repo, int(character_id))
+    if only_slot is not None:
+        items = [item for item in items if item.slot_index == only_slot]
     body = bytearray()
     body += struct.pack("<BH", INVENTORY_LIST_EQUIPMENT, len(items) & 0xFFFF)
     ro_n = 0

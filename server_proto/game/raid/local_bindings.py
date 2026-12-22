@@ -9,6 +9,30 @@ from .native_connection import capture_login_send, confirm_login_send, invalidat
 _LOCK = RLock()
 
 
+def _raid_event(service, detail):
+    """Only fixed internal labels. Never format an owner, exception or packet."""
+    events = getattr(service, '_raid_events', None)
+    if events is not None:
+        events.append((monotonic(), detail))
+
+
+def _flush_raid_events(service):
+    # The game logger writes synchronously. Do not call it inside raid mutation.
+    events = getattr(service, '_raid_events', None)
+    if not events or getattr(service._lock, '_is_owned', lambda: True)():
+        return
+    for _ in range(16):
+        try:
+            at, detail = events.popleft()
+        except IndexError:
+            break
+        try:
+            service.server.log('[RaidEvent] %s delay_ms=%d' % (
+                detail, max(0, int((monotonic() - at) * 1000))))
+        except Exception:
+            break
+
+
 def enabled():
     return (os.environ.get('USDOF_RAID_LOCAL', '').strip().lower() in ('1', 'true', 'yes', 'on')
             or public_enabled())
@@ -30,38 +54,43 @@ def detach_session(service, session, reason):
     def cleanup(label, callback):
         try:
             callback()
-        except Exception as exc:
-            log = getattr(service.server, 'log', None)
-            if callable(log):
-                try:log('[Raid] detached session cleanup deferred component=%s error=%s' % (label, exc))
-                except Exception:pass
+        except Exception:
+            _raid_event(service, 'event=cleanup_deferred component=' + label)
     with service._lock:
         service.forget_waiting(session)
         frozen = service._raid_sessions.pop(id(session), None)
         if frozen is not None and frozen[0] is session:
             _session, entry, cid, account, epoch = frozen
+            cause = reason if reason in ('tcp_close', 'character_change', 'channel_change',
+                                         'lobby_selection_closed') else 'other'
+            outcome = 'superseded'
             if (service.current(cid) is entry and not any(
                     row[1] is entry and row[2] == cid for row in service._raid_sessions.values())):
                 from .runtime import RaidError
                 try:
                     retained = False
+                    outcome = 'not_owner'
                     if entry.domain.member(cid).account_id == str(account):
                         try:
                             retained = service.suspend_session(frozen, reason)
                         except RaidError:
                             retained = False
-                    if not retained and entry.domain.member(cid).account_id == str(account):
-                        service.exit_refunds.depart(entry, cid)
+                    if retained:
+                        outcome = 'lease_held'
+                    elif entry.domain.member(cid).account_id == str(account):
                         entry.domain.leave(cid)
+                        service.exit_refunds.depart(entry, cid)
                         recovery=getattr(service.battle_adapter,'settlement_recovery',None)
                         if recovery is not None:recovery.departed(entry,cid)
                         service._membership.pop(cid, None)
                         service._disconnected.pop(cid, None)
                         entry.records.pop(cid, None)
+                        outcome = 'removed'
                 except RaidError:
-                    pass
+                    outcome = 'cleanup_error'
                 if not entry.domain.members:
                     service.raids.pop(entry.domain.raid_key, None)
+            _raid_event(service, 'event=detach cause=%s result=%s' % (cause, outcome))
         # Freeze or remove membership before optional scene/profile cleanup.
         # A failure in any one observer must not strand an online raid seat.
         squad = getattr(service.server, 'raid_squad_runs', None)
@@ -93,7 +122,6 @@ def local_raid_hooks(server):
             return hooks
         from .bootstrap import runtime_data
         from .battle_adapter import RaidBattleAdapter
-        from .dungeon_adapter import OwnerIdentity
         from .ledger import RaidLedger
         from .router import service_for
         from .transport_hooks import RaidTransportHooks
@@ -122,22 +150,11 @@ def local_raid_hooks(server):
         from time import time
         recover(ledger, (entry.domain.battle.instance_id for entry in service.raids.values()
                          if entry.domain.battle is not None), time())
-        def owner(session):
-            # The bridge validates every group peer under the current sender's
-            # TLS. Resolve each already-authenticated frozen session on its own;
-            # adapter request entry still checks the actual caller through _actor.
-            cid, aid, record = service._selected_actor(session)
-            entry = service.current(cid)
-            if entry is None:
-                from .runtime import RaidError
-                raise RaidError('selected owner has no frozen raid membership')
-            epoch = service.require_session(entry, session, cid, aid)
-            return OwnerIdentity(cid, str(aid), int(session.selected_channel_id), epoch)
         from game.quest.quest_index import daily_quest_day_key
         from .native_clock import clock_ready, native_deadline, native_timer_deadline
         adapter = RaidBattleAdapter(service, runtime, ledger,
             entry_period_key=('server-local-calendar' if public_enabled() else os.environ['USDOF_RAID_ENTRY_PERIOD_KEY']),
-            entry_period_resolver=daily_quest_day_key if public_enabled() else None, owner_resolver=owner,
+            entry_period_resolver=daily_quest_day_key if public_enabled() else None,
             native_prepared=prepared if public_enabled() else None,
             native_auto_prepare=auto_prepare if public_enabled() else None,
             native_session_prepared=prepared_for if public_enabled() else None,
@@ -232,7 +249,10 @@ def send_game_packet(server, session, client, packet, *, on_sent=None):
 def close_game_session(server, session):
     hooks = getattr(server, 'raid_transport_hooks', None) if enabled() else None
     if hooks is not None:
-        hooks.close(session)
+        try:
+            hooks.close(session)
+        finally:
+            _flush_raid_events(getattr(server, 'raid_service', None))
 
 
 def local_notifications(server, session):
@@ -258,15 +278,15 @@ def local_notifications(server, session):
     join_packets = service.native_join.pending_packets(session)
     if join_packets:
         batches.append(join_packets)
-    if (hooks.battle.raid_for_session(session) is None
-            and getattr(session, 'selected_character_id', None) in service._disconnected
+    if (getattr(session, 'selected_character_id', None) in service._disconnected
             and getattr(session, 'enter_seria_settled', False)
-            and getattr(session, '_raid_native_namespace', None) == LOCAL_NATIVE_NAMESPACE):
+            and getattr(session, '_raid_native_namespace', None) == LOCAL_NATIVE_NAMESPACE
+            and hooks.battle.raid_for_session(session) is None):
         try:
             recovery, _note = service.reconnect_session(session)
             batches.append(recovery)
-        except Exception as exc:
-            server.log('[Raid] authenticated lobby recovery deferred: %s' % exc)
+        except Exception:
+            _raid_event(service, 'event=rebind result=deferred')
     if hasattr(server, 'gm_item_commands') and getattr(session,'account_id',None)==server.account_id:
         try:
             def encode(list_types):
@@ -329,13 +349,10 @@ def note_local_send(server, session, packet, profile_receipt=None):
     if hasattr(adapter.service, 'native_solo_party'):
         adapter.service.native_solo_party.note_send(session, packet)
     adapter.service.inventory_refresh_packet_sent(session, packet)
-    raid = adapter.raid_for_session(session)
-    if raid is None:
+    delivery = adapter.pending_sent_packet(session, packet)
+    if delivery is None:
         return
-    entry = adapter.service.current(session.selected_character_id)
-    pending = adapter.pending_for(session)
-    if pending is None or not any(value is packet for value in pending[0]):
-        return
+    entry, pending = delivery
     batch = pending[0]
     previous = getattr(session, '_raid_projection_sent', None)
     if previous is None or previous[0] is not batch:
@@ -364,6 +381,7 @@ def pump_local_raid(server, session, client):
     hooks = local_raid_hooks(server)
     if hooks is None:
         return
+    _flush_raid_events(hooks.battle.service)
     # Durable settlement work must progress even when no raid channel is online.
     hooks.battle.settlement_recovery.retry()
     hooks.battle.service.exit_refunds.retry()
@@ -384,10 +402,15 @@ def pump_local_raid(server, session, client):
     if now - getattr(session, '_raid_last_tick', 0) < 0.25:
         return
     session._raid_last_tick = now
-    tick = hooks.battle.tick(session) if hooks.battle.raid_for_session(session) is not None else []
+    tick = hooks.battle.tick(session, allow_unselected=True)
     batches = [tick] if tick else []
     leave = getattr(server, '_handle_back_2_village_0084', None)
-    if leave is not None and hooks.bridge.expired_run(session):
+    reason = None
+    if leave is not None:
+        explain = getattr(hooks.bridge, 'expired_run_reason', None)
+        reason = explain(session) if callable(explain) else (
+            'expired_run' if hooks.bridge.expired_run(session) else None)
+    if reason:
         # Run the original recipient-owned exit. This resets combat/room
         # state and returns to the raid waiting area without a clear/reward.
         forced = squad.expired_returns.prepare(session) if squad is not None else None
@@ -395,7 +418,11 @@ def pump_local_raid(server, session, client):
             hooks.handle_opcode(0x0084, leave, b'', session=session))
         if packets:
             batches.append(packets)
-        server.log('[Raid] expired owned run returned to waiting area: ' + note)
+        # Frames are prepared here, not yet acknowledged by a recipient.
+        cause = reason if reason in ('total_timeout', 'attempt_reset', 'pvf_reset') else 'expired_run'
+        outcome = 'prepared' if packets else 'no_frames'
+        _raid_event(hooks.battle.service, 'event=forced_return cause=%s result=%s' % (cause, outcome))
+        _flush_raid_events(hooks.battle.service)
     for batch in local_notifications(server, session):
         # A retirement wake-up can reference the very same pending batch
         # returned by tick. Keep its identity until combining send intents;

@@ -18,12 +18,24 @@ Stage3 IDA（2026-07-19）:
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
+from time import monotonic, time
 from typing import Any
 
 from game.chain_loader import load_chain
+from game.character.inventory_equipment_lock_ui import (
+    ITEM_LOCK_LIST_OPCODE,
+    build_item_lock_delta_body,
+)
 from game.character.inventory_item_view import InventoryItemView
-from game.character.payloads import build_item_list_mode0
+from game.character.inventory_sort_lock_ui import (
+    SET_SORT_ITEM_LOCK_RESPONSE_OPCODE,
+    build_sort_item_lock_state_body,
+)
+from game.character.payloads import (
+    build_item_list_mode0,
+    build_item_list_update_000e as build_common_item_list_update_000e,
+)
 from game.character.epic_book import (
     EPIC_PIECE_BALANCE_SYNC_OPCODE,
     build_epic_piece_balance_sync_047e,
@@ -33,7 +45,8 @@ from game.character.character_db import (
     is_virtual_inventory_grant,
     parse_virtual_premium_grant,
 )
-from game.drop.drop_service import peek_session_drop, take_session_drop
+from game.drop.drop_service import passive_drop_ready, peek_session_drop, take_session_drop
+from game.quest.adventure_season1 import MATERIAL_PICKUP_EVENTS
 from game.quest.quest_common import env_bool
 from game.quest.quest_residual import apply_seeking_to_active_quests
 from game.quest.quest_session import (
@@ -54,9 +67,8 @@ _system_reward = load_chain("helper-system_reward_activation.py")
 build_premium_activation_notice = _system_reward.build_premium_activation_notice
 
 
-# The Stage3 item-pickup reader requires a valid Main-container destination
-# slot.  This is only a transient client animation target: the following
-# authoritative 000D snapshot immediately restores the database-backed bag.
+# Stage3 needs a Main-container destination for the native pickup effect.
+# The Epic fragment stays on the account, so this temporary slot is restored.
 _EPIC_PIECE_PICKUP_EFFECT_SLOT = 64
 
 
@@ -245,6 +257,21 @@ class GetItem002BService:
             return [], base + "; skip=not_found bag_n=%s" % (
                 len(getattr(session, "dungeon_drops", None) or {}) if session else 0
             )
+        actor = drop.passive_drop_actor
+        if actor is not None and not passive_drop_ready(session, drop):
+            if drop.template_id in MATERIAL_PICKUP_EVENTS:
+                now = monotonic()
+                if now >= getattr(session, "_passive_material_log_after", 0):
+                    session._passive_material_log_after = now + 5
+                    room = (session.dungeon_cell_x, session.dungeon_cell_y)
+                    reason = "wrong_room" if actor[:2] != room else "unreleased"
+                    with suppress(OSError):
+                        self.server.log(
+                            f"[Drop] passive material pickup rejected reason={reason} "
+                            f"item={drop.template_id} map={session.dungeon_map_index} "
+                            f"phase={session.dungeon_clear_phase} building={actor[2]}"
+                        )
+            return [], base + "; skip=passive_drop_unavailable"
 
         wire_key = int(drop.wire_object_key) & 0xFFFFFFFF
         cid = _cid(session, self.server)
@@ -314,60 +341,52 @@ class GetItem002BService:
             )
 
         if str(getattr(drop, "source", "")) == "epic_piece":
-            repo = self.server._repo()
+            item_id = int(drop.template_id)
             count = max(1, int(drop.stack_count or 1))
-            with self._stage("db_credit"):
-                ok, note, balance = repo.add_epic_piece_for_character(
-                    int(cid), int(drop.template_id), count
-                )
-            if not ok:
-                return [], base + "; fail=epic_piece %s" % note
-            # 账号入账已提交，立刻移除会话对象，避免后续回包构造异常时重复入账。
+            effect_slot = _EPIC_PIECE_PICKUP_EFFECT_SLOT
+            try:
+                repo = self.server._repo()
+                with repo.inventory_transaction_scope():
+                    with self._stage("db_credit"):
+                        ok, note, balance = repo.add_epic_piece_for_character(int(cid), item_id, count)
+                        if not ok:
+                            return [], base + "; fail=epic_piece %s" % note
+                    with self._stage("inventory_slot"):
+                        slots = repo.read_inventory_move_slots(int(cid), {0: {effect_slot}})
+                        if slots is None:
+                            raise RuntimeError("inconsistent Epic pickup slot")
+                        row = slots.get((0, effect_slot))
+                        if row is not None and 0 < row["expire_time"] <= int(time()):
+                            row = None
+                    with self._stage("packet_build"):
+                        if row is None:
+                            body_e = build_item_list_update_000e([(effect_slot, -1, 0)], list_type=0)
+                        else:
+                            body_e = build_common_item_list_update_000e([InventoryItemView(row)], list_type=0)
+                        body_27 = build_get_item_pickup_item_0027(wire_key, picker, effect_slot, move_flag=0)
+                        body_epic = build_epic_piece_balance_sync_047e({item_id: int(balance)}, reset_client=False)
+            except Exception as exc:
+                return [], "%s; fail=epic_piece persist_fail=%s" % (base, type(exc).__name__)
+
+            # The credit is committed. A retry cannot claim the same ground object.
             take_session_drop(session, key_i)
-            # S0/0027's material path uses the ground item's PVF type for its
-            # pickup sound.  It requires a Main-slot number even though Epic
-            # fragments belong only to the account book.  Follow it with an
-            # authoritative list0 snapshot, so the temporary client target is
-            # never persisted or retained in the bag.
-            with self._stage("packet_build"):
-                body_27 = build_get_item_pickup_item_0027(
-                    wire_key,
-                    picker,
-                    _EPIC_PIECE_PICKUP_EFFECT_SLOT,
-                    move_flag=0,
-                )
             pkt27, mode27 = self._emit(0, 0x0027, body_27, "codec")
-            packets.append(pkt27)
-            with self._stage("inventory_snapshot"):
-                body_d, snapshot_count = _build_main_inventory_refresh(
-                    repo, int(cid)
-                )
-            pkt_d, mode_d = self._emit(0, 0x000D, body_d, "codec")
-            packets.append(pkt_d)
-            with self._stage("packet_build"):
-                body_epic = build_epic_piece_balance_sync_047e(
-                    {int(drop.template_id): int(balance)},
-                    reset_client=False,
-                )
-            pkt_epic, mode_epic = self._emit(
-                0,
-                EPIC_PIECE_BALANCE_SYNC_OPCODE,
-                body_epic,
-                "codec",
-            )
+            pkt_e, mode_e = self._emit(0, 0x000E, body_e, "codec")
+            packets.extend((pkt27, pkt_e))
+            if row is not None:
+                if row["item_kind"] == "equipment" and row["sort_lock_flag"]:
+                    sort_lock = build_sort_item_lock_state_body(0, effect_slot)
+                    packets.append(self._emit(1, SET_SORT_ITEM_LOCK_RESPONSE_OPCODE, sort_lock)[0])
+                if row["equipment_lock_id"]:
+                    equipment_lock = build_item_lock_delta_body(0, effect_slot)
+                    packets.append(self._emit(0, ITEM_LOCK_LIST_OPCODE, equipment_lock)[0])
+            pkt_epic, mode_epic = self._emit(0, EPIC_PIECE_BALANCE_SYNC_OPCODE, body_epic, "codec")
             packets.append(pkt_epic)
-            return packets, "%s; OK epic_piece id=%d +%d balance=%d; 0027_item/%s/len=%d effect_slot=%d; 000D/%s entries=%d; 047E/%s absolute=%d" % (
-                base,
-                int(drop.template_id),
-                count,
-                balance,
-                mode27,
-                len(body_27),
-                _EPIC_PIECE_PICKUP_EFFECT_SLOT,
-                mode_d,
-                snapshot_count,
-                mode_epic,
-                balance,
+            return packets, (
+                f"{base}; OK epic_piece id={item_id} +{count} balance={balance}; "
+                f"0027_item/{mode27}/len={len(body_27)} effect_slot={effect_slot}; "
+                f"000E/{mode_e} slot={effect_slot} action={'clear' if row is None else 'restore'}; "
+                f"047E/{mode_epic} absolute={balance}"
             )
 
         if drop.is_gold:
@@ -409,6 +428,52 @@ class GetItem002BService:
                 ", ".join(notes),
             )
 
+        # Only these ground drops have a verified self-only percentage recovery.
+        # The native client applies the PVF effect. Never also grant a potion.
+        heal = {10158901: 100, 10158893: 30}.get(int(drop.template_id))
+        if heal is not None:
+            import re
+            import struct
+            from game.character.item_metadata import resolve_item_metadata, _get_reader
+            if (not getattr(session, "in_dungeon_run", False)
+                    or getattr(session, "dungeon_death_pending", False)
+                    or int(drop.stack_count) != 1):
+                return [], base + "; skip=recovery_unavailable"
+            item_id = int(drop.template_id)
+            try:
+                meta = resolve_item_metadata(item_id)
+                if (meta.stackable_type.strip().lower() not in {"[virtual]", "[virtual] 1"}
+                        or not re.search(r"(?m)^\[hp recovery\]\s+\x60%\x60\s+" + str(heal)
+                                         + r"\s+1000\s+\x60myself\x60\s*$",
+                                         _get_reader().read_text(meta.source_path))):
+                    return [], base + "; skip=recovery_data_changed"
+                # 0027 displays a temporary pickup. Restore the actual slot, even
+                # for a full bag, before asking the client to use the effect.
+                slot = _EPIC_PIECE_PICKUP_EFFECT_SLOT
+                slots = self.server._repo().read_inventory_move_slots(int(cid), {0: {slot}})
+                if slots is None:
+                    return [], base + "; skip=recovery_inventory_unavailable"
+                row = slots.get((0, slot))
+                if row is not None and 0 < row["expire_time"] <= int(time()):
+                    row = None
+                restore = (build_item_list_update_000e([(slot, -1, 0)], list_type=0)
+                           if row is None else build_common_item_list_update_000e([InventoryItemView(row)], list_type=0))
+                packets.append(self._emit(0, 0x0027, build_get_item_pickup_item_0027(
+                    wire_key, picker, slot, move_flag=0))[0])
+                packets.append(self._emit(0, 0x000E, restore)[0])
+                if row is not None:
+                    if row["item_kind"] == "equipment" and row["sort_lock_flag"]:
+                        packets.append(self._emit(1, SET_SORT_ITEM_LOCK_RESPONSE_OPCODE,
+                                                  build_sort_item_lock_state_body(0, slot))[0])
+                    if row["equipment_lock_id"]:
+                        packets.append(self._emit(0, ITEM_LOCK_LIST_OPCODE, build_item_lock_delta_body(0, slot))[0])
+                packets.append(self._emit(0, 0x0346, struct.pack("<I", item_id))[0])
+            except Exception as exc:
+                return [], base + "; fail=recovery_prepare_" + type(exc).__name__
+            if take_session_drop(session, key_i) is None:
+                return [], base + "; skip=already_taken"
+            return packets, base + "; OK native_hp_recovery=%s item=%s" % (heal, item_id)
+
         # 普通物品
         item_id = int(drop.template_id) & 0xFFFFFFFF
         count = max(1, int(drop.stack_count or 1))
@@ -418,9 +483,10 @@ class GetItem002BService:
 
         repo = self.server._repo()
         with self._stage("db_credit"):
-            ok, detail, inv_slot = repo.grant_inventory_item(
-                int(cid), item_id, count
-            )
+            if item_id in MATERIAL_PICKUP_EVENTS:
+                ok, detail, inv_slot = repo.grant_adventure_material_pickup(int(cid), item_id, count)
+            else:
+                ok, detail, inv_slot = repo.grant_inventory_item(int(cid), item_id, count)
         virtual_grant = bool(ok and is_virtual_inventory_grant(detail))
         if not ok or (inv_slot < 0 and not virtual_grant):
             return [], base + "; fail=inv_full_or_err %s slot=%s" % (detail, inv_slot)

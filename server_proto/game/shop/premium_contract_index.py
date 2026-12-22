@@ -1,8 +1,8 @@
 """PVF-backed account premium contract catalog.
 
 Only contract types whose Stage3 consumer and requested behavior are closed are
-eligible for immediate Cera-shop activation.  Item aliases and lifetimes still
-come exclusively from ``etc/premiumlist_new.etc``.
+eligible for immediate Cera-shop activation.  Contract lifetimes come from
+``etc/premiumlist_new.etc``, including for imported package item aliases.
 """
 from __future__ import annotations
 
@@ -16,11 +16,21 @@ from pvf import pvf_runtime
 PREMIUM_LIST_PATH = "etc/premiumlist_new.etc"
 PREMIUM_TYPE_TACTICIAN = 22
 PREMIUM_TYPE_CONQUEROR = 27
+PREMIUM_TYPE_BLACK_DIAMOND = 56
 PREMIUM_TYPE_GROWTH = 79
 PREMIUM_TYPE_CUBE = 92
 PREMIUM_TYPE_NEO_BASIC = 117
 PREMIUM_TYPE_NEO_PLUS = 118
 PREMIUM_DETERMINISTIC_WRAPPER_ITEM_IDS: tuple[int, ...] = (50002921, 50002922)
+HISTORICAL_PACKAGE_PREMIUM_IDS = {
+    490735006: 31,       # Tactician, 3 days
+    490735007: 44,       # Conqueror, 3 days
+    490735012: 2660409,  # Growth, 3 days
+    490735017: 10000388,  # Cube, 3 days
+    490736187: 2660411,  # Growth, 15 days
+    490781000: 34,       # Tactician, 15 days
+    490781001: 46,       # Conqueror, 15 days
+}
 SUPPORTED_ACCOUNT_PREMIUM_TYPES: frozenset[int] = frozenset(
     {
         PREMIUM_TYPE_TACTICIAN,
@@ -103,6 +113,15 @@ class ActivePremiumEffects:
     quest_item_drop_rate_percent: int = 0
     independent_drop_rate_percent: tuple[int, ...] = ()
     daily_items: tuple[tuple[int, int], ...] = ()
+    black_diamond_clear_exp_percent: int = 0
+
+    @property
+    def has_black_diamond(self) -> bool:
+        return PREMIUM_TYPE_BLACK_DIAMOND in self.active_types
+
+    def compute_black_diamond_clear_exp(self, scored_clear_exp: int) -> int:
+        base = max(0, int(scored_clear_exp))
+        return min(0xFFFFFFFF, base * self.black_diamond_clear_exp_percent // 100)
 
     def _split_bonus_exp(self, base_exp: int) -> tuple[int, int]:
         """Split the already-rounded combined Premium amount deterministically.
@@ -135,10 +154,10 @@ class ActivePremiumEffects:
     def compute_neo_premium_exp(self, base_exp: int) -> int:
         return self._split_bonus_exp(base_exp)[1]
 
-    def compute_quest_item_drop_rate(self, base_rate: int) -> int:
+    def compute_quest_item_drop_rate(self, base_rate: int, *, quest_helper: bool = False) -> int:
         rate = max(0, min(100, int(base_rate)))
-        percent = max(0, int(self.quest_item_drop_rate_percent))
-        return min(100, (rate * (100 + percent)) // 100)
+        percent = max(0, int(self.quest_item_drop_rate_percent)) + (20 if quest_helper else 0)
+        return min(100, (rate * (100 + percent) + 99) // 100)
 
     def independent_drop_bonus_for_difficulty(self, difficulty: int) -> int:
         rates = tuple(
@@ -343,7 +362,10 @@ def parse_premium_contract_tokens(
         premium_type = _parse_int(
             normalized[offset + 1], field="premium_type", premium_type=0
         )
-        if premium_type not in SUPPORTED_ACCOUNT_PREMIUM_TYPES:
+        if (
+            premium_type not in SUPPORTED_ACCOUNT_PREMIUM_TYPES
+            and premium_type != PREMIUM_TYPE_BLACK_DIAMOND
+        ):
             continue
         end = (
             type_offsets[offset_index + 1]
@@ -355,7 +377,7 @@ def parse_premium_contract_tokens(
         )
         if premium_type in types:
             raise ValueError("premium duplicate type=%d" % premium_type)
-        if not type_items:
+        if not type_items and premium_type != PREMIUM_TYPE_BLACK_DIAMOND:
             raise ValueError("premium type has no item aliases type=%d" % premium_type)
         types[premium_type] = definition
         for item in type_items:
@@ -453,7 +475,7 @@ def _resolve_deterministic_wrapper_alias(
     raise ValueError("premium wrapper chain too deep source=%d" % source_id)
 
 
-def _with_deterministic_wrapper_aliases(
+def _with_reward_aliases(
     index: PremiumContractIndex,
 ) -> PremiumContractIndex:
     items = dict(index.items)
@@ -478,6 +500,19 @@ def _with_deterministic_wrapper_aliases(
             definition,
             item_ids=definition.item_ids + (int(source_item_id),),
         )
+    for item_id, original_id in HISTORICAL_PACKAGE_PREMIUM_IDS.items():
+        original = items.get(original_id)
+        if original is None:
+            raise ValueError("historical package premium target missing item=%d original=%d" % (item_id, original_id))
+        if item_id in items:
+            if (items[item_id].premium_type, items[item_id].duration_seconds) != (
+                original.premium_type, original.duration_seconds
+            ):
+                raise ValueError("historical package premium alias conflicts item=%d" % item_id)
+            continue
+        items[item_id] = replace(original, item_id=item_id, inventory_activation_mode="on_consume")
+        definition = types[original.premium_type]
+        types[original.premium_type] = replace(definition, item_ids=definition.item_ids + (item_id,))
     return PremiumContractIndex(
         items=items,
         types=types,
@@ -489,7 +524,7 @@ def get_premium_contract_index() -> PremiumContractIndex:
     global _INDEX
     with _LOCK:
         if _INDEX is None:
-            _INDEX = _with_deterministic_wrapper_aliases(
+            _INDEX = _with_reward_aliases(
                 parse_premium_contract_text(
                     pvf_runtime.read_text(PREMIUM_LIST_PATH),
                     source_path=PREMIUM_LIST_PATH,
@@ -539,6 +574,7 @@ def combine_active_premium_effects(
     skill_reduction = 0
     bonus_exp = 0
     neo_exp = 0
+    black_diamond_exp = 0
     quest_drop_bonus = 0
     independent_drop_bonus: list[int] = []
     daily_item_counts: dict[int, int] = {}
@@ -551,6 +587,11 @@ def combine_active_premium_effects(
         active_types.append(premium_type)
         valid_until = end_time if valid_until <= 0 else min(valid_until, end_time)
         effects = definition.effects
+        if premium_type == PREMIUM_TYPE_BLACK_DIAMOND:
+            # Black Diamond's exp counts only after the clear score. The
+            # legacy fatigue value must not replace this realm's own baseline.
+            black_diamond_exp = max(black_diamond_exp, int(effects.exp_percent))
+            continue
         equip_reduction = max(
             equip_reduction, effects.maximum_equipment_level_reduction
         )
@@ -584,6 +625,7 @@ def combine_active_premium_effects(
             min(10000, max(0, value)) for value in independent_drop_bonus
         ),
         daily_items=tuple(sorted(daily_item_counts.items())),
+        black_diamond_clear_exp_percent=min(10000, black_diamond_exp),
     )
 
 
@@ -635,6 +677,7 @@ __all__ = [
     "ActivePremiumEffects",
     "PREMIUM_LIST_PATH",
     "PREMIUM_DETERMINISTIC_WRAPPER_ITEM_IDS",
+    "PREMIUM_TYPE_BLACK_DIAMOND",
     "PREMIUM_TYPE_CONQUEROR",
     "PREMIUM_TYPE_CUBE",
     "PREMIUM_TYPE_GROWTH",

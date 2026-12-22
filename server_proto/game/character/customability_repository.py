@@ -290,9 +290,7 @@ def load_customability_set_records(
     cid = int(character_id)
     if cid <= 0:
         return ()
-    repo._ensure_schema()
-    with repo.open() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with repo.inventory_transaction_scope() as conn:
         member_counts = _set_record_member_counts(conn, cid)
         rows = conn.execute(
             "SELECT rowid, set_record_id, part_set_index, required_part_count, "
@@ -406,10 +404,8 @@ def apply_customability_set_assignment(
     if material_id <= 0 or cost <= 0:
         return False, "material_invalid", None
 
-    repo._ensure_schema()
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
                 "SELECT 1 FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -583,10 +579,8 @@ def apply_customability_option_change(
     if not isinstance(expected_state, CustomAbilityState):
         return False, "state_invalid", None
 
-    repo._ensure_schema()
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
                 "SELECT 1 FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -696,10 +690,8 @@ def apply_customability_grade_upgrade(
     if not 1 <= new_grade <= 3:
         return False, "target_grade_invalid", None
 
-    repo._ensure_schema()
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
                 "SELECT 1 FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",

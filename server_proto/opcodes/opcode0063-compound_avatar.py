@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""C1/S1 0x0063 normal and gold avatar compounding for frozen Stage3."""
+"""C1/S1 0x0063 avatar compounding for Stage3."""
 from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Sequence
 
 from game.chain_loader import load_chain
 from game.character.avatar_compound_index import plan_avatar_compound
 from game.character.avatar_compound_repository import apply_avatar_compound
 from game.character.item_metadata import resolve_item_metadata
+from game.character.payloads import build_item_list_update_000e
 from game.quest.quest_session import resolve_selected_character_detail
 
 
@@ -203,6 +205,7 @@ class CompoundAvatar0063Service:
                 expected_second_avatar_item_id=request.second_avatar_item_id,
                 result_metadata=plan.result.metadata,
                 result_option=request.result_option,
+                bonus_metadata=plan.bonus_result.metadata if plan.bonus_result is not None else None,
             )
         except Exception as exc:
             return self._error(
@@ -220,7 +223,14 @@ class CompoundAvatar0063Service:
             result_row=result_row,
             result_metadata=plan.result.metadata,
         )
-        return [self._emit(success)], (
+        packets = [self._emit(success)]
+        bonus_row = detail.get("bonus_row")
+        if bonus_row is not None:
+            # Stage3's 0063 success body carries one result. Send its regular
+            # avatar inventory update after the native success animation.
+            bonus_body = build_item_list_update_000e([SimpleNamespace(**bonus_row)], list_type=1)
+            packets.append(self.server._codec_response(0, 0x000E, bonus_body))
+        return packets, (
             "%s; OK job=%d part=%s grades=(%d,%d) binder=%s bonus=%d "
             "rate=%d roll=%d rare=%d "
             "result=(%d,%d) binder_remain=%d ACK/codec len=%d; %s"

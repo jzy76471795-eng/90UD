@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import secrets
-import sqlite3
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -116,12 +115,10 @@ def apply_emblem_compound(
             required_by_slot[slot] = {"item_id": item_id, "count": 1}
             entries_by_slot[slot] = emblem
 
-    repo._ensure_schema()
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
-                "SELECT 1 FROM characters "
+                "SELECT account_id FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
             ).fetchone()
@@ -393,6 +390,12 @@ def apply_emblem_compound(
                 }
                 for item_id in reward_order
             ]
+            from game.quest.adventure_season1 import record_emblem_compound
+
+            record_emblem_compound(
+                conn, int(owner[0]), source_grade,
+                (int(candidate.emblem.metadata.grade) for candidate in rolled for _ in range(candidate.count)),
+            )
             detail = {
                 "result_rows": result_rows,
                 "changed_main_slots": sorted(changed_slots),
@@ -421,7 +424,7 @@ def apply_emblem_compound(
         detail = _empty_detail()
         detail.update(exc.detail)
         return False, exc.reason, detail
-    except (sqlite3.Error, RuntimeError, ValueError) as exc:
+    except Exception as exc:
         return False, "emblem_compound_transaction_error:%s:%s" % (
             type(exc).__name__,
             exc,

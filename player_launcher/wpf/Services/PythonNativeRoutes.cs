@@ -49,24 +49,43 @@ internal sealed class PythonNativeRoutePool(Action<string>? report=null)
     private readonly object gate=new();
     private readonly List<PythonChannelRelay> relays=[];
     private readonly List<GameLease> games=[];
+    private IPAddress? channelAddress;
+    private int[] channelPorts=[];
     internal static readonly SemaphoreSlim LaunchGate=new(1,1);
 
     internal GameLease Acquire(PythonClientPlan plan,PythonSession session)
     {
         var address=IPAddress.Parse(session.Stage.ChannelHost);
-        if(IPAddress.IsLoopback(address))throw new InvalidOperationException("游戏连接需要独立的远程服务器地址；本地服务端占用相同端口。");
+        if(IPAddress.IsLoopback(address) && !(address.Equals(IPAddress.Parse("127.0.0.64")) &&
+            Environment.GetEnvironmentVariable("USDOF_ISOLATED_TEST_ROUTE")=="1"))
+            throw new InvalidOperationException("游戏连接需要独立的远程服务器地址；本地服务端占用相同端口。");
         var ports=session.Stage.GamePorts.Prepend(7001).Distinct().OrderBy(value=>value).ToArray();
         lock(gate)
         {
-            if (games.Count != 0) throw new InvalidOperationException("当前游戏仍在运行，请先退出再登录。");
-            try
+            if (games.Count >= GameProcessManager.SlotCount)
+                throw new InvalidOperationException("游戏已在运行，请先退出游戏。");
+            if (games.Any(game => game.Credential.SessionId == session.SessionId))
+                throw new InvalidOperationException("游戏会话已占用，请先退出游戏。");
+
+            if (games.Count == 0)
             {
-                foreach(var port in ports)relays.Add(new PythonChannelRelay(address,port,port,report,Resolve));
+                try
+                {
+                    foreach (var port in ports)
+                        relays.Add(new PythonChannelRelay(address, port, port, report, Resolve));
+                    channelAddress = address;
+                    channelPorts = ports;
+                }
+                catch
+                {
+                    foreach (var relay in relays) relay.Dispose();
+                    relays.Clear();
+                    throw new InvalidOperationException("本机游戏端口被占用，请退出其他登录器或本地服务端。");
+                }
             }
-            catch
+            else if (!address.Equals(channelAddress) || !ports.SequenceEqual(channelPorts))
             {
-                foreach(var relay in relays)relay.Dispose();relays.Clear();
-                throw new InvalidOperationException("本机游戏端口被占用，请退出其他登录器或本地服务端。");
+                throw new InvalidOperationException("服务器线路已变化，请退出游戏后重新登录。");
             }
             var lease=new GameLease(this,plan.Exe,new PythonNativeCredential(session.SessionId,session.AccessToken));games.Add(lease);return lease;
         }
@@ -122,7 +141,13 @@ internal sealed class PythonNativeRoutePool(Action<string>? report=null)
                 // A shared listener can stay up for the other game. End only
                 // this game's authenticated streams when its process exits.
                 ended.Cancel();ended.Dispose();
-                if(pool.games.Count==0){foreach(var relay in pool.relays)relay.Dispose();pool.relays.Clear();}
+                if (pool.games.Count == 0)
+                {
+                    foreach (var relay in pool.relays) relay.Dispose();
+                    pool.relays.Clear();
+                    pool.channelAddress = null;
+                    pool.channelPorts = [];
+                }
             }
         }
     }

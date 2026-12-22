@@ -26,6 +26,7 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.character.character_db import InventoryGrantSpec
 from game.character.inventory_item_view import InventoryItemView
 from game.character.payloads import (
@@ -36,6 +37,7 @@ from game.character.payloads import (
     build_pet_item_list_mode0,
 )
 from game.quest.quest_common import env_bool
+from game.shop.fate_purchase_gate import FATE_DESIGN_IDS
 from game.quest.quest_session import resolve_selected_character_detail
 from pvf.compound_item_index import resolve_compound_recipe
 
@@ -222,6 +224,9 @@ class CompoundItem0019Service:
                 )
             packet, mode = self._emit(0, 0x000D, body_full)
             packets.append(packet)
+            append_inventory_refresh_locks(
+                self.server, repo, character_id, list_type, packets, notes,
+            )
             notes.append(
                 "000D/%s list=%d entries=%d" % (mode, list_type, len(items))
             )
@@ -271,6 +276,16 @@ class CompoundItem0019Service:
         recipe_source_slot: int | None = None
         if source_is_item_id:
             recipe_id = source_value
+            if recipe_id in FATE_DESIGN_IDS:
+                matching = (
+                    int(row["slot_index"]) for row in repo.list_inventory_items(character_id, list_type=0)
+                    if int(row["item_template_id"]) == recipe_id
+                    and row["item_kind"] == "stackable"
+                    and int(row["stack_count"]) > 0
+                )
+                recipe_source_slot = min(matching, default=None)
+                if recipe_source_slot is None:
+                    return self._failure(base + "; reject=fate_recipe_source_missing")
         else:
             if source_value > 0xFFFF:
                 return self._failure(base + "; reject=recipe_source_slot_invalid")

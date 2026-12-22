@@ -15,6 +15,33 @@ func codecs(mtu int) (*Codec, *Codec, *Budget) {
 	key := bytes.Repeat([]byte{0x5a}, 32)
 	return newCodec(key, "up", 1, 1, mtu, b), newCodec(key, "up", 1, 1, mtu, b), b
 }
+
+func TestCompactUDPFramingKeepsDatagramAndSequence(t *testing.T) {
+	tx, rx, budget := codecs(512)
+	payload := bytes.Repeat([]byte{4}, 38)
+	legacy, err := tx.encode(1, 2, 9, 3, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, err := tx.encodeTransport(1, 2, 9, 3, payload, 1, true)
+	if err != nil || len(compact) != 1 || len(legacy[0])-len(compact[0]) != 32 {
+		t.Fatalf("unexpected compact packet size: %v", err)
+	}
+	accept := func(h Header) bool { return h.Source == 1 && h.Target == 2 && h.Scope == 9 && h.Epoch == 3 }
+	now := time.Now()
+	if _, _, err = rx.decode(compact[0], now, accept); err == nil {
+		t.Fatal("compact packet accepted without UDP negotiation")
+	}
+	if h, body, err := rx.decodeTransport(compact[0], now, true, accept); err != nil || h.Sequence != 2 || !bytes.Equal(body, payload) {
+		t.Fatalf("compact packet failed: %v", err)
+	}
+	if h, body, err := rx.decodeTransport(legacy[0], now, true, accept); err != nil || h.Sequence != 1 || !bytes.Equal(body, payload) {
+		t.Fatalf("shared sequence window lost reordered legacy packet: %v", err)
+	}
+	if budget.bytes.Load() != 0 {
+		t.Fatal("completed packets retained reassembly budget")
+	}
+}
 func TestPendingReservationDoesNotReplaceOrAuthorizeData(t *testing.T) {
 	now := time.Now()
 	key := bytes.Repeat([]byte{4}, 32)

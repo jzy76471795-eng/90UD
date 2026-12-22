@@ -24,19 +24,45 @@ func waitUDP(t *testing.T, seconds int, predicate func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
-func udpHarness(t *testing.T,limits ...udpIngressLimits) *serviceHarness {
+
+func TestEstablishedUDPSelectionSurvivesOneLateRenewal(t *testing.T) {
+	now := time.Now()
+	u := selectedUDP(now, 10001)
+	u.extendedSelection = true
+	u.selectedAt = now.Add(-1300 * time.Millisecond)
+	if addr, reason := u.destinationStatus(now, false, false); addr == nil {
+		t.Fatalf("fresh endpoint lost after a delayed renewal: %v", reason)
+	}
+	if addr, _ := u.destinationStatus(now, false, true); addr != nil {
+		t.Fatal("renewal grace admitted a new route")
+	}
+	u.selectedAt = now.Add(-udpSelectionGrace)
+	if addr, reason := u.destinationStatus(now, false, false); addr != nil || reason != dropUDPSelectionExpired {
+		t.Fatalf("expired UDP selection was retained: %v", reason)
+	}
+	u.selectedAt = now
+	u.selected = false
+	if addr, reason := u.destinationStatus(now, false, false); addr != nil || reason != dropUDPSelectionWithdrawn {
+		t.Fatalf("withdrawn UDP selection was retained: %v", reason)
+	}
+}
+func udpHarness(t *testing.T, limits ...udpIngressLimits) *serviceHarness {
 	h := harness(t)
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = h.s.attachUDP(conn, conn.LocalAddr().String(),limits...); err != nil {
+	if err = h.s.attachUDP(conn, conn.LocalAddr().String(), limits...); err != nil {
 		conn.Close()
 		t.Fatal(err)
 	}
 	return h
 }
 func productTestEdge(t *testing.T, h *serviceHarness, g sessionGrant, actor uint32) (*edgeClient, *net.UDPConn) {
+	return productTestEdgeWithExtensions(t, h, g, actor, true)
+}
+
+func productTestEdgeWithExtensions(t *testing.T, h *serviceHarness, g sessionGrant, actor uint32, extensions bool) (*edgeClient, *net.UDPConn) {
 	t.Helper()
 	scratch := t.TempDir()
 	cert := filepath.Join(scratch, "udp-test-ca-"+randomHex(8)+".pem")
@@ -44,7 +70,7 @@ func productTestEdge(t *testing.T, h *serviceHarness, g sessionGrant, actor uint
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e, err := dialEdge(ctx, edgeStartup{Grant: g, Relay: h.http.URL, CA: cert})
+	e, err := dialEdgeWithExtensions(ctx, edgeStartup{Grant: g, Relay: h.http.URL, CA: cert}, extensions)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -169,6 +195,59 @@ func TestProductUDPTLSReturnProofEndpointAndReplay(t *testing.T) {
 	stranger.Write(captured)
 	waitUDP(t, 2, func() bool { return h.s.udp.rejected.Load() > before })
 }
+
+func TestLongerLargeProbeRenewalOnlyCoversCurrentUDPAttempt(t *testing.T) {
+	v := newService(make([]byte, 32), 4)
+	s := &relaySession{grant: sessionGrant{Member: 1}, udp: &sessionUDP{}}
+	now := time.Now()
+	endpoint := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 21000}
+	s.udp.endpoint = endpoint
+	s.udp.generation = "generation"
+	s.udp.lastReceive = now
+	s.udp.probes = map[int]time.Time{64: now, 512: now, udpLargeProbeSize: now.Add(-1700 * time.Millisecond)}
+	s.path.view = pathView{Scope: 9, Epoch: 1, Mode: "udp", Revision: 1}
+	s.path.endpoint = endpoint.String()
+	a := v.registry.authority
+	a.members[1] = Member{ID: 1, Scope: 9, Epoch: 1, Active: true}
+	a.heartbeat, a.expires = now, now.Add(3*time.Second)
+	if v.selectUDP(s, now, "generation", true, false) {
+		t.Fatal("legacy edge received extended proof validity")
+	}
+	if !v.selectUDP(s, now, "generation", true, true) {
+		t.Fatal("proven current UDP path did not accept its extended large proof")
+	}
+	if current := s.transport(9, 1, now); current.Mode != "udp" || current.Failed {
+		t.Fatalf("current UDP attempt lost its path: %+v", current)
+	}
+	if next := s.transport(9, 2, now); next.Mode != "wss" {
+		t.Fatalf("new attempt borrowed the previous attempt's extended proof: %+v", next)
+	}
+	if v.selectUDP(s, now, "generation", true, true) {
+		t.Fatal("WSS path accepted an extended UDP proof")
+	}
+	s.udp.probes[udpLargeProbeSize] = now
+	if !v.selectUDP(s, now, "generation", true, true) {
+		t.Fatal("fresh proofs did not renew UDP readiness")
+	}
+	if next := s.transport(9, 3, now); next.Mode != "udp" {
+		t.Fatalf("new attempt could not use fresh UDP proofs: %+v", next)
+	}
+	a.members[1] = Member{ID: 1, Scope: 9, Epoch: 3, Active: true}
+	s.udp.probes[512] = now.Add(-1700 * time.Millisecond)
+	s.udp.probes[udpLargeProbeSize] = now.Add(-4 * time.Second)
+	if v.selectUDPWithBudget(s, now, "generation", true, true, true) {
+		t.Fatal("edge enabled the larger budget without opt-in from the controller")
+	}
+	a.establishedUDPBudget = true
+	if !v.selectUDPWithBudget(s, now, "generation", true, true, true) {
+		t.Fatal("existing route could not renew with its controller-approved budget")
+	}
+	s.udp.probes[udpLargeProbeSize] = now
+	if next := s.transport(9, 4, now); next.Mode != "wss" {
+		t.Fatalf("a new attempt accepted a stale medium probe: %+v", next)
+	}
+}
+
 func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 	h := udpHarness(t)
 	// A bounded, owned application-layer NAT path supplies silent loss without
@@ -180,6 +259,7 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 	h.s.udp.public = proxy.LocalAddr().String()
 	var blocked atomic.Bool
 	var blockedMember atomic.Uint32
+	var upstreamProbes atomic.Uint64
 	var proxyDone sync.WaitGroup
 	proxyDone.Add(1)
 	go func() {
@@ -206,6 +286,9 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 					member = header.Target
 				} else {
 					member = header.Source
+					if header.Kind == 2 && header.Index == 0 {
+						upstreamProbes.Add(1)
+					}
 				}
 			}
 			if blocked.Load() || (blockedMember.Load() != 0 && blockedMember.Load() == member) {
@@ -231,6 +314,8 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 	waitUDP(t, 6, func() bool { return ea.udpDestination(false) != nil && eb.udpDestination(false) != nil })
 	var routeMu sync.Mutex
 	route := []Member{{ID: a.Member, Scope: 9, Epoch: 1, Active: true}, {ID: b.Member, Scope: 9, Epoch: 1, Active: true}}
+	var pending []Member
+	var budget bool
 	if code, _ := h.routes(route, nil); code != 200 {
 		t.Fatal("authority")
 	}
@@ -248,7 +333,7 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 				return
 			case <-tick.C:
 				routeMu.Lock()
-				h.routes(route, nil)
+				h.routesWithBudget(route, pending, budget)
 				routeMu.Unlock()
 			}
 		}
@@ -257,7 +342,8 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 	newAttempt := func(scope, epoch uint64, amode, bmode string) {
 		routeMu.Lock()
 		route = []Member{{ID: a.Member, Scope: scope, Epoch: epoch, Active: true}, {ID: b.Member, Scope: scope, Epoch: epoch, Active: true}}
-		code, _ := h.routes(route, nil)
+		pending = nil
+		code, _ := h.routesWithBudget(route, nil, budget)
 		routeMu.Unlock()
 		if code != 200 {
 			t.Fatal("new attempt authority")
@@ -281,6 +367,80 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 	if h.s.udp.nativeReceived.Load() != 6 || h.s.udp.nativeSent.Load() != 6 {
 		t.Fatal("native UDP carrier not exercised")
 	}
+	s := h.s.registry.lookup(a.Member)
+	readProbes := func() [3]time.Time {
+		s.udp.mu.Lock()
+		defer s.udp.mu.Unlock()
+		return [3]time.Time{s.udp.probes[64], s.udp.probes[512], s.udp.probes[udpLargeProbeSize]}
+	}
+	lastProbes := readProbes()
+	var probes [3]int
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); {
+		nativeRoundTrip(t, ea, eb, na, nb, 38)
+		nativeRoundTrip(t, eb, ea, nb, na, 38)
+		if path := s.transport(9, 1, time.Now()); path.Failed || path.Mode != "udp" {
+			t.Fatalf("steady UDP path changed while spacing out large probes: %+v", path)
+		}
+		next := readProbes()
+		for i, probe := range next {
+			if probe != lastProbes[i] {
+				probes[i]++
+			}
+		}
+		lastProbes = next
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("established UDP, 6s: 64-byte=%d 512-byte=%d 8192-byte=%d", probes[0], probes[1], probes[2])
+	if probes[0] < 7 || probes[1] != probes[0] || probes[2] < 4 || probes[2]*4 > probes[0]*3 {
+		t.Fatalf("unexpected steady UDP probe frequencies: %v", probes)
+	}
+	confirm := func(e *edgeClient, key uint32) {
+		e.mu.Lock()
+		e.native.Peers = []nativePeer{{Key: key, Confirmed: true}}
+		e.mu.Unlock()
+	}
+	routeMu.Lock()
+	budget = true
+	code, _ := h.routesWithBudget(route, nil, budget)
+	routeMu.Unlock()
+	if code != 200 {
+		t.Fatal("signed controller did not opt in to the probe budget")
+	}
+	waitUDP(t, 3, func() bool {
+		confirm(ea, 72)
+		confirm(eb, 71)
+		now := time.Now()
+		return s.udp.budgetedPath(now, s.transport(9, 1, now))
+	})
+	lastProbes = readProbes()
+	probes = [3]int{}
+	for deadline := time.Now().Add(9 * time.Second); time.Now().Before(deadline); {
+		nativeRoundTrip(t, ea, eb, na, nb, 38)
+		nativeRoundTrip(t, eb, ea, nb, na, 38)
+		next := readProbes()
+		for i, probe := range next {
+			if probe != lastProbes[i] {
+				probes[i]++
+			}
+		}
+		lastProbes = next
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("confirmed UDP party, 9s: 64-byte=%d 512-byte=%d 8192-byte=%d", probes[0], probes[1], probes[2])
+	if probes[0] < 11 || probes[1] < 5 || probes[1] > 7 || probes[2] < 1 || probes[2] > 2 {
+		t.Fatalf("unexpected confirmed UDP probe frequencies: %v", probes)
+	}
+	routeMu.Lock()
+	pending = []Member{{ID: a.Member, Scope: 10, Epoch: 2}, {ID: b.Member, Scope: 10, Epoch: 2}}
+	code, _ = h.routesWithBudget(route, pending, budget)
+	routeMu.Unlock()
+	if code != 200 {
+		t.Fatal("could not prewarm the next route while budgeted")
+	}
+	waitUDP(t, 3, func() bool {
+		return readProbes()[2].After(lastProbes[2])
+	})
+	nativeRoundTrip(t, ea, eb, na, nb, 38)
 	ea.mu.RLock()
 	oldPort := ea.nodes[b.Member].Route.Local
 	ea.mu.RUnlock()
@@ -308,9 +468,39 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 	newAttempt(11, 3, "wss", "wss")
 	nativeRoundTrip(t, ea, eb, na, nb, 8192)
 	nativeRoundTrip(t, eb, ea, nb, na, 8192)
+	waitUDP(t, 3, func() bool {
+		for _, edge := range []*edgeClient{ea, eb} {
+			edge.udp.mu.Lock()
+			paused := edge.udp.paused
+			edge.udp.mu.Unlock()
+			if !paused {
+				return false
+			}
+		}
+		return true
+	})
 	blocked.Store(false)
 	blockedMember.Store(0)
+	standbyProbes := upstreamProbes.Load()
+	for deadline := time.Now().Add(1700 * time.Millisecond); time.Now().Before(deadline); {
+		nativeRoundTrip(t, ea, eb, na, nb, 38)
+		nativeRoundTrip(t, eb, ea, nb, na, 38)
+		time.Sleep(50 * time.Millisecond)
+	}
+	if after := upstreamProbes.Load(); after != standbyProbes {
+		t.Fatalf("fixed WSS sent %d standby UDP probes", after-standbyProbes)
+	}
+	t.Log("fixed WSS: zero UDP probes while short game datagrams continued in both directions")
+	routeMu.Lock()
+	pending = []Member{{ID: a.Member, Scope: 12, Epoch: 4}, {ID: b.Member, Scope: 12, Epoch: 4}}
+	code, _ = h.routesWithBudget(route, pending, budget)
+	routeMu.Unlock()
+	if code != 200 {
+		t.Fatal("could not reserve pending route")
+	}
+	wakeStart := time.Now()
 	waitUDP(t, 6, func() bool { return ea.udpDestination(false) != nil && eb.udpDestination(false) != nil })
+	t.Logf("authorized pending route woke UDP in %v", time.Since(wakeStart).Round(time.Millisecond))
 	before := h.s.udp.nativeSent.Load()
 	nativeRoundTrip(t, ea, eb, na, nb, 8192)
 	nativeRoundTrip(t, eb, ea, nb, na, 8192)
@@ -325,5 +515,30 @@ func TestProductUDPFixedAttemptBlackholeMixedLegAndFreshRecovery(t *testing.T) {
 	}
 	if ea.failed.Load() != 0 || eb.failed.Load() != 0 || !h.s.registry.lookup(a.Member).connected.Load() || !h.s.registry.lookup(b.Member).connected.Load() {
 		t.Fatal("path failure killed control session")
+	}
+}
+
+func TestCompactUDPWithPriorEdgeInSameParty(t *testing.T) {
+	h := udpHarness(t)
+	a, b := h.grant(1), h.grant(2)
+	h.bind(a, 1, 101, 71, 10)
+	h.bind(b, 2, 102, 72, 10)
+	modern, na := productTestEdge(t, h, a, 101)
+	prior, nb := productTestEdgeWithExtensions(t, h, b, 102, false)
+	if !modern.compactUDP || prior.compactUDP || !h.s.registry.lookup(a.Member).compactUDP || h.s.registry.lookup(b.Member).compactUDP {
+		t.Fatal("compact UDP negotiation was not per-client")
+	}
+	waitUDP(t, 6, func() bool { return modern.udpDestination(false) != nil && prior.udpDestination(false) != nil })
+	if code, _ := h.routes([]Member{{ID: a.Member, Scope: 9, Epoch: 1, Active: true}, {ID: b.Member, Scope: 9, Epoch: 1, Active: true}}, nil); code != 200 {
+		t.Fatal("authority")
+	}
+	header := Header{Kind: 1, Source: a.Member, Target: b.Member, Scope: 9, Epoch: 1}
+	waitUDP(t, 3, func() bool { return modern.permits(header) && prior.permits(header) })
+	for _, size := range []int{38, compactUDPLimit, compactUDPLimit + 1, 8192} {
+		nativeRoundTrip(t, modern, prior, na, nb, size)
+		nativeRoundTrip(t, prior, modern, nb, na, size)
+	}
+	if h.s.udp.nativeSent.Load() != 8 || h.s.udp.nativeReceived.Load() != 8 {
+		t.Fatal("mixed-format datagrams did not all use UDP")
 	}
 }

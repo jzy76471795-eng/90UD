@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lxn/walk"
@@ -16,9 +17,11 @@ import (
 )
 
 type deploymentUI struct {
-	output *walk.TextEdit
-	button *walk.PushButton
-	source *walk.LineEdit
+	output   *walk.TextEdit
+	button   *walk.PushButton
+	source   *walk.LineEdit
+	winRM    *walk.LineEdit
+	updating bool
 }
 
 func deploymentPage() decl.TabPage {
@@ -32,7 +35,16 @@ func deploymentPage() decl.TabPage {
 				d.source.SetText(dialog.FilePath)
 			}
 		}}}},
-		decl.Composite{Layout: decl.HBox{MarginsZero: true, Spacing: 8}, Children: []decl.Widget{decl.PushButton{Text: "下载本机完整备份", OnClicked: d.backup}, decl.PushButton{Text: "更新独立GM服务", OnClicked: d.deploy}, decl.PushButton{Text: "查询原部署回执", OnClicked: d.receipt}, decl.HSpacer{}}}, decl.PushButton{AssignTo: &d.button, Text: "生成本机Go管理服务待部署包", OnClicked: d.prepare}, decl.GroupBox{Title: "准备结果", StretchFactor: 1, Layout: decl.VBox{Margins: decl.Margins{8, 8, 8, 8}}, Children: []decl.Widget{decl.TextEdit{AssignTo: &d.output, ReadOnly: true, VScroll: true, Text: "包内包含Go管理服务和无令牌配置样例；不包含正式数据库、游戏资源、Windows密码或GM令牌。生成后仍需部署审查与实际运行验证。"}}}}}
+		decl.Composite{Layout: decl.HBox{MarginsZero: true, Spacing: 8}, Children: []decl.Widget{
+			decl.Label{Text: "WinRM 凭据文件"}, decl.LineEdit{AssignTo: &d.winRM, Text: strings.TrimSpace(os.Getenv("USDOF_GM_WINRM_CREDENTIALS")), StretchFactor: 1},
+			decl.PushButton{Text: "选择现有文件", OnClicked: func() {
+				dialog := &walk.FileDialog{Title: "选择已有 WinRM 凭据文件", Filter: "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*", FilePath: d.winRM.Text()}
+				if ok, _ := dialog.ShowOpen(applicationWindow); ok {
+					d.winRM.SetText(dialog.FilePath)
+				}
+			}},
+		}},
+		decl.Composite{Layout: decl.HBox{MarginsZero: true, Spacing: 8}, Children: []decl.Widget{decl.PushButton{Text: "下载本机完整备份", OnClicked: d.backup}, decl.PushButton{Text: "更新独立GM服务", OnClicked: d.deploy}, decl.PushButton{Text: "查询原部署回执", OnClicked: d.receipt}, decl.HSpacer{}}}, decl.PushButton{AssignTo: &d.button, Text: "生成本机Go管理服务待部署包", OnClicked: d.prepare}, decl.GroupBox{Title: "准备结果", StretchFactor: 1, Layout: decl.VBox{Margins: decl.Margins{8, 8, 8, 8}}, Children: []decl.Widget{decl.TextEdit{AssignTo: &d.output, ReadOnly: true, VScroll: true, Text: "包内包含 Go 管理服务与 MySQL、SQLite 配置样例。运行参数和凭据由目标机设置。"}}}}}
 }
 func (d *deploymentUI) prepare() {
 	exe, err := os.Executable()
@@ -95,15 +107,29 @@ func prepareManagerPackageAt(base, directory string) (string, error) {
 		input.Close()
 	}
 	if err == nil {
-		example, _ := json.MarshalIndent(map[string]any{"listen": "127.0.0.1:17890", "token": "", "data_directory": "请使用服务器上运行所需的绝对目录", "server_root": "", "game_database": "", "control_endpoint_file": "", "tls_certificate": "", "tls_key": ""}, "", "  ")
+		exampleConfig := map[string]any{
+			"listen": "127.0.0.1:17890", "token": "", "data_directory": "", "server_root": "",
+			"game_database": "", "control_endpoint_file": "", "tls_certificate": "", "tls_key": "",
+			"direct_database": true,
+		}
+		example, _ := json.MarshalIndent(exampleConfig, "", "  ")
 		err = add("配置样例_不能直接启动.json", example)
+		if err == nil {
+			delete(exampleConfig, "game_database")
+			exampleConfig["mysql"] = map[string]string{
+				"address": "127.0.0.1:3306", "database": "", "user": "", "password_env": "US90_MYSQL_MANAGER_PASSWORD",
+				"tls_mode": "required", "tls_ca_file": "", "server_uuid": "", "dump_binary": "",
+			}
+			mysqlExample, _ := json.MarshalIndent(exampleConfig, "", "  ")
+			err = add("MySQL配置样例_不能直接启动.json", mysqlExample)
+		}
 	}
 	if err == nil {
 		manifest, _ := json.MarshalIndent(map[string]any{"created_at": time.Now().In(chinaTime), "files": map[string]string{"Go管理服务.exe": sum}, "deployed": false, "database_included": false, "credentials_included": false, "game_resources_included": false}, "", "  ")
 		err = add("清单.json", manifest)
 	}
 	if err == nil {
-		err = add("先读.txt", []byte("仅为Go管理服务候选包，未部署。\r\n目标机先运行“Go管理服务.exe -init -config <运行配置绝对路径>”生成独立令牌。\r\n远程监听必须配置TLS证书与私钥，客户端核对证书。\r\n配置实际游戏数据库与控制接口前，按本地备份政策完整核对现有代码、资源、数据库和启动传递。\r\n不覆盖数据库，不自动迁移，不附带玩家密钥或GM令牌。\r\n游戏业务仍逐项迁移，详细完成范围以同版本本机验证与交接为准。"))
+		err = add("先读.txt", []byte("本包供本机准备。\r\n新装先用“Go管理服务.exe -init -config <运行配置绝对路径>”生成令牌，再按所选数据库样例配置。\r\n使用 MySQL 时填写库名、用户、服务器 UUID、TLS CA 和 mysqldump 绝对路径，并在目标机启动包装中设置 password_env 对应的环境变量。\r\nSQLite 样例使用 game_database 绝对路径。\r\n远程监听必须配置 TLS 证书与私钥。更新现有独立 GM 服务使用同一套配置和计划任务。"))
 	}
 	closeZip := z.Close()
 	if err == nil {

@@ -13,12 +13,15 @@ from game.character.inventory_item_view import InventoryItemView
 from game.character.inventory_sort_lock_ui import build_main_inventory_lock_restore_packets
 from game.character.item_metadata import resolve_item_metadata
 from game.character.payloads import build_item_list_mode0
+from game.drop.drop_service import passive_drop_ready
 from game.normal_party import current as current_party
 from game.quest.quest_common import env_bool
+from login.session_registry import get_login_registry
 
 
 RARITIES = frozenset(range(7))
 PICKUP_LEASE = 12.0
+PICKUP_BAG_FULL_RETRY_SECONDS = 2.0
 ADVENTURE_ACTIONS = frozenset((
     "adventure-status", "adventure-complete", "adventure-claim", "adventure-claim-all", "adventure-visit-shop",
 ))
@@ -34,16 +37,13 @@ PROTECTED_FIELDS = (
 )
 
 
-def _automatic_pickup_keys(session):
-    """Only pick drops whose creation the server has already observed.
-
-    001D building rewards are registered before the client destroys their
-    building. Consuming those reservations here leaves later client-created
-    ground objects with no corresponding server drop to pick up.
-    """
+def _automatic_pickup_keys(session, now=None):
+    """Select visible drops that are ready for automatic pickup."""
+    moment = time.monotonic() if now is None else float(now)
     return [
         key for key, drop in (getattr(session, "dungeon_drops", None) or {}).items()
-        if str(getattr(drop, "source", "") or "") != "passive_object_item"
+        if drop.assist_pickup_retry_after <= moment
+        and (drop.source != "passive_object_item" or passive_drop_ready(session, drop, now=moment))
     ]
 
 
@@ -228,7 +228,7 @@ def _settle(game, session, action, rarities):
     cid = int(session.selected_character_id)
     gold = 0
     rewards = []
-    with repo.inventory_transaction_scope():
+    with repo.inventory_transaction_scope() as conn:
         rows, _ = repo.load_main_inventory_snapshot(cid)
         candidates = list(_candidates(rows, rarities, action))
         if not candidates:
@@ -236,15 +236,23 @@ def _settle(game, session, action, rarities):
             notices = [_batch_notice(game, f"没有符合条件的装备可{operation}。")]
             return notices, {"processed": 0}, "assist no eligible equipment"
         if action == "sell":
+            from game.quest.adventure_season1 import record_game_actions
+            owner = repo.get_account_id_for_character(cid)
+            if owner is None or int(owner) != int(session.account_id):
+                _reject("TARGET_CHANGED", "角色已变化，请重新打开出售界面")
+            sold = []
             for slot, meta in candidates:
                 # The snapshot and deletion share the same immediate transaction.
                 ok, _, detail = repo.consume_inventory_item(cid, list_type=0, slot_index=slot, count=1)
-                if not ok or detail["item_template_id"] != meta.item_id:
+                if (not ok or detail["item_template_id"] != meta.item_id
+                        or detail.get("item_kind") != "equipment" or detail.get("removed") != 1):
                     _reject("ITEM_CHANGED", "背包装备已变化，本次未出售")
+                sold.append(detail["item_uid"])
                 gold += int(meta.sell_gold)
             ok, _, _ = repo.grant_wallet_gold(cid, gold)
             if not ok:
                 _reject("WALLET_LIMIT", "金币无法入账，本次未出售")
+            record_game_actions(conn, int(owner), "sell_equipment", sold)
         else:
             disjoint = load_chain("opcode001a-disjoint_item.py")
             targets = []
@@ -307,21 +315,38 @@ def _settle(game, session, action, rarities):
 
 
 def install(game, handlers, live_contexts):
-    original_drain = game._drain_control_commands
-    from game.instant_door import InstantDoor,ACTIONS as DOOR_ACTIONS
     from game.character import collectbox_buff_panel as profiles, upgrade_window
     from game.character.collectbox_buff import FeatureError
     from game import dungeon_supervision as supervision
-    door = InstantDoor(game)
+    from game.shop import devil_hp_mp
+
+    def reject_retired_action(action):
+        if action in ("configure", "sell", "disjoint"):
+            _reject("FEATURE_DISABLED", "游戏辅助已移除")
 
     def handle(params, session):
         action = params["action"]
-        if action in DOOR_ACTIONS:
-            return door.handle(params,session)
+        reject_retired_action(action)
+        if action in devil_hp_mp.ACTIONS:
+            return devil_hp_mp.handle(game, session, action, params.get("devil_hp_mp_target"))
         target = _town_target(session)
         if action == "configure":
-            session.assist_pickup_until = time.monotonic() + PICKUP_LEASE if params["pickup"] else 0
-            return [], {"target": f'{params["connection_generation"]}/{target}' if target else "", "door_target":door.snapshot(session)}, "assist settings"
+            persist = params.get("pickup_session", False)
+            result = {"target": f'{params["connection_generation"]}/{target}' if target else ""}
+            if persist:
+                if not get_login_registry().set_assist_pickup(session.account_id, session.login_session_id, params["pickup"]):
+                    _reject("SESSION_NOT_READY", "登录会话已失效，请重新登录")
+                session.assist_pickup_until = 0
+                result["pickup_session"] = True
+            else:
+                session.assist_pickup_until = time.monotonic() + PICKUP_LEASE if params["pickup"] else 0
+            return [], result, "assist settings"
+        if action == "festival_progress":
+            if not target:
+                _reject("TARGET_CHANGED", "请在当前角色的城镇中查看赠礼")
+            from game.shop.festival_purchase import festival_progress
+            state = festival_progress(game._repo(), session, params["event_id"])
+            return [], state, "festival progress"
         if action in RANDOM_BOX_ACTIONS:
             connected = f'{params["connection_generation"]}/{target}' if target else ""
             return _random_box(game, session, action, connected, params["random_box_target"])
@@ -397,9 +422,28 @@ def install(game, handlers, live_contexts):
                 or not isinstance(action, str)
                 or not isinstance(rid, str) or re.fullmatch(r"[a-f0-9]{32}", rid) is None):
             _reject("INVALID_REQUEST", "无效的游戏辅助请求", 400)
+        reject_retired_action(action)
         params = {"action": action}
         common = {"account_id", "session_id", "action", "request_id"}
-        if (action in RANDOM_BOX_ACTIONS and env_bool("USDOF_GAME_NATIVE_BOX_UPGRADE_UI", True)
+        if action in devil_hp_mp.ACTIONS:
+            if not devil_hp_mp.enabled():
+                _reject("FEATURE_DISABLED", "自动恢复尚未开放")
+            if action == devil_hp_mp.PREPARE and set(body) == common:
+                pass
+            elif action == devil_hp_mp.RECOVER and set(body) == common | {"target"}:
+                try:
+                    params["devil_hp_mp_target"] = devil_hp_mp.parse_target(body["target"])
+                except ValueError:
+                    _reject("INVALID_REQUEST", "自动恢复参数或血量无效", 400)
+            else:
+                _reject("INVALID_REQUEST", "自动恢复参数无效", 400)
+        elif action == "festival_progress":
+            value = body.get("target")
+            if (set(body) != common | {"target"} or not isinstance(value, str)
+                    or not re.fullmatch(r"6000[1-6]", value)):
+                _reject("INVALID_REQUEST", "无效的赠礼活动", 400)
+            params["event_id"] = int(value)
+        elif (action in RANDOM_BOX_ACTIONS and env_bool("USDOF_GAME_NATIVE_BOX_UPGRADE_UI", True)
                 and set(body) == common | {"target"}):
             params["random_box_target"] = _random_box_request(action, body["target"])
         elif (action in upgrade_window.ACTIONS and env_bool("USDOF_GAME_NATIVE_BOX_UPGRADE_UI", True)
@@ -443,23 +487,23 @@ def install(game, handlers, live_contexts):
             ):
                 _reject("INVALID_REQUEST", "收集箱或 BUFF 登记编号超出范围", 400)
             params["feature_target"] = (connection, arguments)
-        elif action == "configure" and type(body.get("pickup")) is bool and set(body) == {
-                "account_id", "session_id", "action", "request_id", "pickup"}:
+        elif (action == "configure" and type(body.get("pickup")) is bool
+                and (set(body) == common | {"pickup"}
+                     or set(body) == common | {"pickup", "pickup_session"} and body["pickup_session"] is True)):
             params["pickup"] = body["pickup"]
-        elif action in DOOR_ACTIONS and set(body)=={"account_id","session_id","action","request_id","target"}:
-            target=body["target"]
-            if not isinstance(target,str) or re.fullmatch(r"[a-f0-9]{32}",target) is None:
-                _reject("INVALID_REQUEST","无效的过门房间凭据",400)
-            params["target"]=target
-        elif action in ("sell", "disjoint") and set(body) == {
-                "account_id", "session_id", "action", "request_id", "target", "rarities"}:
-            rarities, target = body["rarities"], body["target"]
-            if (not isinstance(target, str) or re.fullmatch(r"[0-9]+/[1-9][0-9]*:[0-9]+", target) is None
-                    or not isinstance(rarities, list) or not 1 <= len(rarities) <= len(RARITIES)
+            params["pickup_session"] = body.get("pickup_session") is True
+        elif action in ("sell", "disjoint") and set(body) in (common | {"rarities"}, common | {"target", "rarities"}):
+            rarities = body["rarities"]
+            if (not isinstance(rarities, list) or not 1 <= len(rarities) <= len(RARITIES)
                     or any(type(value) is not int or value not in RARITIES for value in rarities)
                     or len(set(rarities)) != len(rarities)):
                 _reject("INVALID_REQUEST", "请选择有效的装备品阶", 400)
-            params.update(target=target, rarities=sorted(rarities))
+            params["rarities"] = sorted(rarities)
+            if "target" in body:
+                target = body["target"]
+                if not isinstance(target, str) or re.fullmatch(r"[0-9]+/[1-9][0-9]*:[0-9]+", target) is None:
+                    _reject("INVALID_REQUEST", "无效的游戏辅助目标", 400)
+                params["target"] = target
         else:
             _reject("INVALID_REQUEST", "无效的游戏辅助设置", 400)
         contexts = [entry["context"] for entry in live_contexts() if entry["account_id"] == aid
@@ -467,9 +511,14 @@ def install(game, handlers, live_contexts):
         if len(contexts) != 1:
             _reject("SESSION_NOT_READY", "请先进入游戏角色")
         context = contexts[0]
-        if action == "configure" or action in ADVENTURE_ACTIONS or action in profiles.ACTIONS or action in RANDOM_BOX_ACTIONS or action in upgrade_window.ACTIONS or action in supervision.ACTIONS:
+        if action in ("sell", "disjoint") and "target" not in params:
+            target = _town_target(context.session)
+            if not target:
+                _reject("TARGET_CHANGED", "请在当前角色的城镇中使用")
+            params["target"] = f"{context.generation}/{target}"
+        if action in ("configure", "festival_progress") or action in ADVENTURE_ACTIONS or action in profiles.ACTIONS or action in RANDOM_BOX_ACTIONS or action in upgrade_window.ACTIONS or action in supervision.ACTIONS or action in devil_hp_mp.ACTIONS:
             params["connection_generation"] = context.generation
-        elif action not in DOOR_ACTIONS and body["target"].split("/", 1)[0] != str(context.generation):
+        elif params["target"].split("/", 1)[0] != str(context.generation):
             _reject("TARGET_CHANGED", "游戏连接已改变，请稍后重试")
         params["_manager_expected_character"] = int(context.session.selected_character_id or 0)
         params["_manager_expected_epoch"] = context.generation
@@ -478,44 +527,6 @@ def install(game, handlers, live_contexts):
             timeout=2 if action == "configure" else 8,
         )
 
-    def drain(context):
-        original_drain(context)
-        session = context.session
-        now = time.monotonic()
-        if (getattr(session, "assist_pickup_until", 0) <= now
-                or not session.selected_character_id or not session.in_dungeon_run
-                or not getattr(session, "dungeon_finish_loading", False)
-                or session.dungeon_death_pending or session.selected_channel_id in (23, 32)
-                or session.dungeon_tower_kind
-                or not session.dungeon_drops or getattr(session, "assist_pickup_next", 0) > now
-                or current_party(game, session) is not None):
-            return
-        session.assist_pickup_next = now + 0.25
-        keys = _automatic_pickup_keys(session)
-        if not keys:
-            return
-        start = getattr(session, "assist_pickup_cursor", 0) % len(keys)
-        session.assist_pickup_cursor = start + 8
-        for key in (keys[start:] + keys[:start])[:8]:
-            drop = session.dungeon_drops.get(key)
-            identity = "key=%s item=%s count=%s source=%s" % (
-                key, getattr(drop, "template_id", None),
-                getattr(drop, "stack_count", None), getattr(drop, "source", None),
-            )
-            try:
-                packets, note = game._handle_get_item_002b(struct.pack("<I16x", key), session=session)
-                if packets:
-                    game._send_control_packets(context, packets, command="player.pickup", note=note)
-                elif getattr(session, "assist_pickup_diagnostic_next", 0) <= now:
-                    session.assist_pickup_diagnostic_next = now + 5
-                    game.log("[Assist] pickup deferred " + identity + "; " + note)
-            except OSError as exc:
-                game.log("[Assist] pickup transport failure " + identity + "; " + repr(exc))
-                raise
-            except Exception as exc:
-                game.log("[Assist] pickup failed " + identity + "; " + repr(exc))
-                break
 
     handlers["player.assist"] = handle
     game._player_assist = request
-    game._drain_control_commands = drain

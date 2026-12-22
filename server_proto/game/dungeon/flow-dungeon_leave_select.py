@@ -21,8 +21,10 @@ Do not use s4a12 short permission bodies here.
 from __future__ import annotations
 
 import os
+import sqlite3
 from typing import Any
 
+from game.character.inventory_sort_lock_ui import append_inventory_refresh_locks
 from game.character.adventure_group import (
     calculate_adventure_group_for_character,
 )
@@ -36,6 +38,7 @@ from game.character.payloads import (
     build_userinfo_subtype1_min,
 )
 from game.character.inventory_item_view import InventoryItemView
+from game.dungeon import day_of_dungeon
 from game.guild.guild_benefits import (
     has_active_guild_membership,
     pack_guild_membership_status_rows,
@@ -138,6 +141,8 @@ class DungeonLeaveSelectService:
         *,
         cid: int | None,
         leave_kind: str,
+        session=None,
+        weakness_percent: int = 100,
     ) -> None:
         """副本内/结算回城后补发主背包、装备外观与装备栏。
 
@@ -188,6 +193,9 @@ class DungeonLeaveSelectService:
                 )
                 pkt, used = self._emit(0, 0x000D, main_body, "codec")
                 packets.append(pkt)
+                append_inventory_refresh_locks(
+                    self.server, repo, cid, 0, packets, notes,
+                )
                 notes.append(
                     "000D_MAIN/%s/n=%d list_param16=%d"
                     % (used, len(item_rows), int(list_param16))
@@ -210,7 +218,7 @@ class DungeonLeaveSelectService:
                 guild_name = ""
                 db_path = getattr(repo, "db_path", None)
                 if db_path is not None:
-                    guild = GuildRepository(db_path).get_guild_for_character(
+                    guild = GuildRepository.for_character_repository(repo).get_guild_for_character(
                         int(cid)
                     )
                     if guild is not None:
@@ -220,7 +228,8 @@ class DungeonLeaveSelectService:
                     rec,
                     equipment,
                     guild_name=guild_name,
-                    guild_id=guild_id,
+                    skill_repo=repo, guild_id=guild_id,
+                    weakness_percent=weakness_percent,
                 )
                 pkt, used = self._emit(0, 0x0002, body_u0, "codec")
                 packets.append(pkt)
@@ -302,6 +311,7 @@ class DungeonLeaveSelectService:
                 body_u1 = build_userinfo_subtype1_min(
                     rec,
                     exp=int(exp),
+                    stat_level=weakness_percent,
                     skills=skills,
                     entry_flag=0,
                     equipment=equipment,
@@ -329,7 +339,7 @@ class DungeonLeaveSelectService:
                 )
                 guild_status_rows = pack_guild_membership_status_rows(
                     self.server,
-                    guild_membership_active,
+                    guild_membership_active, session=session,
                 )
             except Exception as exc:
                 notes.append("USERINFO1_err=%r" % (exc,))
@@ -460,6 +470,9 @@ class DungeonLeaveSelectService:
                 except Exception:
                     pass
         session.dungeon_run_started_monotonic = None
+        session.imperial_arena_room_binding = None
+        session.imperial_arena_run_id = None
+        session.imperial_arena_settlement_cursor = None
         session.adventure_season1_run = None
         session.weekly_attendance_run = None
         session.dungeon_death_pending = False
@@ -493,182 +506,7 @@ class DungeonLeaveSelectService:
         # 离开地图：重置本局房间清理记录（下次进本重新刷怪）
         reset_run_room_state(session)
 
-    def handle_leave(self, body: bytes, *, session: Any = None, opcode: int = 0x0084) -> tuple[list[bytes], str]:
-        handle_on = _env_bool("USDOF_GAME_DUNGEON_LEAVE_HANDLE", True)
-        cid = self._cid(session)
-        character = self._load_character(cid)
-        in_run = bool(getattr(session, "in_dungeon_run", False)) if session is not None else False
-        clear_phase = (
-            int(getattr(session, "dungeon_clear_phase", 0) or 0) if session is not None else 0
-        )
-        settlement = in_run and clear_phase >= 2
-        if not handle_on:
-            return [], (
-                "C1/%04X leave_select plain_len=%s cid=%s gate=OFF no_s2c; "
-                "chain_file=game/chains/flow-dungeon_leave_select.py"
-                % (int(opcode) & 0xFFFF, len(body or b""), cid)
-            )
-
-        user_id = 1
-        if character is not None:
-            for attr in ("user_id", "id", "character_id"):
-                val = getattr(character, attr, None)
-                if val is not None:
-                    try:
-                        user_id = int(val) & 0xFFFF
-                        break
-                    except Exception:
-                        pass
-        if cid is not None:
-            user_id = int(cid) & 0xFFFF
-
-        # 教程本检测须在 restore 前：回城强制赛丽亚房间，禁止落副本门口。
-        was_tutorial = False
-        run_dungeon = 0
-        tutorial_complete_note = "tutorial_complete=skip"
-        try:
-            _tut = load_chain("helper-tutorial_dungeon.py")
-            was_tutorial = bool(
-                getattr(session, "is_tutorial_dungeon_run", False)
-            ) if session else False
-            if session is not None:
-                run_dungeon = int(
-                    getattr(session, "tutorial_dungeon_id", 0)
-                    or getattr(session, "cur_dungeon_id", 0)
-                    or getattr(session, "selected_dungeon_id", 0)
-                    or 0
-                )
-            if not was_tutorial and run_dungeon > 0:
-                was_tutorial = bool(_tut.is_tutorial_dungeon_id(run_dungeon))
-        except Exception:
-            was_tutorial = False
-
-        snap = self._restore_snap(session, character)
-        if was_tutorial:
-            try:
-                _tut_flow = load_chain("flow-tutorial_first_enter.py")
-                town_hint = snap.get("town_id") or 1
-                if character is not None:
-                    ct = int(getattr(character, "town_id", 0) or 0)
-                    if ct > 0:
-                        town_hint = ct
-                forced = _tut_flow.force_tutorial_return_spawn(
-                    session, town_id=int(town_hint)
-                )
-                snap = {
-                    "town_id": forced["town_id"],
-                    "area_id": forced["area_id"],
-                    "pos_x": forced["pos_x"],
-                    "pos_y": forced["pos_y"],
-                    "direction": forced["direction"],
-                    "state": forced["state"],
-                }
-                tutorial_complete_note = (
-                    "tutorial_return_seria town=%s area=%s pos=(%s,%s)"
-                    % (
-                        snap["town_id"],
-                        snap["area_id"],
-                        snap["pos_x"],
-                        snap["pos_y"],
-                    )
-                )
-            except Exception as spawn_exc:
-                tutorial_complete_note = "tutorial_return_seria_fail:%r" % (spawn_exc,)
-
-        # 副本实现A：回城 USER_STATE 用 1；结算态同样保持 1（s4a12 用 0 会藏角色，US 勿照搬）
-        user_state = _env_int("USDOF_GAME_DUNGEON_LEAVE_USER_STATE", 0x01) & 0xFF
-        native_loadout_note = ""
-        if session is not None:
-            try:
-                native_loadout_note = abort_native_loadout_plan(
-                    session,
-                    reason="leave_dungeon",
-                )
-            except OSError as exc:
-                native_loadout_note = (
-                    "native_loadout_abort_ack_write_fail:%s" % type(exc).__name__
-                )
-        self._apply_restore(session, snap, user_state)
-        if session is not None:
-            try:
-                session.dungeon_card_layout_sent = False
-            except Exception:
-                pass
-
-        # optional DB persist restored pos
-        from game.raid.landing import is_raid_waiting_position
-        waiting_position = is_raid_waiting_position(session, cid)
-        if _env_bool("USDOF_GAME_DUNGEON_LEAVE_PERSIST", True) and cid is not None and not waiting_position:
-            repo = getattr(self.server, "character_repo", None)
-            if repo is None:
-                try:
-                    repo = self.server._repo()
-                except Exception:
-                    repo = None
-            if repo is not None:
-                try:
-                    if hasattr(repo, "update_position"):
-                        # CharacterRepository.update_position is keyword-only after cid.
-                        persisted = repo.update_position(
-                            int(cid),
-                            town_id=snap["town_id"],
-                            area_id=snap["area_id"],
-                            pos_x=snap["pos_x"],
-                            pos_y=snap["pos_y"],
-                            direction=snap["direction"],
-                            area_state=snap["state"],
-                        )
-                        if persisted and hasattr(repo, "clear_dungeon_login_recovery"):
-                            repo.clear_dungeon_login_recovery(int(cid))
-                except Exception:
-                    pass
-
-        packets: list[bytes] = []
-        notes: list[str] = []
-        # The solo/tutorial selector publishes party 1 only to satisfy the
-        # native START_MAP actor lookup. It is not persistent membership.
-        # Remove it before returning to town, without touching owned raid
-        # parties or a preload belonging to a previous character selection.
-        if (session is not None
-                and getattr(session, 'dungeon_party_preloaded', False) is True
-                and getattr(session, 'dungeon_solo_party_owner', None) == cid):
-            from game.raid.local_bindings import local_raid_hooks
-            hooks = local_raid_hooks(self.server)
-            owned = hooks is not None and hooks.battle.raid_for_session(session) is not None
-            if not owned:
-                clear = load_chain('helper-party_info.py').build_current_namespace_party_clear(party_id=1)
-                packet, used = self._emit(0, 9, clear, 'codec')
-                packets.append(packet)
-                notes.append('temporary solo PARTY_INFO cleared before town')
-            session.dungeon_party_preloaded = False
-            session.dungeon_solo_party_owner = None
-        if native_loadout_note:
-            notes.append(native_loadout_note)
-        if was_tutorial and tutorial_complete_note.startswith("tutorial_return_seria"):
-            notes.append(tutorial_complete_note)
-
-        # Tower drops are session-only.  Do this before the existing 000D list0
-        # rebuild so a normal dungeon exit removes their client-side icons too.
-        try:
-            repo = getattr(self.server, "character_repo", None)
-            if repo is None:
-                repo = self.server._repo()
-            cleanup = _tower_item_cleanup.cleanup_death_tower_items(repo, int(cid or 0))
-            notes.append(cleanup.note())
-        except Exception as cleanup_exc:
-            notes.append("death_tower_temp_items_cleanup=error %r" % (cleanup_exc,))
-
-        if (int(opcode) & 0xFFFF) == 0x002A:
-            # Stage3 sets dungeon_state+0x81E while sending GIVEUP_GAME. Only the
-            # S1/002A response callback clears it; town notifications do not.
-            ack_002a = b"\x01"
-            pkt, used = self._emit(1, 0x002A, ack_002a, "codec")
-            packets.append(pkt)
-            notes.append(
-                "S1/002A mode=%s plain=%d wire=%d success=1"
-                % (used, len(ack_002a), len(pkt))
-            )
-
+    def _append_scene_exit(self, packets, notes, *, user_id, snap, user_state):
         if _env_bool("USDOF_GAME_DUNGEON_LEAVE_SEND_0003", True):
             body_0003 = build_enter_select_user_state(user_id, user_state)
             flag = _env_int("USDOF_GAME_DUNGEON_LEAVE_0003_FLAG", 0) & 0xFF
@@ -738,6 +576,271 @@ class DungeonLeaveSelectService:
                 % (flag, used, len(body_00ca), len(pkt))
             )
 
+    def build_hatchery_scene_exit(self, session, character):
+        """Use the regular client scene-exit packets without returning the raid member to town."""
+        cid = self._cid(session)
+        if cid is None or int(cid) <= 0:
+            raise ValueError("hatchery scene exit requires the current character")
+        snap = self._restore_snap(session, character)
+        user_state = _env_int("USDOF_GAME_DUNGEON_LEAVE_USER_STATE", 0x01) & 0xFF
+        packets, notes = [], []
+        self._append_scene_exit(packets, notes, user_id=int(cid) & 0xFFFF, snap=snap, user_state=user_state)
+        self._append_town_equip_resync(packets, notes, cid=cid, leave_kind="in_run", session=session)
+        return packets, snap
+
+    def handle_leave(self, body: bytes, *, session: Any = None, opcode: int = 0x0084) -> tuple[list[bytes], str]:
+        handle_on = _env_bool("USDOF_GAME_DUNGEON_LEAVE_HANDLE", True)
+        cid = self._cid(session)
+        character = self._load_character(cid)
+        in_run = bool(getattr(session, "in_dungeon_run", False)) if session is not None else False
+        clear_phase = (
+            int(getattr(session, "dungeon_clear_phase", 0) or 0) if session is not None else 0
+        )
+        settlement = in_run and clear_phase >= 2
+        if not handle_on:
+            return [], (
+                "C1/%04X leave_select plain_len=%s cid=%s gate=OFF no_s2c; "
+                "chain_file=game/chains/flow-dungeon_leave_select.py"
+                % (int(opcode) & 0xFFFF, len(body or b""), cid)
+            )
+
+        # A server-confirmed clear can race the return-to-town command. Finish
+        # before restoring the scene, even if C1/002E hasn't arrived yet.
+        tower_updates = []
+        if in_run and clear_phase == 1 and getattr(session, "hundred_floor_challenge", None):
+            result, result_note = self.server._handle_set_play_result_002e(b"", session=session)
+            if session.dungeon_clear_phase != 2:
+                return [], "leave_select deferred " + result_note
+            # The final packet is the dedicated result. The player has already
+            # elected to leave, so only synchronize inventory/quest changes.
+            tower_updates = result[:-1]
+            clear_phase = 2
+            settlement = True
+
+        user_id = 1
+        if character is not None:
+            for attr in ("user_id", "id", "character_id"):
+                val = getattr(character, attr, None)
+                if val is not None:
+                    try:
+                        user_id = int(val) & 0xFFFF
+                        break
+                    except Exception:
+                        pass
+        if cid is not None:
+            user_id = int(cid) & 0xFFFF
+
+        # 教程本检测须在 restore 前：回城强制赛丽亚房间，禁止落副本门口。
+        was_tutorial = False
+        run_dungeon = 0
+        tutorial_complete_note = "tutorial_complete=skip"
+        try:
+            _tut = load_chain("helper-tutorial_dungeon.py")
+            was_tutorial = bool(
+                getattr(session, "is_tutorial_dungeon_run", False)
+            ) if session else False
+            if session is not None:
+                run_dungeon = int(
+                    getattr(session, "tutorial_dungeon_id", 0)
+                    or getattr(session, "cur_dungeon_id", 0)
+                    or getattr(session, "selected_dungeon_id", 0)
+                    or 0
+                )
+            if not was_tutorial and run_dungeon > 0:
+                was_tutorial = bool(_tut.is_tutorial_dungeon_id(run_dungeon))
+        except Exception:
+            was_tutorial = False
+
+        snap = self._restore_snap(session, character)
+        # A late first-phase return can arrive after the raid has moved on.
+        # The published dungeon catalog still identifies the departing map.
+        from game.raid.landing import is_raid_waiting_position, resolve_raid_login_spawn
+        waiting_position = is_raid_waiting_position(session, cid)
+        stale_luke_snapshot = (snap["town_id"] != 32
+            or getattr(session, "pre_select_area_id", None) in (None, 0xFF)
+            or getattr(session, "pre_select_pos_x", None) is None
+            or getattr(session, "pre_select_pos_y", None) is None
+            or (snap["pos_x"], snap["pos_y"]) == (0, 0))
+        if (in_run and not was_tutorial and run_dungeon and cid is not None
+                and getattr(session, "selected_character_id", None) == cid
+                and getattr(session, "selected_channel_id", None) == 32
+                and getattr(session, "luke_waiting_position_character_id", None) in (None, cid)
+                and (stale_luke_snapshot or not waiting_position)):
+            from game.raid.local_bindings import local_raid_hooks
+            hooks = local_raid_hooks(self.server)
+            raid = hooks.battle.raid_for_session(session) if hooks is not None else None
+            battle = raid.battle if raid is not None and raid.family == "luke" else None
+            if (battle is not None and (battle.phase == 1
+                    or (battle.phase == 0 and battle.status == "completed"))):
+                from game.raid.bootstrap import runtime_data
+                runtime = runtime_data()
+                luke = next(config for config in runtime.catalog.raids if config.raid_id == 1)
+                if any(dungeon.dungeon_id == run_dungeon for dungeon in luke.phases[0].dungeons):
+                    if stale_luke_snapshot:
+                        gate = resolve_raid_login_spawn(session, runtime.landings)
+                        snap = dict(town_id=gate.town_id, area_id=gate.area_id, pos_x=gate.pos_x,
+                                    pos_y=gate.pos_y, direction=gate.direction, state=gate.area_state)
+                        # A subsequent BACK_2_VILLAGE may reuse this snapshot.
+                        session.pre_select_town_id = gate.town_id
+                        session.pre_select_area_id = gate.area_id
+                        session.pre_select_pos_x = gate.pos_x
+                        session.pre_select_pos_y = gate.pos_y
+                        session.pre_select_direction = gate.direction
+                        session.pre_select_area_state = gate.area_state
+                    # Repair a missing marker only after proving the raid owner.
+                    session.luke_waiting_position_character_id = cid
+                    waiting_position = True
+        if was_tutorial:
+            try:
+                _tut_flow = load_chain("flow-tutorial_first_enter.py")
+                town_hint = snap.get("town_id") or 1
+                if character is not None:
+                    ct = int(getattr(character, "town_id", 0) or 0)
+                    if ct > 0:
+                        town_hint = ct
+                forced = _tut_flow.force_tutorial_return_spawn(
+                    session, town_id=int(town_hint)
+                )
+                snap = {
+                    "town_id": forced["town_id"],
+                    "area_id": forced["area_id"],
+                    "pos_x": forced["pos_x"],
+                    "pos_y": forced["pos_y"],
+                    "direction": forced["direction"],
+                    "state": forced["state"],
+                }
+                tutorial_complete_note = (
+                    "tutorial_return_seria town=%s area=%s pos=(%s,%s)"
+                    % (
+                        snap["town_id"],
+                        snap["area_id"],
+                        snap["pos_x"],
+                        snap["pos_y"],
+                    )
+                )
+            except Exception as spawn_exc:
+                tutorial_complete_note = "tutorial_return_seria_fail:%r" % (spawn_exc,)
+
+        from game.shop import devil_weakness
+        withdrawal = None
+        if in_run and not settlement and not was_tutorial and not waiting_position:
+            try:
+                withdrawal = devil_weakness.prepare_withdrawal(
+                    self.server, session, cid, int(opcode) & 0xFFFF,
+                )
+            except (OSError, sqlite3.Error, ValueError):
+                pass  # Recovery support must never prevent the normal town return.
+
+        # 副本实现A：回城 USER_STATE 用 1；结算态同样保持 1（s4a12 用 0 会藏角色，US 勿照搬）
+        user_state = _env_int("USDOF_GAME_DUNGEON_LEAVE_USER_STATE", 0x01) & 0xFF
+        native_loadout_note = ""
+        if session is not None:
+            try:
+                native_loadout_note = abort_native_loadout_plan(
+                    session,
+                    reason="leave_dungeon",
+                )
+            except OSError as exc:
+                native_loadout_note = (
+                    "native_loadout_abort_ack_write_fail:%s" % type(exc).__name__
+                )
+        self._apply_restore(session, snap, user_state)
+        if session is not None:
+            session.hundred_floor_challenge = None
+            try:
+                session.dungeon_card_layout_sent = False
+            except Exception:
+                pass
+
+        # optional DB persist restored pos
+        activity_town = day_of_dungeon.is_activity_area(snap["town_id"], snap["area_id"])
+        if (_env_bool("USDOF_GAME_DUNGEON_LEAVE_PERSIST", True) and cid is not None
+            and not waiting_position and not activity_town):
+            repo = getattr(self.server, "character_repo", None)
+            if repo is None:
+                try:
+                    repo = self.server._repo()
+                except Exception:
+                    repo = None
+            if repo is not None:
+                try:
+                    if hasattr(repo, "update_position"):
+                        # CharacterRepository.update_position is keyword-only after cid.
+                        persisted = repo.update_position(
+                            int(cid),
+                            town_id=snap["town_id"],
+                            area_id=snap["area_id"],
+                            pos_x=snap["pos_x"],
+                            pos_y=snap["pos_y"],
+                            direction=snap["direction"],
+                            area_state=snap["state"],
+                        )
+                        if persisted and hasattr(repo, "clear_dungeon_login_recovery"):
+                            repo.clear_dungeon_login_recovery(int(cid))
+                except Exception:
+                    pass
+
+        packets: list[bytes] = list(tower_updates)
+        notes: list[str] = []
+        clear_temporary_party = False
+        # The solo/tutorial selector publishes party 1 only to satisfy the
+        # native START_MAP actor lookup. It is not persistent membership.
+        # Retire only the current character's synthetic party and leave owned
+        # raid or ordinary teams alone.
+        if (session is not None
+                and getattr(session, 'dungeon_party_preloaded', False) is True
+                and getattr(session, 'dungeon_solo_party_owner', None) == cid):
+            from game.normal_party import current as current_normal_party
+            from game.raid.local_bindings import local_raid_hooks
+            hooks = local_raid_hooks(self.server)
+            owned = hooks is not None and hooks.battle.raid_for_session(session) is not None
+            clear_temporary_party = not owned and current_normal_party(self.server, session) is None
+            session.dungeon_party_preloaded = False
+            session.dungeon_solo_party_owner = None
+        if native_loadout_note:
+            notes.append(native_loadout_note)
+        if was_tutorial and tutorial_complete_note.startswith("tutorial_return_seria"):
+            notes.append(tutorial_complete_note)
+
+        # Tower drops are session-only.  Do this before the existing 000D list0
+        # rebuild so a normal dungeon exit removes their client-side icons too.
+        try:
+            repo = getattr(self.server, "character_repo", None)
+            if repo is None:
+                repo = self.server._repo()
+            cleanup = _tower_item_cleanup.cleanup_death_tower_items(repo, int(cid or 0))
+            notes.append(cleanup.note())
+        except Exception as cleanup_exc:
+            notes.append("death_tower_temp_items_cleanup=error %r" % (cleanup_exc,))
+
+        if (int(opcode) & 0xFFFF) == 0x002A:
+            # Stage3 sets dungeon_state+0x81E while sending GIVEUP_GAME. Only the
+            # S1/002A response callback clears it; town notifications do not.
+            ack_002a = b"\x01"
+            pkt, used = self._emit(1, 0x002A, ack_002a, "codec")
+            packets.append(pkt)
+            notes.append(
+                "S1/002A mode=%s plain=%d wire=%d success=1"
+                % (used, len(ack_002a), len(pkt))
+            )
+
+        recovery = None
+        if withdrawal is not None:
+            recovery = devil_weakness.recover_on_return(self.server, session, withdrawal)
+            if recovery is None:
+                packets.append(devil_weakness.project_withdrawal(self.server, session, withdrawal))
+                notes.append("S0/0021 ordinary withdrawal weakness applied")
+        self._append_scene_exit(packets, notes, user_id=user_id, snap=snap, user_state=user_state)
+        if clear_temporary_party:
+            # Stage3 still references this party during its dungeon exit. Send
+            # the command ACK and the scene transition before destroying it.
+            clear = load_chain('helper-party_info.py').build_temporary_solo_party_clear()
+            packet, _ = self._emit(0, 0x0009, clear, 'codec')
+            packets.append(packet)
+            notes.append('temporary solo PARTY_INFO cleared after scene exit')
+
+        from game.character.buff_cast_sync import sync as sync_registered_cast_status
+        packets.extend(sync_registered_cast_status(self.server, session, in_dungeon=False))
         leave_kind = "settlement" if settlement else ("in_run" if in_run else "select_or_town")
 
         if (session is not None and cid is not None
@@ -758,8 +861,12 @@ class DungeonLeaveSelectService:
 
         # 副本内/结算回城：补 USERINFO0 + USERINFO1 + 000E list3（防装备槽清空）
         self._append_town_equip_resync(
-            packets, notes, cid=cid, leave_kind=leave_kind
+            packets, notes, cid=cid, leave_kind=leave_kind, session=session,
+            weakness_percent=devil_weakness.session_vitality(session, cid),
         )
+        if recovery is not None:
+            packets.append(recovery)
+            notes.append("S1/0009 automatically recovered on return without gold")
 
         # 教程本离开 → 标记 tutorial_state=2（对照 90qiyuan tutorial_completed=1）
         try:

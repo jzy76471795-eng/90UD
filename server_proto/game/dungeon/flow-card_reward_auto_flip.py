@@ -47,6 +47,8 @@ def arm_card_reward_auto_flip(
     if session is None:
         return "card_auto_flip=inactive reason=no_session"
     session.dungeon_card_auto_flip_fired = False
+    if getattr(session, "hundred_floor_challenge", None):
+        return "card_auto_flip=inactive reason=tower_result"
     if is_shonan_tournament_session(session):
         return "card_auto_flip=inactive reason=shonan_tournament"
     if not _env_bool("USDOF_GAME_DUNGEON_CARD_AUTO_FLIP", True):

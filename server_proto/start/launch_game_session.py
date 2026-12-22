@@ -30,8 +30,10 @@
 from __future__ import annotations
 
 import atexit
+from collections.abc import Mapping
 import contextlib
 import ipaddress
+import json
 import os
 import signal
 import socket
@@ -51,6 +53,7 @@ PACK_DIR = ROOT / "server-pack-win10"
 LOG_DIR = SERVER_DIR / "log"
 CLIENT_DIR = Path(os.environ.get("USDOF_CLIENT_DIR", str(ROOT / "USDOF")))
 NATIVE_LAUNCHER = _START_DIR / "usdof_session_launcher.exe"
+MYSQL_DRIVER_WHEEL = "pymysql-1.1.2-py3-none-any.whl"
 CLIENT_EXE = Path(os.environ.get("USDOF_CLIENT_EXE", str(CLIENT_DIR / "DFO.exe")))
 LOCAL_GM_CONSOLE = ROOT / "USDOF控制台.exe"
 LAUNCH_ARG = (
@@ -156,12 +159,15 @@ _PRESERVED_SESSION_ENV = (
     "USDOF_CN2018_SHOP",
     "USDOF_GAME_WEEKLY_ATTENDANCE_START",
     "USDOF_GAME_ADVENTURE_CN_START",
+    "USDOF_GAME_ADVENTURE_TASK_RULES_START",
     "USDOF_REPO_ROOT",
     "USDOF_SERVER_HOME",
     "USDOF_CLIENT_DIR",
     "USDOF_CLIENT_EXE",
     "USDOF_PVF_PATH",
     "USDOF_SQLITE_DB",
+    "USDOF_MYSQL_CONFIG",
+    "USDOF_RUNTIME_STATE_DIR",
     "USDOF_LOGIN_ADVERTISE_HOST",
     "USDOF_CHANNELINFO_GAME_IP_TEXT",
     "USDOF_GAME_SERVER_IP",
@@ -224,9 +230,15 @@ _PRESERVED_SESSION_ENV = (
     "USDOF_GAME_CHANNELINFO_MODE",
     "USDOF_CHANNELINFO_MAX_CHANNELS",
     "USDOF_CHANNELINFO_FIRST_CHANNEL_ID",
+    "USDOF_CHANNELINFO_PINNED_IDS",
     "USDOF_GAME_CHANNEL_INDEX",
     "USDOF_CHANNELINFO_UNIQUE_PORTS",
     "USDOF_CHANNELINFO_PORT_BASE",
+    "USDOF_IMPERIAL_ARENA_CHANNEL",
+    "USDOF_IMPERIAL_ARENA_LOBBY",
+    "USDOF_IMPERIAL_ARENA_ADMISSION",
+    "USDOF_IMPERIAL_ARENA_DAILY_PLAN",
+    "USDOF_IMPERIAL_ARENA_ROUND_REWARD",
     "USDOF_RESTORE_RAID_WAIT_NOTICE_04CE",
     "USDOF_RESTORE_RAID_EMPTY_LIST_02F2",
     "USDOF_EXPERIMENT_RAID_CREATE_ACK_0299",
@@ -340,7 +352,11 @@ def _setdefault_debug_window_log_dir(env: dict[str, str]) -> None:
 
 
 def _server_tcp_ports() -> tuple[int, ...]:
-    return tuple(sorted(set(SERVER_TCP_PORTS + (int(_session_control_port),))))
+    ports = set(SERVER_TCP_PORTS)
+    if os.environ.get("USDOF_MYSQL_CONFIG"):
+        ports.discard(17602)
+    ports.add(int(_session_control_port))
+    return tuple(sorted(ports))
 
 
 def _apply_internal_control_env(env: dict[str, str]) -> int:
@@ -889,18 +905,27 @@ def _apply_pvf_detection_env(
     env["USDOF_PVF_BRIDGE"] = "1" if detected.bridge_required else "0"
 
 
-def _server_launch_env(base: dict[str, str] | None = None) -> dict[str, str]:
+def _server_launch_env(base: dict[str, str] | None = None, *, mysql_password_env: str | None = None) -> dict[str, str]:
     env = dict(base if base is not None else os.environ)
     preserved = {
         key: env[key]
         for key in _PRESERVED_SESSION_ENV
         if key in env
     }
+    if mysql_password_env is not None:
+        preserved[mysql_password_env] = env[mysql_password_env]
     for key in list(env):
         if key.startswith("USDOF_"):
             env.pop(key, None)
     apply_standard_local_flow_env(env, force=True)
     env.update(preserved)
+    if mysql_password_env is not None:
+        bundled_driver = PACK_DIR / "dependencies" / MYSQL_DRIVER_WHEEL
+        if bundled_driver.is_file():
+            python_path = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = (
+                str(bundled_driver) + os.pathsep + python_path if python_path else str(bundled_driver)
+            )
     _apply_fixed_runtime_features(env)
     # Keep the server-side plan publisher aligned with the default-injected
     # client bridge.  A caller can still preserve an explicit 0 for an A/B run.
@@ -1006,10 +1031,28 @@ def _native_server_process_command(command: list[str]) -> list[str]:
     return native_command
 
 
+def _mysql_server_args(env: Mapping[str, str]) -> tuple[list[str], str | None]:
+    configured = env.get("USDOF_MYSQL_CONFIG")
+    if not configured:
+        return [], None
+    if env.get("USDOF_SQLITE_DB"):
+        raise ValueError("USDOF_MYSQL_CONFIG and USDOF_SQLITE_DB cannot be used together")
+    path = Path(configured)
+    if not path.is_absolute():
+        raise ValueError("USDOF_MYSQL_CONFIG must be an absolute path")
+    with path.open(encoding="utf-8") as source:
+        profile = json.load(source)
+    password_env = profile.get("password_env") if isinstance(profile, dict) else None
+    if not isinstance(password_env, str) or not password_env or not env.get(password_env):
+        raise ValueError("The MySQL password environment variable is missing")
+    return ["--mysql-config", str(path)], password_env
+
+
 def start_server() -> subprocess.Popen:
     global _server_proc, _server_output_log_paths, _session_pvf_detection
     _apply_fixed_runtime_features()
-    env = _server_launch_env()
+    mysql_args, mysql_password_env = _mysql_server_args(os.environ)
+    env = _server_launch_env(mysql_password_env=mysql_password_env)
     control_port = _apply_internal_control_env(env)
     occupied = [port for port in _server_tcp_ports() if _port_open(port)]
     if occupied:
@@ -1056,7 +1099,7 @@ def start_server() -> subprocess.Popen:
         "--game-port",
         "10052",
         "--login-host",
-        "0.0.0.0",
+        "127.0.0.1" if mysql_args else "0.0.0.0",
         "--login-port",
         "17602",
         "--control-port",
@@ -1079,6 +1122,7 @@ def start_server() -> subprocess.Popen:
         "10128,17101,17200",
         "--extra-udp-ports",
         "12311,12312",
+        *mysql_args,
     ]
     lines = [
         f"cmd={' '.join(cmd)}",
@@ -1089,7 +1133,10 @@ def start_server() -> subprocess.Popen:
     ]
     for k in sorted(env):
         if k.startswith("USDOF_"):
-            value = "<redacted>" if k == "USDOF_GM_API_TOKEN" else env[k]
+            sensitive = k == mysql_password_env or any(
+                marker in k for marker in ("TOKEN", "PASSWORD", "SECRET", "PRIVATE_KEY")
+            )
+            value = "<redacted>" if sensitive else env[k]
             lines.append(f"{k}={value}")
     server_command = _native_server_process_command(cmd)
     if server_command != cmd:
@@ -1667,7 +1714,7 @@ def start_client() -> subprocess.Popen:
 
 
 def _uses_external_launcher_login() -> bool:
-    return os.environ.get("USDOF_SESSION_USE_GO_LOGIN") == "1"
+    return bool(os.environ.get("USDOF_MYSQL_CONFIG")) or os.environ.get("USDOF_SESSION_USE_GO_LOGIN") == "1"
 
 
 def main() -> int:

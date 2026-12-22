@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,16 +20,19 @@ import (
 var globalServer *serverUI
 
 type serverUI struct {
-	ports                       *textTableModel
-	output                      *walk.TextEdit
-	address, token, certificate *walk.LineEdit
-	status                      *walk.Label
-	connect, refresh            *walk.PushButton
-	generation                  int
-	force                       *walk.CheckBox
-	hostname                    string
-	operations                  []*walk.PushButton
-	fields                      map[string]**walk.Label
+	ports                                     *textTableModel
+	output                                    *walk.TextEdit
+	address, token, certificate               *walk.LineEdit
+	status                                    *walk.Label
+	connect, refresh                          *walk.PushButton
+	generation                                int
+	force                                     *walk.CheckBox
+	hostname                                  string
+	operations                                []*walk.PushButton
+	lastReceipt                               *walk.PushButton
+	writeMode, operationID, operationEndpoint string
+	rebootAllowed, operationActive            bool
+	fields                                    map[string]**walk.Label
 }
 
 func newServerUI() *serverUI {
@@ -59,10 +63,10 @@ func (s *serverUI) page() decl.TabPage {
 
 		decl.Composite{Layout: decl.HBox{MarginsZero: true, Spacing: 8}, Children: []decl.Widget{
 			decl.PushButton{AssignTo: &s.refresh, Text: "刷新状态", OnClicked: s.refreshStatus},
-			decl.PushButton{AssignTo: &s.operations[0], Text: "启动游戏", OnClicked: func() { s.operate("start") }},
-			decl.PushButton{AssignTo: &s.operations[1], Text: "停止游戏", OnClicked: func() { s.operate("stop") }},
-			decl.PushButton{AssignTo: &s.operations[2], Text: "重启游戏", OnClicked: func() { s.operate("restart") }},
-			decl.PushButton{AssignTo: &s.operations[3], Text: "重启服务器系统", OnClicked: func() { s.operate("reboot") }}, decl.PushButton{AssignTo: &s.operations[4], Text: "取消系统重启", OnClicked: func() { s.operate("cancel_reboot") }}, decl.CheckBox{AssignTo: &s.force, Text: "允许强制停止在线连接"}, decl.HSpacer{}}},
+			decl.PushButton{AssignTo: &s.operations[0], Text: "启动游戏", Enabled: false, OnClicked: func() { s.operate("start") }},
+			decl.PushButton{AssignTo: &s.operations[1], Text: "停止游戏", Enabled: false, OnClicked: func() { s.operate("stop") }},
+			decl.PushButton{AssignTo: &s.operations[2], Text: "重启游戏", Enabled: false, OnClicked: func() { s.operate("restart") }},
+			decl.PushButton{AssignTo: &s.operations[3], Text: "重启服务器系统", Enabled: false, OnClicked: func() { s.operate("reboot") }}, decl.PushButton{AssignTo: &s.operations[4], Text: "取消系统重启", Enabled: false, OnClicked: func() { s.operate("cancel_reboot") }}, decl.CheckBox{AssignTo: &s.force, Text: "允许强制停止在线连接"}, decl.PushButton{AssignTo: &s.lastReceipt, Text: "查上次启停回执", Enabled: false, OnClicked: s.lookupLastOperation}, decl.HSpacer{}}},
 		decl.Composite{Layout: decl.HBox{MarginsZero: true, Spacing: 10}, Children: []decl.Widget{s.panel("管理服务信息", []string{"服务器地址", "操作系统", "管理版本", "运行时长", "进程 / 协程", "Go堆内存"}), s.panel("游戏与数据库", []string{"服务端目录", "游戏连接", "数据库", "数据库状态", "在线账号", "在线角色"})}},
 		decl.GroupBox{Title: "服务器本机端口检测", MinSize: decl.Size{Height: 110}, MaxSize: decl.Size{Height: 140}, Layout: decl.VBox{Margins: decl.Margins{8, 8, 8, 8}}, Children: []decl.Widget{decl.TableView{Model: s.ports, AlternatingRowBG: true, LastColumnStretched: true, NotSortableByHeaderClick: true, Columns: []decl.TableViewColumn{{Title: "用途", Width: 180}, {Title: "协议", Width: 100}, {Title: "端口", Width: 100}, {Title: "本机连通", Width: 180}, {Title: "公网连通", Width: 180}}}}},
 		decl.GroupBox{Title: "连接与操作结果", StretchFactor: 1, MinSize: decl.Size{Height: 100}, Layout: decl.VBox{Margins: decl.Margins{8, 8, 8, 8}}, Children: []decl.Widget{decl.TextEdit{AssignTo: &s.output, ReadOnly: true, VScroll: true, Text: "连接Go管理服务后显示实际状态。连接配置保存在程序旁的“管理配置”目录，可随完整管理工具迁移，不绑定Windows账户。"}}},
@@ -109,6 +113,7 @@ func (s *serverUI) connectManager() {
 	s.generation++
 	generation := s.generation
 	setManager(nil)
+	s.refreshOperationButtons()
 	if globalAccounts != nil {
 		globalAccounts.clearRemoteRows()
 	}
@@ -152,7 +157,12 @@ func (s *serverUI) disconnect() {
 	s.generation++
 	s.connect.SetEnabled(true)
 	setManager(nil)
+	s.refreshOperationButtons()
 	s.token.SetText("")
+	if globalAccounts != nil {
+		globalAccounts.debitAvailable = false
+		globalAccounts.points.refreshDebit()
+	}
 	s.status.SetText("已断开")
 	s.ports.rows = nil
 	s.ports.PublishRowsReset()
@@ -183,7 +193,12 @@ func (s *serverUI) refreshStatus() {
 	})
 }
 func (s *serverUI) renderStatus(status adminapi.Status) {
-	s.hostname = status.Hostname
+	s.hostname, s.writeMode, s.rebootAllowed = status.Hostname, status.WriteMode, status.SystemRebootAllowed
+	if globalAccounts != nil {
+		globalAccounts.debitAvailable = slices.Contains(status.Capabilities, "currency.debit")
+		globalAccounts.points.refreshDebit()
+	}
+	s.refreshOperationButtons()
 	set := func(name, value string) {
 		if target := s.fields[name]; target != nil && *target != nil {
 			(*target).SetText(value)
@@ -204,14 +219,37 @@ func (s *serverUI) renderStatus(status adminapi.Status) {
 	set("Go堆内存", fmt.Sprintf("%.1f MB", float64(status.MemoryBytes)/1048576))
 	set("服务端目录", status.ServerRoot)
 	set("游戏连接", states[status.GameState])
-	set("数据库", status.Database)
+	database := status.Database
+	if status.WriteMode == "mysql" || status.WriteMode == "mysql_rehearsal" {
+		database = "MySQL"
+		if status.Database != "" {
+			database += " · " + status.Database
+		}
+	}
+	set("数据库", database)
 	set("数据库状态", states[status.DatabaseState])
 	set("在线账号", number(status.OnlineAccounts))
 	set("在线角色", number(status.OnlineCharacters))
 	s.ports.rows = nil
 	for _, port := range status.Ports {
-		s.ports.rows = append(s.ports.rows, []string{port.Name, port.Protocol, strconv.Itoa(port.Port), port.Listening, port.Reachable})
+		s.ports.rows = append(s.ports.rows, []string{port.Name, port.Protocol, strconv.Itoa(port.Port), portStateLabel(port.Listening), portStateLabel(port.Reachable)})
 	}
 	s.ports.PublishRowsReset()
 	s.output.SetText(fmt.Sprintf("管理服务认证通过。\r\n核对时间：%s\r\n游戏状态：%s；数据库状态：%s\r\n可用能力：%s\r\n\r\n端口检测仅表示服务器本机连通，公网可达性尚未检测。", status.CheckedAt.In(chinaTime).Format("2006-01-02 15:04:05"), states[status.GameState], states[status.DatabaseState], strings.Join(status.Capabilities, ", ")))
+	if !s.rebootAllowed {
+		s.output.SetText(s.output.Text() + "\r\n当前管理服务未开放整机重启或取消重启。")
+	}
+}
+
+func portStateLabel(mode string) string {
+	switch mode {
+	case "not_checked", "":
+		return "未检测"
+	case "listening":
+		return "监听中"
+	case "unreachable":
+		return "不可达"
+	default:
+		return mode
+	}
 }

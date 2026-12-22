@@ -120,6 +120,9 @@ def migrate_reward_ledger(conn) -> None:
 
 
 def _ensure_schema(conn) -> None:
+    if getattr(conn, "dialect", None) == "mysql":
+        # Both ledgers are installed by the migrator before settlement opens a transaction.
+        return
     conn.execute(
         """CREATE TABLE IF NOT EXISTS weekly_attendance_clears (
            activity_start INTEGER NOT NULL,
@@ -154,6 +157,18 @@ def record_clear(server, session, *, now: float | None = None) -> bool:
         ).fetchone()
         if count >= WEEKLY_CLEARS + MAKEUP_CLEARS * MAKEUP_LIMIT:
             return False
+        if getattr(conn, "dialect", None) == "mysql":
+            # The repository holds the shared write gate for this transaction.
+            duplicate = conn.execute(
+                "SELECT 1 FROM weekly_attendance_clears WHERE activity_start=? AND account_id=? AND run_id=?",
+                (*scope, run_id),
+            ).fetchone()
+            if duplicate is not None:
+                return False
+            return conn.execute(
+                "INSERT INTO weekly_attendance_clears (activity_start, account_id, run_id, week) VALUES (?, ?, ?, ?)",
+                (*scope, run_id, week),
+            ).rowcount == 1
         return conn.execute(
             """INSERT INTO weekly_attendance_clears VALUES (?, ?, ?, ?)
                ON CONFLICT(activity_start, account_id, run_id) DO NOTHING""",

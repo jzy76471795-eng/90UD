@@ -399,6 +399,20 @@ def build_hellparty_waves(
             ^ (int(hell_party_mode) * 0x27D4EB2D)
         ) & 0xFFFFFFFF
         waves = [waves[random.Random(pick_seed).randrange(len(waves))]]
+
+    # Script-only waves have independent drops but do not pay a group reward.
+    reward_waves = [
+        wave for wave in waves
+        if wave["reward_roll_count"] > 0
+        and any(not monster["is_hell_monster_script"] for monster in wave["monsters"])
+    ]
+    if len(reward_waves) == 3:
+        # Keep the first reward and the final clear reward. Monsters in the
+        # middle group still spawn and settle their own independent drops.
+        middle_wave = reward_waves[1]
+        middle_wave["reward_roll_count"] = 0
+        for monster in middle_wave["monsters"]:
+            monster["hell_reward_roll_count"] = 0
     return waves
 
 

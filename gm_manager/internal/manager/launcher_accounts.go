@@ -126,6 +126,20 @@ type launcherRegistrationPolicy struct {
 	MaxPerIP             int64
 }
 
+func (l *launcherService) accountsDatabase() *sql.DB {
+	if l.mysqlAccounts != nil {
+		return l.mysqlAccounts
+	}
+	return l.manager.store.db
+}
+
+func (l *launcherService) accountTransaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	if l.mysqlAccounts != nil {
+		return mySQLWriteTransaction(ctx, l.mysqlAccounts, fn)
+	}
+	return l.manager.store.transaction(ctx, fn)
+}
+
 func (l *launcherService) registrationPolicy(ctx context.Context, q launcherQuerier) (launcherRegistrationPolicy, error) {
 	var result launcherRegistrationPolicy
 	result.MaxPerIP = -1
@@ -199,20 +213,9 @@ func (l *launcherService) policy(ctx context.Context, q launcherQuerier, aid int
 	if !maintenance {
 		return nil
 	}
-	doc, err := getGameConfig(ctx, q, "maintenancePolicy")
+	doc, enabled, err := launcherMaintenanceSettings(ctx, q)
 	if err != nil {
 		return err
-	}
-	if len(doc) == 0 {
-		legacy, e := getGameConfig(ctx, q, "server")
-		if e != nil {
-			return e
-		}
-		doc = map[string]any{"enabled": legacy["maintenance"]}
-	}
-	enabled, ok := doc["enabled"].(bool)
-	if !ok {
-		return fmt.Errorf("invalid maintenance policy")
 	}
 	if !enabled {
 		return nil
@@ -224,6 +227,28 @@ func (l *launcherService) policy(ctx context.Context, q launcherQuerier, aid int
 		}
 	}
 	return fail(503, "MAINTENANCE", "server is in maintenance")
+}
+
+func launcherMaintenanceSettings(ctx context.Context, q launcherQuerier) (map[string]any, bool, error) {
+	doc, err := getGameConfig(ctx, q, "maintenancePolicy")
+	if err != nil {
+		return nil, false, err
+	}
+	if doc == nil {
+		return nil, false, fmt.Errorf("invalid maintenance policy")
+	}
+	if len(doc) == 0 {
+		legacy, e := getGameConfig(ctx, q, "server")
+		if e != nil {
+			return nil, false, e
+		}
+		doc = map[string]any{"enabled": legacy["maintenance"]}
+	}
+	enabled, ok := doc["enabled"].(bool)
+	if !ok {
+		return nil, false, fmt.Errorf("invalid maintenance policy")
+	}
+	return doc, enabled, nil
 }
 
 func (l *launcherService) register(ctx context.Context, r *http.Request, ip string) (any, error) {
@@ -282,7 +307,7 @@ func (l *launcherService) register(ctx context.Context, r *http.Request, ip stri
 	if err != nil {
 		return nil, err
 	}
-	err = l.manager.store.transaction(ctx, func(tx *sql.Tx) error {
+	err = l.accountTransaction(ctx, func(tx *sql.Tx) error {
 		policy, e := l.registrationPolicy(ctx, tx)
 		if e != nil {
 			return e
@@ -385,7 +410,7 @@ func (l *launcherService) recoverSecurity(ctx context.Context, r *http.Request, 
 	var aid int
 	var storedQuestion, answerHash string
 	var locked float64
-	err = l.manager.store.db.QueryRowContext(ctx, "SELECT s.account_id,s.question_id,s.answer_hash,s.locked_until FROM launcher_security_questions s JOIN accounts a ON a.account_id=s.account_id WHERE a.m_id=?", account).Scan(&aid, &storedQuestion, &answerHash, &locked)
+	err = l.accountsDatabase().QueryRowContext(ctx, "SELECT s.account_id,s.question_id,s.answer_hash,s.locked_until FROM launcher_security_questions s JOIN accounts a ON a.account_id=s.account_id WHERE a.m_id=?", account).Scan(&aid, &storedQuestion, &answerHash, &locked)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
@@ -397,7 +422,7 @@ func (l *launcherService) recoverSecurity(ctx context.Context, r *http.Request, 
 	rejected := fail(403, "SECURITY_INVALID", "security recovery rejected")
 	if !valid {
 		if aid > 0 {
-			err = l.manager.store.transaction(ctx, func(tx *sql.Tx) error {
+			err = l.accountTransaction(ctx, func(tx *sql.Tx) error {
 				var failures int
 				var current float64
 				e := tx.QueryRowContext(ctx, "SELECT failed_attempts,locked_until FROM launcher_security_questions WHERE account_id=?", aid).Scan(&failures, &current)
@@ -432,7 +457,7 @@ func (l *launcherService) recoverSecurity(ctx context.Context, r *http.Request, 
 	if err != nil {
 		return nil, err
 	}
-	err = l.manager.store.transaction(ctx, func(tx *sql.Tx) error {
+	err = l.accountTransaction(ctx, func(tx *sql.Tx) error {
 		var current, q string
 		var until float64
 		if e := tx.QueryRowContext(ctx, "SELECT answer_hash,question_id,locked_until FROM launcher_security_questions WHERE account_id=?", aid).Scan(&current, &q, &until); e != nil {
@@ -444,7 +469,7 @@ func (l *launcherService) recoverSecurity(ctx context.Context, r *http.Request, 
 		if _, e := tx.ExecContext(ctx, "UPDATE accounts SET password_hash=? WHERE account_id=?", encoded, aid); e != nil {
 			return e
 		}
-		if _, e := tx.ExecContext(ctx, "INSERT INTO launcher_account_recovery(account_id,code_hash,updated_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET code_hash=excluded.code_hash,updated_at=excluded.updated_at", aid, recoveryHash, gameStamp()); e != nil {
+		if e := l.rotateRecoveryCode(ctx, tx, aid, recoveryHash); e != nil {
 			return e
 		}
 		_, e := tx.ExecContext(ctx, "UPDATE launcher_security_questions SET failed_attempts=0,locked_until=0,updated_at=? WHERE account_id=?", gameStamp(), aid)
@@ -457,6 +482,24 @@ func (l *launcherService) recoverSecurity(ctx context.Context, r *http.Request, 
 	// authentication. A lost control reply cannot leave the old credential valid.
 	_ = l.engine(ctx, "revoke_account", map[string]any{"account_id": aid}, nil)
 	return map[string]any{"account": account, "recovery_code": recovery}, nil
+}
+
+func (l *launcherService) rotateRecoveryCode(ctx context.Context, tx *sql.Tx, aid int, hash string) error {
+	if l.mysqlAccounts == nil {
+		_, err := tx.ExecContext(ctx, "INSERT INTO launcher_account_recovery(account_id,code_hash,updated_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET code_hash=excluded.code_hash,updated_at=excluded.updated_at", aid, hash, gameStamp())
+		return err
+	}
+	// Only update by account ID. A collision on the separate code_hash unique
+	// key must fail and roll back without changing another account's code.
+	var existing int
+	err := tx.QueryRowContext(ctx, "SELECT account_id FROM launcher_account_recovery WHERE account_id=? FOR UPDATE", aid).Scan(&existing)
+	switch err {
+	case nil:
+		_, err = tx.ExecContext(ctx, "UPDATE launcher_account_recovery SET code_hash=?,updated_at=? WHERE account_id=?", hash, gameStamp(), aid)
+	case sql.ErrNoRows:
+		_, err = tx.ExecContext(ctx, "INSERT INTO launcher_account_recovery(account_id,code_hash,updated_at) VALUES(?,?,?)", aid, hash, gameStamp())
+	}
+	return err
 }
 
 func (l *launcherService) createSession(ctx context.Context, r *http.Request, ip string) (any, error) {
@@ -486,9 +529,10 @@ func (l *launcherService) createSession(ctx context.Context, r *http.Request, ip
 		return nil, err
 	}
 	defer l.release()
+	db := l.accountsDatabase()
 	var aid int
 	var encoded string
-	err = l.manager.store.db.QueryRowContext(ctx, "SELECT account_id,password_hash FROM accounts WHERE m_id=?", account).Scan(&aid, &encoded)
+	err = db.QueryRowContext(ctx, "SELECT account_id,password_hash FROM accounts WHERE m_id=?", account).Scan(&aid, &encoded)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
@@ -503,10 +547,10 @@ func (l *launcherService) createSession(ctx context.Context, r *http.Request, ip
 	if encoded == "" {
 		return nil, fail(403, "PASSWORD_NOT_SET", "account password is not set")
 	}
-	if err = l.policy(ctx, l.manager.store.db, aid, ip, device, true); err != nil {
+	if err = l.policy(ctx, db, aid, ip, device, true); err != nil {
 		return nil, err
 	}
-	update, err := getGameConfig(ctx, l.manager.store.db, "update")
+	update, err := getGameConfig(ctx, db, "update")
 	if err != nil {
 		return nil, err
 	}

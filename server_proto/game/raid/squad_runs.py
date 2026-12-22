@@ -106,6 +106,10 @@ class _ExpiredReturns:
     def __init__(self, runs):
         self.runs, self.pending = runs, {}
 
+    def _event(self, outcome):
+        from .local_bindings import _raid_event
+        _raid_event(getattr(self.runs, 'service', None), 'event=forced_return result=' + outcome)
+
     def _valid(self, plan, session):
         runs, member = self.runs, plan.member
         return (member.session is session and runs.server.account_id == member.account_id
@@ -150,6 +154,7 @@ class _ExpiredReturns:
                 return
             if not self._valid(plan, session):
                 self.pending.pop(id(session), None)
+                self._event('stale_plan')
                 return
             if (plan.sent >= len(plan.packets) or plan.packets[plan.sent] is not packet
                     or getattr(session, 'in_dungeon_run', False)
@@ -161,6 +166,7 @@ class _ExpiredReturns:
             self.pending.pop(id(session), None)
             # Metadata only: retain raid membership, admission and all survivors.
             runs.detach(session)
+            self._event('squad_frames_written')
 
     def pump(self, session, client):
         runs = self.runs
@@ -170,6 +176,7 @@ class _ExpiredReturns:
                 return
             if not self._valid(plan, session) or plan.member.selection[0].client is not client:
                 self.pending.pop(id(session), None)
+                self._event('stale_plan_or_socket')
                 return
             packets = plan.packets[plan.sent:]
         sender = runs._sender(plan.member, client)
@@ -181,7 +188,7 @@ class _CompletedReturns:
     """Squad returns committed only by exact ordered recipient TCP receipts."""
     def __init__(self, runs):
         self.runs = runs
-        self.pending, self.jobs = {}, {}
+        self.pending, self.jobs, self.waiting = {}, {}, {}
 
     def _valid(self, plan, *, completed=False):
         runs, member = self.runs, plan.member
@@ -197,6 +204,7 @@ class _CompletedReturns:
         with self.runs._metadata():
             self.pending.pop(id(session), None)
             self.jobs.pop(id(session), None)
+            self.waiting.pop(id(session), None)
 
     def _handler(self, opcode):
         server = self.runs.server
@@ -229,16 +237,29 @@ class _CompletedReturns:
                 return None  # Individual/menu/settlement return retains its own path.
             if runs.server.account_id != member.account_id:
                 raise RaidError('completed raid return requires its owning account thread')
+            waiting = self.waiting.get(id(session))
+            if waiting is not None:
+                if self._valid(waiting, completed=True):
+                    return [], 'completed raid squad return already queued'
+                self.waiting.pop(id(session), None)
             members = runs._members(run)
             plans = tuple(_CompletedReturn(run, peer, run.generations.get(peer.selection[0]),
                 0x84 if board_return and peer is not member else opcode,
                 b'' if board_return and peer is not member else bytes((state, option)) if opcode == 0x48 else b'',
                 pump_owned=peer is not member, board_return=board_return) for peer in members)
-            if not all(self._valid(plan, completed=True) for plan in plans):
-                raise RaidError('completed raid squad return awaits every actual member result')
+            if not all(self._valid(plan) for plan in plans):
+                raise RaidError('completed raid squad return lost its actual member or generation')
             plan = next(plan for plan in plans if plan.member is member)
             plan.body = raw
             plan.followers = tuple(peer for peer in plans if peer is not plan)
+            if not all(self._valid(peer, completed=True) for peer in plans):
+                if not board_return and all(getattr(peer.member.session, 'in_dungeon_run', False)
+                                           for peer in plans):
+                    # The host has committed in the native result UI. Hold
+                    # its exact request until the actual recipients settle.
+                    self.waiting[id(session)] = plan
+                    return [], 'completed raid squad return queued until every actual member result'
+                raise RaidError('completed raid squad return awaits every actual member result')
             self.pending[id(session)] = plan
         try:
             if board_return:
@@ -307,6 +328,34 @@ class _CompletedReturns:
     def pump(self, session, client):
         runs = self.runs
         with runs._metadata():
+            waiting = self.waiting.get(id(session))
+            if waiting is not None:
+                member = waiting.member
+                if (member.selection[0].client is not client
+                        or runs.server.account_id != member.account_id):
+                    return
+                if not self._valid(waiting, completed=True):
+                    self.waiting.pop(id(session), None)
+                    return
+                members = runs._members(waiting.run)
+                retained = (p for p in (waiting, *waiting.followers) if p.member in members)
+                if any(not self._valid(p) or not getattr(p.member.session, 'in_dungeon_run', False)
+                       for p in retained):
+                    self.waiting.pop(id(session), None)
+                    return
+                if any(int(getattr(peer.session, 'dungeon_clear_phase', 0) or 0) < 2 for peer in members):
+                    return
+                self.waiting.pop(id(session), None)
+        if waiting is not None:
+            # Reuse the route's ordinary rejection handling if membership
+            # changes after the metadata lock has been released.
+            response = route(runs.original, waiting.opcode, waiting.body, session)
+            if response is not None:
+                sender = runs._sender(waiting.member, client)
+                for packet in response[0]:
+                    sender.sendall(packet)
+            return
+        with runs._metadata():
             plan = self.jobs.get(id(session))
             if plan is None:
                 return
@@ -364,6 +413,14 @@ class RaidSquadRuns(NormalPartyRuns):
             raise RaidError('raid squad return receipt observer already installed')
         self.service.native_lobby._squad_returns = self.completed_returns
         self.profile_builder = lambda _server, member: build_profiles(self.original, member)
+
+    def _member_life(self, run, cycle, member, *, reconstruct=False):
+        revision, alive = getattr(member.session, 'dungeon_life_event', (0, 1))
+        if reconstruct:
+            dead = (getattr(member.session, 'dungeon_death_pending', False)
+                    and getattr(member.session, 'dungeon_death_actor_id', None) == (member.character_id & 0xffff))
+            alive = 0 if dead else None
+        return revision, alive
 
     def _valid(self, run):
         directory = getattr(self.service, 'ordinary_party', None)
@@ -507,7 +564,8 @@ class RaidSquadRuns(NormalPartyRuns):
 
     def forget(self, session):
         self._entry_replays.pop(id(session), None)
-        self.expired_returns.pending.pop(id(session), None)
+        if self.expired_returns.pending.pop(id(session), None) is not None:
+            self.expired_returns._event('session_forgotten')
         self.completed_returns.forget(session)
         return super().forget(session)
 

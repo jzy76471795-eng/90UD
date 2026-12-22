@@ -16,7 +16,9 @@ type registrationUI struct {
 	rewards                         *rewardEditor
 	codes                           *textTableModel
 	codeTable                       *walk.TableView
-	copyStatus                      *walk.Label
+	copyStatus, codesCount          *walk.Label
+	previousCodes, nextCodes        *walk.PushButton
+	codesPage                       int
 	generatedCodes                  []string
 	codesRevision                   uint64
 	output                          *walk.TextEdit
@@ -61,6 +63,12 @@ func registrationPage() decl.TabPage {
 								decl.PushButton{Text: "复制本批激活码", OnClicked: func() { copyCodes(r.generatedCodes, r.copyStatus) }},
 								decl.Label{AssignTo: &r.copyStatus}, decl.HSpacer{},
 							}},
+							decl.Composite{Layout: decl.HBox{MarginsZero: true, Spacing: 8}, Children: []decl.Widget{
+								decl.Label{AssignTo: &r.codesCount},
+								decl.PushButton{AssignTo: &r.previousCodes, Enabled: false, Text: "上一页", OnClicked: func() { r.loadCodes(r.codesPage - 1) }},
+								decl.PushButton{AssignTo: &r.nextCodes, Enabled: false, Text: "下一页", OnClicked: func() { r.loadCodes(r.codesPage + 1) }},
+								decl.HSpacer{},
+							}},
 							decl.TableView{
 								AssignTo: &r.codeTable, Model: r.codes, MinSize: decl.Size{Height: 70}, MaxSize: decl.Size{Height: 85}, LastColumnStretched: true, NotSortableByHeaderClick: true,
 								OnMouseDown: func(x, y int, button walk.MouseButton) { selectCodeOnRightClick(r.codeTable, x, y, button) },
@@ -98,10 +106,8 @@ func (r *registrationUI) deleteSelectedCode() {
 	}
 	code := r.codes.rows[index][1]
 	deleteManagedCode("注册管理", "registration", code, r.copyStatus, func() {
-		r.codesRevision++
 		r.generatedCodes = withoutCode(r.generatedCodes, code)
-		r.codeTable.SetCurrentIndex(-1)
-		r.codes.removeCode(code)
+		r.loadCodes(r.codesPage)
 	})
 }
 

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from time import time
 from typing import Any, Sequence
 
+from game.character.clone_appearance import clear_disassembled_appearance
 from game.character.item_metadata import ItemMetadata
 
 
@@ -99,11 +101,9 @@ def apply_avatar_recast(
         normalized_by_id[item_id] = spec
 
     try:
-        repo._ensure_schema()
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
-                "SELECT 1 FROM characters "
+                "SELECT account_id FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
             ).fetchone()
@@ -215,6 +215,9 @@ def apply_avatar_recast(
             )
             if int(deleted.rowcount or 0) != 1:
                 raise _AvatarRecastReject("target_item_changed")
+            appearance_changed = clear_disassembled_appearance(
+                conn, cid, target_item_id, int(time()),
+            )
 
             reward_rows: list[dict[str, Any]] = []
             for plan in plans:
@@ -263,12 +266,16 @@ def apply_avatar_recast(
                     }
                 )
 
+            from game.quest.adventure_season1 import record_avatar_action
+
+            record_avatar_action(conn, int(owner[0]), "avatar_disassemble", int(target[0]))
             changed_main_slots = [int(row["slot_index"]) for row in reward_rows]
             detail = {
                 "reward_rows": reward_rows,
                 "reward_roll_count": len(reward_specs),
                 "changed_main_slots": changed_main_slots,
                 "changed_avatar_slots": [slot],
+                "appearance_changed": appearance_changed,
             }
             return True, (
                 "avatar_recast_ok target=%d slot=%d rolls=%d rewards=%s"

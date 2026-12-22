@@ -72,6 +72,8 @@ class DarkKnightComboSkill01FDService:
 
         try:
             repo = self.server._repo()
+            if parsed.page_index == 1 and not repo.skill_page_state(cid)[0]:
+                return [], base + "; reject=skill_style_locked"
             changed = repo.upsert_dark_knight_combo_skill_page(
                 cid,
                 page_index=parsed.page_index,

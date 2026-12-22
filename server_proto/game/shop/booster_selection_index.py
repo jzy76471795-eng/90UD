@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 SELECTION_BOOSTER_TYPE_PREFIX = "[booster selection]"
+BEAST_HERO_SKIN_BOX = 490701736
+RETIRED_BEAST_HERO_SKINS = frozenset((112580133, 415580009, 415580010))
+ARENA_BEAD_EXCHANGE_CANS = frozenset((*range(10304576, 10304580), *range(10304833, 10304839)))
 SELECTION_REWARD_TAGS: frozenset[str] = frozenset(
     {
         "avatar",
+        "creature",
         "equipment",
         "stackable",
         "etc",
@@ -45,6 +49,7 @@ class BoosterSelectionCategory:
     category_a: int
     category_b: int
     rewards: tuple[BoosterSelectionReward, ...]
+    required_item_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +60,18 @@ class BoosterSelectionDefinition:
     selection_count: int
     categories: dict[tuple[int, int], BoosterSelectionCategory]
     source_path: str = ""
+    exchange_material: tuple[int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_item_id != BEAST_HERO_SKIN_BOX:
+            return
+        # Apply the same retirement when restoring a shop index built from the old PVF.
+        categories = {}
+        for key, category in self.categories.items():
+            rewards = tuple(reward for reward in category.rewards if reward.item_id not in RETIRED_BEAST_HERO_SKINS)
+            if rewards:
+                categories[key] = replace(category, rewards=rewards) if rewards != category.rewards else category
+        object.__setattr__(self, "categories", categories)
 
     def resolve_category(
         self,
@@ -136,6 +153,9 @@ def _parse_category_dimensions(source_item_id: int, text: str) -> tuple[int, ...
             % (source_item_id, values)
         )
     dimensions = tuple(int(value) for value in values[1:])
+    if dimensions == (0,):
+        # CN category count 1 / size 0 denotes the ungrouped (0, 0) picker.
+        return ()
     if any(value <= 0 or value > 0x100 for value in dimensions):
         raise ValueError(
             "invalid category dimension item=%d values=%r"
@@ -214,6 +234,7 @@ def _parse_categories(
         index += 1
         header_lines: list[str] = []
         child_sections: list[tuple[str, list[str]]] = []
+        required_ids = ()
         while index < len(raw_lines):
             line = raw_lines[index]
             low = line.lower()
@@ -231,6 +252,17 @@ def _parse_categories(
                     % (source_item_id, tag.group(2))
                 )
             child_name = " ".join(tag.group(2).strip().split())
+            if child_name == "default select" and source_item_id == 490702367:
+                # This is an inline count/ID list, followed by the normal reward sections.
+                index += 1
+                first = index
+                while index < len(raw_lines) and not raw_lines[index].startswith("["):
+                    index += 1
+                defaults = _int_tokens(raw_lines[first:index], context="summer default selection")
+                if required_ids or defaults != [1, 490702327]:
+                    raise ValueError("Unexpected summer package mandatory selection")
+                required_ids = tuple(defaults[1:])
+                continue
             close_tag = "[/%s]" % child_name
             child_lines: list[str] = []
             index += 1
@@ -266,6 +298,9 @@ def _parse_categories(
             )
         rewards: list[BoosterSelectionReward] = []
         for child_name, child_lines in child_sections:
+            if source_item_id == 490701766 and child_name == "etc" and not any(child_lines):
+                # Empty cells in the original 4 x 7 category grid have no selectable item.
+                continue
             rewards.extend(
                 _parse_reward_section(
                     source_item_id,
@@ -274,10 +309,15 @@ def _parse_categories(
                     child_lines,
                 )
             )
+        if source_item_id == 490702367 and (
+            not required_ids or not set(required_ids).issubset({row.item_id for row in rewards})
+        ):
+            raise ValueError("Missing summer package mandatory selection")
         categories[key] = BoosterSelectionCategory(
             category_a=key[0],
             category_b=key[1],
             rewards=tuple(rewards),
+            required_item_ids=required_ids,
         )
         index += 1
     if not categories:
@@ -308,7 +348,9 @@ def parse_booster_selection_text(
             % (item_id, stackable_type)
         )
 
-    dimensions = _parse_category_dimensions(item_id, text)
+    arena_exchange = item_id in ARENA_BEAD_EXCHANGE_CANS
+    has_dimensions = any(line.strip().lower() == "[booster category num]" for line in text.splitlines())
+    dimensions = () if arena_exchange and not has_dimensions else _parse_category_dimensions(item_id, text)
     selection_values = _simple_section_values(text, "booster selection num")
     if len(selection_values) != 1:
         raise ValueError(
@@ -322,6 +364,15 @@ def parse_booster_selection_text(
             % (item_id, selection_count)
         )
     categories = _parse_categories(item_id, text)
+    exchange_material = None
+    if arena_exchange:
+        material = _simple_section_values(text, "need material")
+        if (len(material) != 2 or material[1] != 1 or selection_count != 1
+                or set(categories) != {(0, 0)} or material[0] not in (
+                    reward.item_id for reward in categories[(0, 0)].rewards
+                )):
+            raise ValueError("invalid arena bead exchange definition item=%d" % item_id)
+        exchange_material = (material[0], material[1])
 
     for key in categories:
         category_a, category_b = key
@@ -347,6 +398,7 @@ def parse_booster_selection_text(
         selection_count=selection_count,
         categories=categories,
         source_path=str(source_path or ""),
+        exchange_material=exchange_material,
     )
 
 

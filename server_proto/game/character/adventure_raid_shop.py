@@ -133,8 +133,16 @@ def _fate_state(repo, character, week):
     from game.raid.ledger import FATE_WEEKLY_LIMIT
 
     with repo.open() as conn:
-        exists = {name for (name,) in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('raid_fate_weekly','shop_purchase_counts')")}
+        if getattr(conn, "dialect", None) == "mysql":
+            tables = conn.execute(
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                "AND TABLE_TYPE='BASE TABLE' AND TABLE_NAME IN ('raid_fate_weekly','shop_purchase_counts')"
+            )
+        else:
+            tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('raid_fate_weekly','shop_purchase_counts')"
+            )
+        exists = {name for (name,) in tables}
         earned = conn.execute(
             "SELECT weekly.quantity FROM characters AS c JOIN raid_fate_weekly AS weekly ON weekly.account_id=c.account_id "
             "WHERE c.character_id=? AND c.delete_flag=0 AND weekly.week_start=?", (character,week)
@@ -189,6 +197,7 @@ def buy(repo, account, character, key, quantity, request_id, now, *, channel=0):
     if not metadata or any(_metadata(material, material=True) is None for material, _ in offer.materials):
         raise ShopRejected("raid_shop_item_unavailable")
     with repo.inventory_transaction_scope() as conn:
+        mysql = getattr(conn, "dialect", None) == "mysql"
         owner = conn.execute(
             "SELECT 1 FROM characters WHERE character_id=? AND account_id=? AND delete_flag=0",
             (character, account),
@@ -205,7 +214,8 @@ def buy(repo, account, character, key, quantity, request_id, now, *, channel=0):
             return False
         trophy_box = offer.item == FATE_INVITATION_BOX
         if trophy_box:
-            conn.execute(PURCHASE_SCHEMA)
+            if not mysql:
+                conn.execute(PURCHASE_SCHEMA)
             week = _week_key(now)
             bought = _fate_box_count(conn, character, week)
             if bought >= FATE_CHARACTER_LIMIT:
@@ -237,12 +247,15 @@ def buy(repo, account, character, key, quantity, request_id, now, *, channel=0):
                     raise ShopRejected(exc.reason) from None
             quota.commit()
         if trophy_box:
-            conn.execute(
-                "INSERT INTO shop_purchase_counts VALUES('character',?,?,'weekly',?,?) "
-                "ON CONFLICT(scope,owner_id,item_id,period_kind,period_key) "
-                "DO UPDATE SET purchase_count=excluded.purchase_count",
-                (character,FATE_INVITATION_BOX,"raid-fate:"+week,bought+1),
-            )
+            insert = ("INSERT INTO shop_purchase_counts(scope,owner_id,item_id,period_kind,period_key,purchase_count) "
+                      "VALUES('character',?,?,'weekly',?,?)")
+            count = bought + 1
+            parameters = (character, FATE_INVITATION_BOX, "raid-fate:" + week, count)
+            if mysql:
+                conn.execute(insert + " ON DUPLICATE KEY UPDATE purchase_count=?", (*parameters, count))
+            else:
+                conn.execute(insert + " ON CONFLICT(scope,owner_id,item_id,period_kind,period_key) "
+                             "DO UPDATE SET purchase_count=excluded.purchase_count", parameters)
         if any(material == FATE for material, _ in offer.materials):
             record_game_actions(conn, account, "raid_fate_spent", (f"raid-shop:{request_id}",), now=now)
         conn.execute(

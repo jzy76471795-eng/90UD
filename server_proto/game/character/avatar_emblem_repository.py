@@ -1,7 +1,6 @@
 """Repository transaction for emblem changes on worn avatar entries."""
 from __future__ import annotations
 
-import sqlite3
 from typing import Any, Sequence
 
 from game.chain_loader import load_chain
@@ -63,10 +62,8 @@ def apply_equipped_avatar_emblems(
             material_count_by_slot.get(material_slot, 0) + 1
         )
 
-    repo._ensure_schema()
     try:
-        with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with repo.inventory_transaction_scope() as conn:
             owner = conn.execute(
                 "SELECT 1 FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0",
@@ -165,7 +162,7 @@ def apply_equipped_avatar_emblems(
         detail = dict(empty)
         detail.update(exc.detail)
         return False, exc.reason, detail
-    except sqlite3.Error as exc:
+    except Exception as exc:
         return False, "equipped_avatar_emblem_transaction_error:%s:%s" % (
             type(exc).__name__,
             exc,

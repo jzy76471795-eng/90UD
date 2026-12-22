@@ -26,10 +26,11 @@ S->C ACK（90qiyuan BuildBuySkillSuccess / S4A12 BuySkillAckBuilder）:
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 from game.chain_loader import load_chain
-from game.shop.premium_contract_index import get_active_premium_effects
+from game.shop.premium_contract_index import PREMIUM_TYPE_CONQUEROR, get_active_premium_effects
 from game.character.payloads import build_skillinfo_from_pvf
 from game.quest.quest_session import resolve_selected_character_detail
 
@@ -138,11 +139,15 @@ class BuySkill001DService:
 
         entries = list(parsed["entries"])
         tree = int(parsed["skill_tree"])
+        if tree and not repo.skill_page_state(int(cid))[0]:
+            packet = self.server._codec_response(1, 0x001D, build_buy_skill_ack_fail(1))
+            return [packet], base + "; reject=skill_style_locked"
 
         # 01EC 后短窗：挡客户端批量重买旧方案（live entries_in=14 all buy）
         if (
             _env_bool("USDOF_GAME_SKILL_INIT_BUY_GUARD", True)
-            and skill_init_buy_guard_active(session, character_id=int(cid))
+            and skill_init_buy_guard_active(session, character_id=int(cid),
+                                            page=tree)
             and should_suppress_post_init_rebuy(entries)
         ):
             remain_sp = 0
@@ -154,10 +159,10 @@ class BuySkill001DService:
                 except Exception:
                     pass
             try:
-                ledger = repo.get_character_skill_points(int(cid)) or {}
+                ledger = repo.get_character_skill_points(int(cid), page=tree) or {}
                 if ledger:
-                    remain_sp = int(ledger.get("remaining_sp") or remain_sp)
-                    remain_tp = int(ledger.get("remaining_tp") or remain_tp)
+                    remain_sp = int(ledger.get("remaining_sp", remain_sp))
+                    remain_tp = int(ledger.get("remaining_tp", remain_tp))
             except Exception:
                 pass
 
@@ -178,7 +183,9 @@ class BuySkill001DService:
                 skills, snote = resolve_skills_for_character(
                     repo, int(cid), int(job), seed_if_empty=False
                 )
-                sk_body = build_skillinfo_from_pvf(
+                from game.character.pvp_skill_profile import build_profile_skillinfo
+                sk_body = build_profile_skillinfo(
+                    repo, cid, job, level,
                     list(skills),
                     page0_sp=int(remain_sp) & 0xFFFF,
                     page1_sp=int(remain_sp) & 0xFFFF,
@@ -219,18 +226,34 @@ class BuySkill001DService:
             session=session,
         )
         level_gate_bonus = max(0, int(premium_effects.skill_level_reduction))
+        expired_refund = None
+        if level_gate_bonus == 0 and getattr(repo, "is_pvp_skill_profile", False) is not True:
+            with repo.open() as conn:
+                previous = conn.execute(
+                    'SELECT 1 FROM account_premiums WHERE account_id=? AND premium_type=? AND end_time<=?',
+                    (account_id, PREMIUM_TYPE_CONQUEROR, int(time.time())),
+                ).fetchone()
+            if previous:
+                expired_refund = _buy.settle_expired_over_skill(
+                    repo, character_id=int(cid), job=int(job), level=int(level),
+                    grow_type=int(grow), skill_tree=tree,
+                )
 
-        result = execute_buy_skill(
-            repo,
-            character_id=int(cid),
-            job=int(job),
-            level=int(level),
-            grow_type=int(grow),
-            skill_tree=tree,
-            entries=entries,
-            final_mode=int(parsed.get("final_mode") or 0),
-            level_gate_bonus=level_gate_bonus,
-        )
+        try:
+            result = execute_buy_skill(
+                repo,
+                character_id=int(cid),
+                job=int(job),
+                level=int(level),
+                grow_type=int(grow),
+                skill_tree=tree,
+                entries=entries,
+                final_mode=int(parsed.get("final_mode") or 0),
+                level_gate_bonus=level_gate_bonus,
+            )
+        except Exception as exc:
+            packet = self.server._codec_response(1, 0x001D, build_buy_skill_ack_fail(1))
+            return [packet], "%s; persist_fail=%s" % (base, type(exc).__name__)
 
         if result.success:
             ack = build_buy_skill_ack_ok(
@@ -247,12 +270,24 @@ class BuySkill001DService:
 
         if session is not None and result.success:
             try:
+                session.ordinary_skill_point_snapshot = None
                 session.skill_remain_sp = int(result.remain_sp)
                 session.skill_remain_tp = int(result.remain_tp)
             except Exception:
                 pass
 
-        return [packet], (
+        packets = [packet]
+        if expired_refund is not None:
+            from game.character.pvp_skill_profile import build_profile_skillinfo
+            ledger = result if result.success else expired_refund
+            skills, _ = resolve_skills_for_character(repo, int(cid), int(job), seed_if_empty=False)
+            full = build_profile_skillinfo(
+                repo, int(cid), int(job), int(level), list(skills), reload_first=True,
+                page0_sp=ledger.remain_sp, page1_sp=ledger.remain_sp,
+                page0_tp=ledger.remain_tp, page1_tp=ledger.remain_tp,
+            )
+            packets.append(self.server._codec_response(0, 0x0013, full))
+        return packets, (
             "%s; tree=%s entries_in=%s success=%s err=%s remain_sp=%s remain_tp=%s "
             "skill_level_reduction=%s note=%s ack_len=%s wire=%s"
             % (

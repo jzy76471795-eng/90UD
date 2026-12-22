@@ -9,6 +9,8 @@ from contextlib import nullcontext
 import struct
 from typing import Any
 
+from game.normal_party_run import record_member_life
+
 from game.chain_loader import load_chain
 
 _payloads = load_chain("helper-dungeon_payloads.py")
@@ -200,21 +202,29 @@ class UseReviveCoin0029Service:
             # The wallet is a virtual Main slot.  Like the verified dungeon cube
             # update, its 000E refresh must be followed by the zero-entry action
             # completion or the next shortcut consumable remains locally gated.
-            completion_body = struct.pack("<H", 0)
+            completion_body = _payloads.build_quiet_inventory_completion_0012()
             completion_packet = self.server._codec_response(0, 0x0012, completion_body)
             mirror_note = _mirror_mission.note_another_arad_revive_used(session)
         session.dungeon_death_pending = False
         session.dungeon_death_actor_id = 0
+        revision, _ = getattr(session, "dungeon_life_event", (0, 1))
+        session.dungeon_life_event = (revision + 1, 1)
+        record_member_life(self.server, session, alive=1)
+        from game.character.collectbox_buff_panel import refresh_dungeon_skills
+        from game.character.buff_cast_sync import sync as sync_registered_cast_status
+        refresh = refresh_dungeon_skills(self.server, session, character_id)
+        refresh.extend(sync_registered_cast_status(self.server, session, in_dungeon=True, new_room=True))
         return [
             revive_ack_packet,
             revive_packet,
             wallet_packet,
             completion_packet,
+            *refresh,
         ], (
             "C1/0029 USE_REVIVE_COIN actor=%d wallet=%s remaining=%d "
             "reply=[S1/0029 result=1 value_u16=%d mode=0 len=%d,"
             "S0/0020 state=1 len=%d,"
-            "S0/000E slot=1 item=1 len=%d,S0/0012 entry_count=0 len=%d] "
+            "S0/000E slot=1 item=1 len=%d,S0/0012 entry_count=0 quiet len=%d] "
             "ida=c1_writer_sub_2BF0580_u16_actor;"
             "s1_reader_sub_15F7CD0_u16_value_u8_mode;%s"
             % (

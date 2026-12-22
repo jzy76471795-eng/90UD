@@ -5,6 +5,8 @@ import time
 from collections.abc import Sequence
 from typing import Protocol
 
+from channel import CAIN_CHANNEL_SCRIPT_SERVER_KEY
+from game.character.random_title_enchant import apply_random_title_to_entry108
 from game.character.adventure_group import project_adventure_group_effect_level
 from game.character.customability_state import apply_customability_state_to_entry108
 from game.character.item_metadata import (
@@ -670,6 +672,7 @@ def _pack_common_inventory_entry108(item: InventoryItemLike) -> bytes:
         row,
         getattr(item, "extra_json", None),
     )
+    apply_random_title_to_entry108(row, getattr(item, "extra_json", None))
     return bytes(row)
 
 
@@ -1032,6 +1035,9 @@ def build_userinfo_subtype0_min(
     equipment: Sequence[EquippedItemLike] | None = None,
     guild_name: str = "",
     guild_id: int = 0,
+    *,
+    weakness_percent: int = 100,
+    skill_repo=None,
 ) -> bytes:
     """S 0/0002 USERINFO subtype0 minimal body for current EXE.
 
@@ -1135,12 +1141,17 @@ def build_userinfo_subtype0_min(
     # 01866C90 uses it directly for both town party gauges; zero hides their
     # fill. In-dungeon 01866250 instead reads real actor HP/MP via its vtable.
     weakness_offset = len(body)
-    body += b"\x64"
+    body += bytes((weakness_percent,))
     body += struct.pack("<H", 0)
-    body += b"\x00"
+    # USERINFO0 writes this byte to the role's server key. The native
+    # ordinary-channel list compares it to the advertised cain script key.
+    body.append(CAIN_CHANNEL_SCRIPT_SERVER_KEY)
     body += struct.pack("<HB", 0, 0)
     body += struct.pack("<H", 0)
-    body += b"\x00"
+    # Offset weakness+9 is entitlement as well as the active ordinary skill tree.
+    unlocked, current = (skill_repo.skill_page_state(int(character.character_id))
+                         if skill_repo is not None else (True, 0))
+    body.append(current if unlocked else 0xFF)
     body += bytes((0, 0))
     body += struct.pack("<I", 0)
     from game.character.native_profile_projection import _stamp_userinfo0
@@ -1229,6 +1240,7 @@ def build_userinfo_subtype1_min(
     adventure_group_level: int = 0,
     guild_membership_active: bool = False,
     collection_repo=None,
+    record_equipment_layout: bool = False,
 ) -> bytes:
     """S 0/0002 USERINFO subtype1 for current EXE sub_18D3A70.
 
@@ -1314,8 +1326,10 @@ def build_userinfo_subtype1_min(
         raise ValueError(f"USERINFO1 combat blob must be 83B, got {len(combat_blob)}")
 
     equip_helper = load_chain("helper-userinfo1_equipment.py")
+    equipment_layout = []
+    layout_capture = {'record_layout': equipment_layout.append} if record_equipment_layout else {}
     equip_blob, _equip_n, _equip_note = equip_helper.encode_userinfo1_equipment_list(
-        equipment or ()
+        equipment or (), **layout_capture
     )
 
     body = bytearray()
@@ -1336,12 +1350,20 @@ def build_userinfo_subtype1_min(
     body += combat_blob  # 82B combat + 1B stat_level
     ex_equip = int(getattr(character, "ex_equip_slot_stat", 0) or 0) & 0xFF
     body += bytes((ex_equip,))  # Stage3 actor equipment state +0x19C
+    equip_start = len(body)
     body += equip_blob  # 166AED0: u8 count + rows（槽对象创建）
+    equip_end = len(body)
     body += struct.pack("<I", 0)  # 166AED0 trailing clone_title
-    body += b"\x00"  # skill_tree_index
-    # 两页技能树：主页填初始技能，副页空（Stage3 固定读 2 页）
+    current, second = 0, ()
+    if collection_repo is not None and not collection_repo.is_pvp_skill_profile:
+        from game.character.skill_styles import second_skills
+        cid = int(character.character_id)
+        unlocked, current = collection_repo.skill_page_state(cid)
+        if unlocked:
+            second = second_skills(collection_repo, cid, job)
+    body.append(current)
     _write_userinfo1_skill_page(body, skills)
-    _write_userinfo1_skill_page(body, None)
+    _write_userinfo1_skill_page(body, second)
     creature_level = max(
         0,
         min(255, int(getattr(character, "equipped_creature_level", 0) or 0)),
@@ -1364,8 +1386,9 @@ def build_userinfo_subtype1_min(
     body += struct.pack("<I", adventure_effect_level)
     body += b"\x00"  # 18D04C0 count
     body += b"\x00"  # final u8
-    from game.character.native_profile_projection import _stamp_userinfo1
-    return _stamp_userinfo1(bytes(body), character_id=key)
+    from game.character.native_profile_projection import Userinfo1EquipmentSection, _stamp_userinfo1
+    section = Userinfo1EquipmentSection(equip_start,equip_end,equipment_layout[0]) if equipment_layout else None
+    return _stamp_userinfo1(bytes(body), character_id=key, equipment_section=section)
 
 
 def _pb_varint(value: int) -> bytes:

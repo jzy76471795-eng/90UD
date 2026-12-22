@@ -38,12 +38,12 @@ class FinishedQuestSnapshot:
         )
 
 
-def load_finished_quest_snapshot(repo: Any, character_id: int) -> FinishedQuestSnapshot:
-    """Read the complete non-zero DB finished set and derive personality IDs."""
+def load_finished_quest_ids(repo: Any, character_id: int) -> tuple[int, ...]:
+    """Read the canonical non-zero finished IDs for the active session."""
 
     cid = int(character_id)
     rows = filter_profession_completion_rows(repo,cid,repo.list_finished_quests(cid))
-    finished = tuple(
+    return tuple(
         sorted(
             {
                 int(quest_id) & 0xFFFF
@@ -52,6 +52,12 @@ def load_finished_quest_snapshot(repo: Any, character_id: int) -> FinishedQuestS
             }
         )
     )
+
+
+def load_finished_quest_snapshot(repo: Any, character_id: int) -> FinishedQuestSnapshot:
+    """Derive the personality subset when sending a client snapshot."""
+    cid = int(character_id)
+    finished = load_finished_quest_ids(repo, cid)
     personality = tuple(finished_personality_reward_ids(finished))
     return FinishedQuestSnapshot(
         character_id=cid,
@@ -60,4 +66,4 @@ def load_finished_quest_snapshot(repo: Any, character_id: int) -> FinishedQuestS
     )
 
 
-__all__ = ["FinishedQuestSnapshot", "load_finished_quest_snapshot"]
+__all__ = ["FinishedQuestSnapshot", "load_finished_quest_ids", "load_finished_quest_snapshot"]

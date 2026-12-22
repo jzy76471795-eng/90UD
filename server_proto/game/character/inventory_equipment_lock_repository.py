@@ -114,9 +114,7 @@ def set_equipment_lock(
             slot_index=slot,
         )
 
-    repo._ensure_schema()
-    with repo.open() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with repo.inventory_transaction_scope() as conn:
         if lt == 3:
             row = conn.execute(
                 "SELECT item_id, equipment_lock_id "

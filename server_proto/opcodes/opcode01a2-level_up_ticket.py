@@ -1,12 +1,14 @@
 """C1/01A2 character level-up ticket for frozen Stage3."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+from copy import copy
 from secrets import randbelow
 import struct
 from typing import Any
 
 from game.chain_loader import load_chain
-from game.quest.quest_session import resolve_selected_character_detail
+from game.guild.guild_repository import GuildRepository
 
 
 _ticket_rules = load_chain("helper-level_up_ticket.py")
@@ -35,6 +37,13 @@ ERROR_UNKNOWN = 0x01
 ERROR_MISSING_SOURCE_ITEM = 0x11
 ERROR_INVALID_ITEM = 0x16
 ERROR_LEVEL_LIMIT = 0x5F
+DIRECT_LEVEL_90_TICKET = 2026121501
+
+
+class _TicketSettlementRejected(Exception):
+    def __init__(self, note: str, error_code: int = ERROR_UNKNOWN) -> None:
+        super().__init__(note)
+        self.error_code = error_code
 
 
 def roll_level_up_ticket_increment(levelup_range: int) -> int:
@@ -134,13 +143,58 @@ class LevelUpTicket01A2Service:
         if list_type != MAIN_LIST_TYPE or slot in (0, 1):
             return self._fail("invalid_inventory_position")
 
-        detail = resolve_selected_character_detail(self.server, session)
-        character_id = int(detail.get("character_id") or 0)
-        if character_id <= 0:
+        character_id = int(getattr(session, "selected_character_id", 0) or 0)
+        account_id = int(getattr(session, "account_id", 0) or 0)
+        if character_id <= 0 or account_id <= 0:
             return self._fail("no_selected_character")
-        job = int(detail.get("job") or 0)
-        grow_type = int(detail.get("grow_type") or 0)
+        if account_id != getattr(self.server, "account_id", None):
+            return self._fail("character_owner_mismatch")
+        if (not session.enter_seria_settled or session.in_dungeon_run or session.in_dungeon_select or session.enter_game_pending
+                or session.enter_seria_in_progress or session.channel_move_settled):
+            return self._fail("character_busy")
         repo = self.server._repo()
+        if getattr(repo, "is_pvp_skill_profile", False):
+            return self._fail("character_busy")
+
+        draft = copy(session)
+        exchange = getattr(self.server, "player_exchange", None)
+        try:
+            with exchange.lock if exchange is not None else nullcontext():
+                if exchange is not None:
+                    exchange.prune()
+                    if exchange.busy(exchange.owned(session)):
+                        return self._fail("character_busy")
+                if repo.get_account_id_for_character(character_id) != account_id:
+                    return self._fail("character_owner_mismatch")
+                guild_repo = GuildRepository.for_character_repository(repo)
+                guild = guild_repo.get_guild_for_character(character_id)
+                guild_snapshot = (
+                    guild_repo.is_character_in_guild(character_id),
+                    int(guild.guild_id) if guild else 0,
+                    guild.display_name if guild else "",
+                )
+                with repo.inventory_transaction_scope() as conn:
+                    role = conn.execute(
+                        "SELECT job, grow_type FROM characters "
+                        "WHERE character_id = ? AND account_id = ? AND delete_flag = 0",
+                        (character_id, account_id),
+                    ).fetchone()
+                    if role is None:
+                        return self._fail("character_owner_mismatch")
+                    packets, note = self._redeem(
+                        repo, draft, character_id, slot, list_type, int(role[0]), int(role[1]), guild_snapshot,
+                    )
+        except _TicketSettlementRejected as exc:
+            return self._fail(str(exc), error_code=exc.error_code)
+        except Exception as exc:
+            return self._fail("settlement_error=%s" % type(exc).__name__)
+        session.__dict__.update(draft.__dict__)
+        return packets, note
+
+    def _redeem(
+        self, repo: Any, session: Any, character_id: int, slot: int, list_type: int, job: int, grow_type: int,
+        guild_snapshot: tuple[bool, int, str],
+    ) -> tuple[list[bytes], str]:
         item = repo.get_inventory_item_at(
             character_id,
             list_type=list_type,
@@ -179,7 +233,10 @@ class LevelUpTicket01A2Service:
                 error_code=ERROR_LEVEL_LIMIT,
             )
         try:
-            rolled_levels = roll_level_up_ticket_increment(rule.levelup_range)
+            if item_id == DIRECT_LEVEL_90_TICKET:
+                rolled_levels = min(90, character_cap) - current_level
+            else:
+                rolled_levels = roll_level_up_ticket_increment(rule.levelup_range)
             target_level = rule.target_level(
                 current_level,
                 character_cap=character_cap,
@@ -216,6 +273,7 @@ class LevelUpTicket01A2Service:
             repo=repo,
             session=session,
             job=job,
+            strict=True,
         )
         progression = grant_exp_to_character(
             repo,
@@ -233,7 +291,7 @@ class LevelUpTicket01A2Service:
         )
         if not progression.get("ok"):
             progression_note = str(progression.get("note") or "progression_failed")
-            return self._fail(
+            raise _TicketSettlementRejected(
                 progression_note,
                 error_code=_error_for_progression_note(progression_note),
             )
@@ -251,11 +309,8 @@ class LevelUpTicket01A2Service:
                 "source_removed=%d"
                 % int(progression.get("source_removed") or 0)
             )
-        committed_invariant_note = (
-            "committed_invariant=" + ",".join(committed_invariant_errors)
-            if committed_invariant_errors
-            else "committed_invariant=ok"
-        )
+        if committed_invariant_errors:
+            raise _TicketSettlementRejected("progression_invariant=" + ",".join(committed_invariant_errors))
 
         after_points = resolve_skill_point_protocol_state(
             level=new_level,
@@ -263,6 +318,7 @@ class LevelUpTicket01A2Service:
             repo=repo,
             session=session,
             job=job,
+            strict=True,
         )
         sp_delta = max(0, int(after_points.page0_sp) - int(before_points.page0_sp))
         tp_delta = max(0, int(after_points.page0_tp) - int(before_points.page0_tp))
@@ -273,23 +329,19 @@ class LevelUpTicket01A2Service:
             except Exception:
                 pass
 
-        side_note = "side_quests=0"
-        side_result = None
-        try:
-            side_result = auto_complete_level_up_ticket_side_quests(
-                self.server,
-                character_id=character_id,
-                job=job,
-                level=new_level,
-                grow_type=grow_type,
-                session=session,
-            )
-            side_note = "side_quests=%d failed=%d" % (
-                len(side_result.completed_quest_ids),
-                len(side_result.failed_quest_ids),
-            )
-        except Exception as exc:
-            side_note = "side_quests_error=%s" % type(exc).__name__
+        side_result = auto_complete_level_up_ticket_side_quests(
+            self.server,
+            character_id=character_id,
+            job=job,
+            level=new_level,
+            grow_type=grow_type,
+            session=session,
+        )
+        if side_result.failed_quest_ids:
+            raise _TicketSettlementRejected("side_quest_settlement_failed")
+        side_note = "side_quests=%d failed=%d" % (
+            len(side_result.completed_quest_ids), len(side_result.failed_quest_ids),
+        )
 
         remaining = max(0, int(progression.get("source_remaining") or 0))
         if remaining > 0:
@@ -322,10 +374,8 @@ class LevelUpTicket01A2Service:
                 level=new_level,
                 exp=int(progression.get("exp") or 0),
                 expertise_exp=int(progression.get("expertise_exp") or 0),
-                include_0164=bool(
-                    side_result is not None
-                    and side_result.completed_quest_ids
-                ),
+                include_0164=bool(side_result.completed_quest_ids),
+                guild_snapshot=guild_snapshot,
             )
         )
         packets = [
@@ -335,28 +385,21 @@ class LevelUpTicket01A2Service:
         ]
 
         title_note = "level_title=0"
-        try:
-            title_grants = []
-            if _level_titles.has_crossed_level_title_threshold(
-                current_level,
-                new_level,
-            ):
-                title_grants, claim_note = _level_titles.claim_level_title_rewards(
-                    repo,
-                    character_id=character_id,
-                    previous_level=current_level,
-                    current_level=new_level,
-                )
-                title_packets, packet_note = (
-                    _level_titles.pack_level_title_grant_packets(
-                        self.server,
-                        grants=title_grants,
-                    )
-                )
-                packets.extend(title_packets)
-                title_note = "%s;%s" % (claim_note, packet_note)
-        except Exception as exc:
-            title_note = "level_title_error=%s" % type(exc).__name__
+        if _level_titles.has_crossed_level_title_threshold(current_level, new_level):
+            title_grants, claim_note = _level_titles.claim_level_title_rewards(
+                repo,
+                character_id=character_id,
+                previous_level=current_level,
+                current_level=new_level,
+            )
+            if any(marker in claim_note for marker in ("lookup_error=", "grant_empty:", "mark_fail:")):
+                raise _TicketSettlementRejected("level_title_write_failed")
+            title_packets, packet_note = _level_titles.pack_level_title_grant_packets(
+                self.server,
+                grants=title_grants,
+            )
+            packets.extend(title_packets)
+            title_note = "%s;%s" % (claim_note, packet_note)
 
         return packets, (
             "C1/01A2 LEVEL_UP_TICKET slot=%d list=%d item=%d source=%s "
@@ -386,7 +429,7 @@ class LevelUpTicket01A2Service:
                 side_note,
                 refresh_note,
                 title_note,
-                committed_invariant_note,
+                "committed_invariant=ok",
             )
         )
 

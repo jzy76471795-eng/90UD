@@ -14,6 +14,7 @@ class Selection:
     members: tuple
     expires: float
     origins: dict
+    host_slot: int
     entered: set = field(default_factory=set)
     active: bool = True
     cancel_attempts: dict = field(default_factory=dict)
@@ -23,6 +24,39 @@ class PartySelectors:
     def __init__(self, parties):
         self.parties = parties
         self.rounds, self.jobs = {}, {}
+        self.after_return = {}
+
+    def remember_return(self, party, tickets):
+        self.after_return[id(party)] = (party.revision, tickets, self.parties.clock()+30, None)
+
+    def _resume_return(self, owner, client):
+        # Called under the party lock on the submitting leader's own thread.
+        p = self.parties
+        party = p._parties.get(id(owner[0].session))
+        item = self.after_return.get(id(party))
+        if item is None:
+            return
+        revision, tickets, expires, raw = item
+        if (p.clock() >= expires or revision != party.revision or party.owner != tickets[0].owner
+                or len(tickets) != len(party.members)
+                or not all(p.returns._current(t) for t in tickets)):
+            self.after_return.pop(id(party), None)
+            return
+        if (raw is None or owner != party.owner or owner[0].client is not client
+                or any(p.runs._current(t.owner[0].session) is not None
+                       or id(t.owner[0].session) in p.returns.pending
+                       or not getattr(t.owner[0].session,'enter_seria_settled',False)
+                       or getattr(t.owner[0].session,'in_dungeon_run',False)
+                       for t in tickets)):
+            return
+        from game.normal_party import VisibilityPending
+        try:
+            self._route(15, raw, owner[0].session)
+        except VisibilityPending:
+            return  # wait for the ordinary town visibility check, never bypass it
+        except (RaidError, ValueError):
+            pass
+        self.after_return.pop(id(party), None)
 
     def forget(self, session):
         for connection in tuple(self.jobs):
@@ -44,6 +78,7 @@ class PartySelectors:
                 and all(self.parties._live(s) for s in selection.members))
 
     def abort(self, party):
+        self.after_return.pop(id(party), None)
         selection = self.rounds.pop(id(party), None)
         if selection is None:
             return
@@ -83,6 +118,8 @@ class PartySelectors:
             with self.parties._lock:
                 owner = self.parties._owner(session, town=False)
                 party = self.parties.current(session)
+                if party is not None and owner == party.owner:
+                    self.after_return.pop(id(party), None)
                 selection = self.rounds.get(id(party)) if party is not None else None
                 if selection is None or any(getattr(s[0].session, 'in_dungeon_run', False)
                                             for s in selection.members):
@@ -90,6 +127,31 @@ class PartySelectors:
                 self.abort(party)
             return self._leave(owner, selection, opcode, requested=True)
         with self.parties._lock:
+            party = self.parties._parties.get(id(session))
+            item = self.after_return.get(id(party))
+            if opcode == 15 and item is not None:
+                revision, tickets, expires, old = item
+                owner = self.parties._owner(session, town=False)
+                if (owner == party.owner == tickets[0].owner and party.revision == revision
+                        and self.parties.clock() < expires and self.parties.server.account_id == owner[2]
+                        and all(self.parties.returns._current(t) for t in tickets)):
+                    raw = self.parties._fixed(body, 4)
+                    if old is not None and old != raw:
+                        raise RaidError('ordinary group continuation already has another selection')
+                    if (all(self.parties.runs._current(t.owner[0].session) is None
+                            and id(t.owner[0].session) not in self.parties.returns.pending
+                            and getattr(t.owner[0].session,'enter_seria_settled',False)
+                            for t in tickets)):
+                        from game.normal_party import VisibilityPending
+                        try:
+                            result = self._route(opcode, raw, session)
+                        except VisibilityPending:
+                            pass
+                        else:
+                            self.after_return.pop(id(party), None)
+                            return result
+                    self.after_return[id(party)] = revision, tickets, expires, raw
+                    return [], 'ordinary group selection waiting for confirmed town'
             return self._route(opcode, body, session)
 
     def _route(self, opcode, body, session):
@@ -126,7 +188,8 @@ class PartySelectors:
                     raise RaidError('ordinary selector delivery queue full')
             origins = {s[0]:(getattr(s[0].session, 'cur_town_id', None),
                              getattr(s[0].session, 'cur_area_id', None)) for s in members}
-            selection = Selection(party, party.revision, members, self.parties.clock() + 30, origins)
+            host_slot = next(slot for slot, member in party.members.items() if member == party.owner)
+            selection = Selection(party, party.revision, members, self.parties.clock() + 30, origins, host_slot)
             self.rounds[id(party)] = selection
             for target in members:
                 self._queue(target, 'enter', selection, raw)
@@ -141,6 +204,7 @@ class PartySelectors:
         if self.parties.server.account_id != owner[2]:
             return
         with self.parties._lock:
+            self._resume_return(owner, client)
             for selection in tuple(self.rounds.values()):
                 if any(getattr(s[0].session, 'in_dungeon_run', False) for s in selection.members):
                     self.retire(selection)

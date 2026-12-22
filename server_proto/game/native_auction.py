@@ -178,12 +178,14 @@ def matches(row, query):
     return True
 
 
-def search(server, session, opcode, body):
-    from game.native_mailbox import store_for, identity
+def search(server, session, opcode, body, *, database=None):
+    from game.native_mailbox import identity
+
+    database = database if database is not None else store.database_for(server)
     state, now = store.context(session), int(time.time())
     query = parse_search(opcode, body) if opcode in (0xba,0xbb) else None
     if query is None and body:raise store.AuctionError('我的拍卖请求必须为空。')
-    with store_for(server).connect() as conn:
+    with database.mailbox.connect() as conn:
         cid = identity(server, session, conn)
         sql = "SELECT a.*,c.name seller_name,b.name bidder_name FROM character_auction_listings a JOIN characters c ON c.character_id=a.seller_id LEFT JOIN characters b ON b.character_id=a.bidder_id WHERE a.state='active' AND a.expires_at>?"
         args = [now]
@@ -219,16 +221,19 @@ def history_average(conn, variant):
 def route(server, opcode, body, session):
     response_opcode = 0xba if opcode == 0xbb else opcode
     try:
-        from game.native_mailbox import store_for, identity
-        with store_for(server).connect() as conn:cid = identity(server, session, conn)
-        store.settle_due(server, cid)
+        from game.native_mailbox import identity
+
+        database = store.database_for(server)
+        with database.mailbox.connect() as conn:
+            cid = identity(server, session, conn)
+        store.settle_due(server, cid, database=database)
         body = bytes(body)
         if opcode == 0xb6:
             if len(body) != 7:raise store.AuctionError('价格查询长度无效。')
             iid = struct.unpack_from('<I', body)[0]
-            numbers = store.quote(server, session, iid, body.hex())
+            numbers = store.quote(server, session, iid, body.hex(), database=database)
             result = ([server._codec_response(1, opcode, b'\1' + struct.pack('<14I', *numbers))], 'auction quote')
-        elif opcode in (0xba,0xbb,0xbc,0xbd):result = search(server, session, opcode, body)
+        elif opcode in (0xba,0xbb,0xbc,0xbd):result = search(server, session, opcode, body, database=database)
         else:
             if opcode == 0xb7:
                 if len(body) != 32:raise store.AuctionError('上架请求长度无效。')
@@ -245,7 +250,7 @@ def route(server, opcode, body, session):
                 price, count, aid, name, iid = struct.unpack('<IIQ13sI', body)
                 values = dict(price=price, quantity=count, auction_id=aid, name=name, item_id=iid)
             else:raise store.AuctionError('未知拍卖请求。')
-            result = store.mutate(server, session, opcode, body, values)
+            result = store.mutate(server, session, opcode, body, values, database=database)
     except Exception as error:
         code = getattr(error, 'code', 0x99)
         if not isinstance(error, store.AuctionError):code = 0x99
@@ -257,10 +262,12 @@ def route(server, opcode, body, session):
 
 def before_mailbox(server, session):
     """Expiry delivery on mailbox open, without changing existing mailbox binaries."""
-    from game.native_mailbox import store_for, identity
+    from game.native_mailbox import identity
     try:
-        with store_for(server).connect() as conn:cid = identity(server, session, conn)
-        store.settle_due(server, cid)
+        database = store.database_for(server)
+        with database.mailbox.connect() as conn:
+            cid = identity(server, session, conn)
+        store.settle_due(server, cid, database=database)
     except Exception as error:
         logger = getattr(server, 'log', None)
         if callable(logger):logger('[Auction] expiry deferred: ' + str(error)[:180])

@@ -85,6 +85,11 @@ class FatigueStore:
 
     @staticmethod
     def _available(conn):
+        if getattr(conn, 'dialect', None) == 'mysql':
+            return conn.execute(
+                "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                "AND TABLE_NAME='character_fatigue_balances'"
+            ).fetchone() is not None
         return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='character_fatigue_balances'").fetchone() is not None
 
@@ -105,6 +110,11 @@ class FatigueStore:
 
     @contextmanager
     def _write(self, account_id, character_id):
+        if getattr(self.repository, 'mysql_backend', None) is not None:
+            with self.repository.inventory_transaction_scope() as conn:
+                self._owner(conn, account_id, character_id)
+                yield conn
+            return
         nested = False
         with self.repository.open() as conn:
             # Exit the repository's nested context normally before rejecting.
@@ -139,42 +149,50 @@ class FatigueStore:
         with self._write(account_id,character_id) as conn:
             # Deliberately lazy: loading an old character or importing this module
             # cannot create a schema or invent its first balance.
-            conn.execute('CREATE TABLE IF NOT EXISTS character_fatigue_balances ('
-                'character_id INTEGER PRIMARY KEY REFERENCES characters(character_id) ON DELETE CASCADE,'
-                'remaining INTEGER NOT NULL CHECK(remaining>=0 AND remaining<=limit_value),'
-                'limit_value INTEGER NOT NULL CHECK(limit_value BETWEEN 0 AND 65535),'
-                'revision INTEGER NOT NULL CHECK(revision>=0),source_ref TEXT NOT NULL)')
-            conn.execute('CREATE TABLE IF NOT EXISTS character_fatigue_debits ('
-                'character_id INTEGER NOT NULL REFERENCES character_fatigue_balances(character_id) ON DELETE CASCADE,'
-                'operation_key TEXT NOT NULL,requested INTEGER NOT NULL CHECK(requested BETWEEN 1 AND 65535),'
-                'before_remaining INTEGER NOT NULL CHECK(before_remaining BETWEEN 0 AND 65535),'
-                'after_remaining INTEGER NOT NULL CHECK(after_remaining BETWEEN 0 AND before_remaining),'
-                'PRIMARY KEY(character_id,operation_key))')
-            if self._read(conn,character_id) is not None:
-                raise ValueError('fatigue initialization cannot overwrite an existing balance')
-            conn.execute('INSERT INTO character_fatigue_balances VALUES(?,?,?,?,?)',
-                (character_id,balance.remaining,balance.limit,0,source_ref))
-            return self._read(conn,character_id)
+            if getattr(conn, 'dialect', None) != 'mysql':
+                conn.execute('CREATE TABLE IF NOT EXISTS character_fatigue_balances ('
+                    'character_id INTEGER PRIMARY KEY REFERENCES characters(character_id) ON DELETE CASCADE,'
+                    'remaining INTEGER NOT NULL CHECK(remaining>=0 AND remaining<=limit_value),'
+                    'limit_value INTEGER NOT NULL CHECK(limit_value BETWEEN 0 AND 65535),'
+                    'revision INTEGER NOT NULL CHECK(revision>=0),source_ref TEXT NOT NULL)')
+                conn.execute('CREATE TABLE IF NOT EXISTS character_fatigue_debits ('
+                    'character_id INTEGER NOT NULL REFERENCES character_fatigue_balances(character_id) ON DELETE CASCADE,'
+                    'operation_key TEXT NOT NULL,requested INTEGER NOT NULL CHECK(requested BETWEEN 1 AND 65535),'
+                    'before_remaining INTEGER NOT NULL CHECK(before_remaining BETWEEN 0 AND 65535),'
+                    'after_remaining INTEGER NOT NULL CHECK(after_remaining BETWEEN 0 AND before_remaining),'
+                    'PRIMARY KEY(character_id,operation_key))')
+            return self._initialize_tx(conn, character_id, balance, source_ref)
+
+    def _initialize_tx(self, conn, character_id, balance, source_ref):
+        if self._read(conn, character_id) is not None:
+            raise ValueError('fatigue initialization cannot overwrite an existing balance')
+        conn.execute('INSERT INTO character_fatigue_balances VALUES(?,?,?,?,?)',
+            (character_id,balance.remaining,balance.limit,0,source_ref))
+        return self._read(conn, character_id)
 
     def debit(self, *, account_id, character_id, operation_key, amount):
+        with self._write(account_id,character_id) as conn:
+            return self._debit(conn,character_id=character_id,operation_key=operation_key,amount=amount)
+
+    def _debit(self, conn, *, character_id, operation_key, amount):
+        """Apply a room debit to a connection that already validated the owner."""
         _text(operation_key,'server operation key')
         if _uint(amount,65535,'debit amount') == 0:
             raise ValueError('fatigue debit amount must be positive')
-        with self._write(account_id,character_id) as conn:
-            saved = self._read(conn,character_id) if self._available(conn) else None
-            if saved is None:
-                raise ValueError('known persisted fatigue balance unavailable')
-            old = conn.execute('SELECT requested,before_remaining,after_remaining '
-                'FROM character_fatigue_debits WHERE character_id=? AND operation_key=?',
-                (character_id,operation_key)).fetchone()
-            if old is not None:
-                if old[0] != amount:
-                    raise ValueError('fatigue operation key was reused with a different cost')
-                return FatigueDebit(False,old[1],old[2],saved)
-            before = saved.balance.remaining
-            after = max(0,before-amount)
-            conn.execute('UPDATE character_fatigue_balances SET remaining=?,revision=revision+1 '
-                'WHERE character_id=?',(after,character_id))
-            conn.execute('INSERT INTO character_fatigue_debits VALUES(?,?,?,?,?)',
-                (character_id,operation_key,amount,before,after))
-            return FatigueDebit(True,before,after,self._read(conn,character_id))
+        saved = self._read(conn,character_id) if self._available(conn) else None
+        if saved is None:
+            raise ValueError('known persisted fatigue balance unavailable')
+        old = conn.execute('SELECT requested,before_remaining,after_remaining '
+            'FROM character_fatigue_debits WHERE character_id=? AND operation_key=?',
+            (character_id,operation_key)).fetchone()
+        if old is not None:
+            if old[0] != amount:
+                raise ValueError('fatigue operation key was reused with a different cost')
+            return FatigueDebit(False,old[1],old[2],saved)
+        before = saved.balance.remaining
+        after = max(0,before-amount)
+        conn.execute('UPDATE character_fatigue_balances SET remaining=?,revision=revision+1 '
+            'WHERE character_id=?',(after,character_id))
+        conn.execute('INSERT INTO character_fatigue_debits VALUES(?,?,?,?,?)',
+            (character_id,operation_key,amount,before,after))
+        return FatigueDebit(True,before,after,self._read(conn,character_id))

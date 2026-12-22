@@ -19,6 +19,8 @@ import uuid
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from database_backend import open_player_database
+
 
 class PvfReleaseError(ValueError):
     def __init__(self, status, code, message):
@@ -110,7 +112,7 @@ def _validate_player(connection):
 def _connect_player(path, write=False):
     path = Path(path).resolve()
     _require(path.is_file() and path.stat().st_size > 0, 'existing player database is unavailable', 503, 'PLAYER_DATABASE_UNAVAILABLE')
-    connection = sqlite3.connect(path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=30 if write else 10)
+    connection = open_player_database(path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=30 if write else 10)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute('PRAGMA foreign_keys=ON')
@@ -356,15 +358,31 @@ def migrate_legacy_registry(player_database, legacy_database=None, backup_direct
 
 
 class PvfReleaseRegistry:
-    def __init__(self, path, *, tls_configuration_path=None):
+    def __init__(self, path, *, tls_configuration_path=None, mysql_backend=None):
         self.path = Path(path).resolve()
         self.tls_configuration_path = Path(tls_configuration_path).resolve() if tls_configuration_path is not None else None
+        self._mysql_backend = mysql_backend
+        self._database_errors = (sqlite3.Error,)
+        if mysql_backend is not None:
+            from pymysql import MySQLError
+            from mysql_backend import MySQLWriteGateUnavailable
+
+            self._database_errors += (MySQLError, MySQLWriteGateUnavailable)
 
     def initialize(self, *, legacy_path=None, backup_directory=None):
+        if self._mysql_backend is not None:
+            raise PvfReleaseError(503, 'PVF_REGISTRY_UNAVAILABLE', 'initialize the MySQL registry through the verified schema migration')
         return migrate_legacy_registry(self.path, legacy_path, backup_directory, apply=True)
 
     @contextmanager
     def _write(self):
+        if self._mysql_backend is not None:
+            from mysql_backend import TransactionMode
+            from mysql_dbapi import statement_scope
+
+            with statement_scope(self._mysql_backend.transaction(TransactionMode.IMMEDIATE)) as connection:
+                yield connection
+            return
         connection = _connect_player(self.path, write=True)
         try:
             connection.execute('BEGIN IMMEDIATE')
@@ -400,25 +418,40 @@ class PvfReleaseRegistry:
                     identity = existing['id']
                     connection.execute('UPDATE gmkit_pvf_releases SET download_url=?,client_download_url=?,enabled=?,updated_at=? WHERE id=?',
                         (values['download_url'], values['client_download_url'], int(values['enabled']), now, identity))
-                if values['enabled']:
+                if values['enabled'] and self._mysql_backend is not None:
+                    connection.execute(
+                        'INSERT INTO gmkit_pvf_current(slot,release_id) VALUES(1,?) '
+                        'ON DUPLICATE KEY UPDATE release_id=?', (identity, identity))
+                elif values['enabled']:
                     connection.execute('INSERT INTO gmkit_pvf_current(slot,release_id) VALUES(1,?) ON CONFLICT(slot) DO UPDATE SET release_id=excluded.release_id', (identity,))
                 result = {'id': identity}
                 connection.execute('INSERT INTO gmkit_pvf_publish_receipts VALUES(?,?,?)', (request_id, fingerprint, json.dumps(result)))
                 return result
-        except sqlite3.Error:
+        except self._database_errors:
             raise PvfReleaseError(503, 'PVF_REGISTRY_UNAVAILABLE', 'PVF publication could not be committed; check the original request receipt before retrying') from None
+
+    @contextmanager
+    def _read(self):
+        if self._mysql_backend is not None:
+            from mysql_dbapi import statement_scope
+
+            with statement_scope(self._mysql_backend.session()) as connection:
+                yield connection
+        else:
+            with closing(_connect_player(self.path)) as connection:
+                yield connection
 
     def _rows(self, current=False):
         try:
-            with closing(_connect_player(self.path)) as connection:
-                if not _check_schema(connection, GM_TABLES, COLUMNS):
+            with self._read() as connection:
+                if self._mysql_backend is None and not _check_schema(connection, GM_TABLES, COLUMNS):
                     return []
                 _require(connection.execute('SELECT 1 FROM gmkit_pvf_current c LEFT JOIN gmkit_pvf_releases r ON c.release_id=r.id WHERE c.slot!=1 OR r.id IS NULL').fetchone() is None,
                          'PVF current release reference is invalid', 503, 'PVF_REGISTRY_UNAVAILABLE')
                 sql = ('SELECT r.* FROM gmkit_pvf_releases r JOIN gmkit_pvf_current c ON c.release_id=r.id WHERE c.slot=1'
                        if current else 'SELECT * FROM gmkit_pvf_releases ORDER BY id DESC')
                 return [dict(row, enabled=bool(row['enabled'])) for row in connection.execute(sql)]
-        except sqlite3.Error:
+        except self._database_errors:
             raise PvfReleaseError(503, 'PVF_REGISTRY_UNAVAILABLE', 'PVF release registry cannot be read; no fallback key was returned') from None
 
     def management_items(self):

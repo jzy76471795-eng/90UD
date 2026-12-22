@@ -148,6 +148,7 @@ class AvatarCompoundJobRule:
     normal_material_item_id: int
     upper_material_item_id: int
     parts: dict[str, AvatarCompoundPartRule]
+    master_material_item_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,7 @@ class AvatarCompoundIndex:
     candidate_count: int
     server_parameter_path: str
     upper_bind_cube_rate_bonus: int
+    master_bind_cube_rate_bonus: int = 0
 
     def require_job(self, job: int) -> AvatarCompoundJobRule:
         rule = self.jobs.get(int(job))
@@ -176,6 +178,7 @@ class AvatarCompoundPlan:
     second_grade: int
     material_kind: str
     material_rate_bonus: int
+    bonus_result: AvatarCompoundCandidate | None = None
 
 
 def _material_item_id(text: str, key: str) -> int:
@@ -324,6 +327,11 @@ def build_avatar_compound_job_rule(
     }
     material_item_id = _material_item_id(text, "material")
     upper_material_item_id = _material_item_id(text, "material_upper")
+    master_material_item_id = (
+        _material_item_id(text, "material_master") if _section_matches(text, "material_master") else 0
+    )
+    if master_material_item_id < 0 or master_material_item_id in (material_item_id, upper_material_item_id):
+        raise ValueError("avatar compound master material item id is invalid")
     if material_item_id <= 0:
         raise ValueError("avatar compound normal material item id is invalid")
     if upper_material_item_id <= 0 or upper_material_item_id == material_item_id:
@@ -337,6 +345,7 @@ def build_avatar_compound_job_rule(
         normal_material_item_id=material_item_id,
         upper_material_item_id=upper_material_item_id,
         parts=parts,
+        master_material_item_id=master_material_item_id,
     )
 
 
@@ -356,6 +365,11 @@ def build_avatar_compound_index_from_reader(
     )
     if not 0 <= upper_bind_cube_rate_bonus <= 10000:
         raise ValueError("avatar compound upper bind cube rate bonus is invalid")
+    master_bind_cube_rate_bonus = _single_int(
+        server_parameter_text, "master bind cube rate bonus"
+    ) if _section_matches(server_parameter_text, "master bind cube rate bonus") else 0
+    if not 0 <= master_bind_cube_rate_bonus <= 10000:
+        raise ValueError("avatar compound master bind cube rate bonus is invalid")
     file_by_job = {}
     for match in _INDEX_ROW_RE.finditer(str(listing or "")):
         file_index = int(match.group(1))
@@ -388,6 +402,7 @@ def build_avatar_compound_index_from_reader(
         candidate_count=len(candidate_ids),
         server_parameter_path=server_parameter_path,
         upper_bind_cube_rate_bonus=upper_bind_cube_rate_bonus,
+        master_bind_cube_rate_bonus=master_bind_cube_rate_bonus,
     )
 
 
@@ -473,6 +488,9 @@ def plan_avatar_compound(
     elif material_id == int(rule.upper_material_item_id):
         material_kind = "upper"
         material_rate_bonus = int(index.upper_bind_cube_rate_bonus)
+    elif material_id > 0 and material_id == rule.master_material_item_id:
+        material_kind = "master"
+        material_rate_bonus = index.master_bind_cube_rate_bonus
     else:
         raise ValueError("avatar compound material is not a configured binder")
 
@@ -488,8 +506,8 @@ def plan_avatar_compound(
     random_source = rng if rng is not None else random.SystemRandom()
     roll = int(random_source.randrange(10000))
     hit_rare = bool(roll < rare_rate)
-    pool = part_rule.rare_pool if hit_rare else part_rule.ordinary_pool
-    result = _weighted_pick(pool, random_source)
+    result = _weighted_pick(part_rule.ordinary_pool, random_source)
+    bonus_result = _weighted_pick(part_rule.rare_pool, random_source) if hit_rare else None
     return AvatarCompoundPlan(
         result=result,
         job=int(job),
@@ -501,6 +519,7 @@ def plan_avatar_compound(
         second_grade=second_grade,
         material_kind=material_kind,
         material_rate_bonus=material_rate_bonus,
+        bonus_result=bonus_result,
     )
 
 

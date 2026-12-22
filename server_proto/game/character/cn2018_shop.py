@@ -6,10 +6,11 @@ import os
 from types import MappingProxyType
 from typing import Mapping
 
+from game.character import adventure_shop_week
 from game.character.adventure_group import load_adventure_group_overview
 from game.character.character_db import _AdventureFeatureTransactionReject
 from game.character.cn2018_expedition import _server_day
-from game.character.item_metadata import resolve_item_metadata
+from game.character.item_metadata import EPIC_PRODUCTION_PLUS_COUNT, resolve_item_metadata
 from pvf import pvf_runtime
 from pvf.adventure_group_feature_index import (
     _closed_sections, _field_values, _lines, get_adventure_group_feature_index,
@@ -28,6 +29,8 @@ REQUEST_PRODUCT_MASK = 0x1F
 SNAPSHOT_START = 0x7FCF0100
 SNAPSHOT_VERSION = 1
 UNAVAILABLE_PRODUCT = 0x80000000
+UNLIMITED_REMAINING = UNAVAILABLE_PRODUCT - 1
+_REPLACED_COMPLETION_TICKETS = {10157836: 10303916, 10157168: 10303917, 10157169: 10303918, 10158900: 10303919}
 
 
 class ShopRejected(ValueError):
@@ -63,10 +66,10 @@ def parse_catalog(text: str) -> Catalog:
         (rows,) = _closed_sections(shop, "adventurer shop purchase info")
         counts.append(len(rows) // 5)
         for item, level, price, limit, rule in zip(*(map(int, rows[offset::5]) for offset in range(5)), strict=True):
-            if item in products or min(item, level, price, limit) <= 0 or rule != 3:
-                raise ValueError("invalid CN monthly shop product")
+            if item in products or min(item, level, price) <= 0 or limit < 0 or (limit == 0 and index != 1) or rule != 3:
+                raise ValueError("invalid CN adventure shop product")
             products[item] = Product(index, item, level, price, limit)
-    if counts != [11, 7, 1] or len(brave) != 3 or min(brave) <= 0:
+    if len(counts) != len(WALLET_TABLES) or not all(counts) or len(products) > REQUEST_PRODUCT_MASK + 1 or len(brave) != 3 or min(brave) <= 0:
         raise ValueError("invalid CN Adventure Group shop configuration")
     return Catalog(MappingProxyType(products), brave)
 
@@ -136,27 +139,33 @@ class CN2018Shop:
             row = conn.execute(f"SELECT {column} FROM {table} WHERE account_id=?", (account,)).fetchone()
         return int(row[0]) if row else 0
 
+    @staticmethod
+    def _purchased(purchases, item):
+        return purchases.get(item, 0) + purchases.get(_REPLACED_COMPLETION_TICKETS.get(item), 0)
+
     def state(self, account: int, now: int):
         period = self._period(now)
         with self.repo.open() as conn:
             balances = tuple(self._balance(conn, account, category, period) for category in range(3))
-            purchases = dict(conn.execute(
-                "SELECT item_id,quantity FROM account_cn2018_shop_purchases WHERE account_id=? AND period_yyyymm=?",
-                (account, period),
-            ).fetchall())
-        remaining = tuple((item, max(0, product.limit - purchases.get(item, 0)))
-                          for item, product in self.catalog.products.items())
+            purchases = adventure_shop_week.counts(conn, account, "cn2018", now)
+        remaining = tuple(
+            (item, max(0, product.limit - self._purchased(purchases, item))
+             if product.limit else UNLIMITED_REMAINING)
+            for item, product in self.catalog.products.items()
+        )
         available = frozenset(item for item, _ in remaining if self._metadata(item) is not None)
         return balances, remaining, available
 
     @staticmethod
     def _metadata(item: int):
         metadata = resolve_item_metadata(item)
+        if metadata.action_type == EPIC_PRODUCTION_PLUS_COUNT:
+            return None
         return metadata if metadata.item_kind == "stackable" and metadata.source_path else None
 
     def buy(self, account: int, character: int, item: int, quantity: int, request_id: int, now: int):
         product = self.catalog.products.get(item)
-        if product is None or not 1 <= quantity <= product.limit or not 0 < request_id <= 0xFFFFFFFF:
+        if product is None or not 1 <= quantity <= 0xFFFF or not 0 < request_id <= 0xFFFFFFFF:
             raise ShopRejected("invalid_product_or_quantity")
         if self.repo.get_account_id_for_character(character) != account:
             raise ShopRejected("character_account_mismatch")
@@ -179,12 +188,8 @@ class CN2018Shop:
             ).fetchone()
             if owner is None or level < product.level:
                 raise ShopRejected("character_unavailable" if owner is None else "adventure_level_low")
-            row = conn.execute(
-                "SELECT quantity FROM account_cn2018_shop_purchases WHERE account_id=? AND item_id=? AND period_yyyymm=?",
-                (account, item, period),
-            ).fetchone()
-            purchased = int(row[0]) if row else 0
-            if purchased + quantity > product.limit:
+            purchases = adventure_shop_week.counts(conn, account, "cn2018", now)
+            if product.limit and self._purchased(purchases, item) + quantity > product.limit:
                 raise ShopRejected("purchase_limit_reached")
             cost = product.price * quantity
             balance = self._balance(conn, account, product.category, period)
@@ -198,11 +203,8 @@ class CN2018Shop:
                 raise ShopRejected(exc.reason) from None
             table, column = WALLET_TABLES[product.category]
             conn.execute(f"UPDATE {table} SET {column}=? WHERE account_id=?", (balance - cost, account))
-            conn.execute(
-                "INSERT INTO account_cn2018_shop_purchases(account_id,item_id,period_yyyymm,quantity) VALUES (?,?,?,?) "
-                "ON CONFLICT(account_id,item_id,period_yyyymm) DO UPDATE SET quantity=excluded.quantity",
-                (account, item, period, purchased + quantity),
-            )
+            if product.limit:
+                adventure_shop_week.record(conn, account, "cn2018", item, purchases.get(item, 0) + quantity, now)
             conn.execute(
                 "INSERT INTO account_cn2018_shop_receipts(account_id,request_id,character_id,item_id,quantity) VALUES (?,?,?,?,?)",
                 (account, request_id, character, item, quantity),

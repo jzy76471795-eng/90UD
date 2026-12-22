@@ -26,6 +26,11 @@ class DropInfo:
     object_key: int = 0  # 0 → 使用 scene_slot
     # Optional quest owner for drops whose progress must advance on pickup.
     quest_id: int = 0
+    # A building reserves its drop before the client reports its destruction.
+    passive_drop_actor: tuple[int, int, int] | None = None
+    passive_visible_at: float | None = None
+    # Automatic pickup can wait without changing manual pickup eligibility.
+    assist_pickup_retry_after: float = field(default=0.0, compare=False, repr=False)
 
     @property
     def is_gold(self) -> bool:

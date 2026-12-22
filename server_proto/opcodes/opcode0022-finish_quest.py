@@ -64,6 +64,7 @@ from game.quest.quest_index import (
 )
 from game.quest.quest_residual import (
     seeking_completion_consume_pairs,
+    seeking_required_pairs,
     seeking_required_gold,
 )
 from game.quest.quest_rewards import parse_finish_extra_fields, resolve_quest_reward
@@ -281,11 +282,70 @@ class FinishQuest0022Service:
         from game.quest import anton_volcano
         qid = parse_quest_id_from_body(body, expected_opcode=0x0022).get("quest_id")
         if qid != anton_volcano.QUEST_ID:
+            from game.character.pvp_skill_profile import DUEL_INTRO_QUEST_IDS
+            from game.quest.achievement_refresh import (
+                archived_achievement_flags,
+                is_player_achievement,
+                rewarded_achievement_replay_enabled,
+            )
+
+            meta = get_quest_index().get_meta(qid) if qid and reward_policy == "default" else None
+            if meta is not None and not force_complete and (
+                qid == 3139 or qid in DUEL_INTRO_QUEST_IDS
+                or str(meta.grade).strip().lower() in {"[normal]", "[side]", "[epic]"}
+            ):
+                from copy import copy
+                from game.quest.daily_challenge_repository import DailyChallengeRepository
+
+                repo = self.server._repo()
+                detail = resolve_selected_character_detail(self.server, session)
+                if detail.get("character_id") is not None:
+                    DailyChallengeRepository(repo)
+                    draft = copy(session)
+                    delayed = []
+                    try:
+                        # The finished flag, wallet and reward items belong to one quest completion.
+                        with repo.inventory_transaction_scope() as conn:
+                            if qid == 3139 and getattr(conn, "dialect", None) == "mysql":
+                                conn.execute("SELECT account_id FROM accounts WHERE account_id=? FOR UPDATE",
+                                             (int(self.server.account_id),)).fetchone()
+                            result = self._finish_quest(
+                                body, draft, force_complete, reward_policy, emit_packets, detail=detail,
+                                deferred_notifications=delayed,
+                            )
+                    except Exception as exc:
+                        packets = []
+                        if emit_packets and env_bool("USDOF_GAME_QUEST_0022_SEND_ACK", True):
+                            packets.append(self.server._codec_response(
+                                1, 0x0022, build_finish_quest_ack(success=False, error_code=0x16),
+                            ))
+                        return packets, f"C1/0022 FINISH_QUEST quest_id={qid} finish_write_failed={type(exc).__name__}"
+                    for notify in delayed:
+                        try:
+                            notify()
+                        except Exception as exc:
+                            self.server.log(f"[Quest/0022] delayed notification failed ({type(exc).__name__})")
+                    if session is not None:
+                        session.__dict__.update(draft.__dict__)
+                    return result
+            if is_player_achievement(meta):
+                repo = self.server._repo()
+                detail = resolve_selected_character_detail(self.server, session)
+                cid = detail.get("character_id")
+                if (cid and qid in archived_achievement_flags(repo, int(cid))
+                        and rewarded_achievement_replay_enabled(repo)):
+                    with repo.inventory_transaction_scope():
+                        return self._finish_quest(
+                            body, session, force_complete, reward_policy, emit_packets, detail=detail,
+                        )
             return self._finish_quest(body, session, force_complete, reward_policy, emit_packets)
         repo = self.server._repo()
         cid = resolve_selected_character_detail(self.server, session).get("character_id")
         if not cid:
             return self._finish_quest(body, session, force_complete, reward_policy, emit_packets)
+        from game.quest.daily_challenge_repository import DailyChallengeRepository
+
+        DailyChallengeRepository(repo)
         try:
             with repo.inventory_transaction_scope():
                 before = repo.count_inventory_items_by_template(cid, list_type=0, item_ids=[anton_volcano.CELL_ID])
@@ -300,7 +360,8 @@ class FinishQuest0022Service:
             ack = self.server._codec_response(1, 0x0022, build_finish_quest_ack(success=False, error_code=0x16))
             return [ack] if emit_packets else [], "personal volcano quest reward delivery failed"
 
-    def _finish_quest(self, body, session, force_complete, reward_policy, emit_packets):
+    def _finish_quest(self, body, session, force_complete, reward_policy, emit_packets, *, detail=None,
+                      deferred_notifications=None):
         policy = str(reward_policy or "default").strip().lower()
         # Internal completion tickets use state_only: task state, title-book,
         # slot and profession transitions persist, while tangible rewards do not.
@@ -314,7 +375,8 @@ class FinishQuest0022Service:
             emit_packets
         )
         quest_id = parsed.get("quest_id")
-        detail = resolve_selected_character_detail(self.server, session)
+        if detail is None:
+            detail = resolve_selected_character_detail(self.server, session)
         cid = detail.get("character_id")
         job = detail.get("job")
         level = detail.get("level")
@@ -414,12 +476,17 @@ class FinishQuest0022Service:
             body,
             quest_id_layout=str(parsed.get("layout") or ""),
         )
-        from game.quest.achievement_refresh import archived_achievement_flags, is_player_achievement
+        from game.quest.achievement_refresh import (
+            archived_achievement_flags,
+            is_player_achievement,
+            rewarded_achievement_replay_enabled,
+        )
 
         meta = get_quest_index().get_meta(qid)
         replay = is_player_achievement(meta) and qid in archived_achievement_flags(repo, int(cid))
         if replay:
             base += "; achievement_replay=1"
+        suppress_replay_rewards = replay and not rewarded_achievement_replay_enabled(repo)
         answer_count = question_answer_count(meta)
         question_flag = 1
         if answer_count is not None and not force_complete:
@@ -559,6 +626,37 @@ class FinishQuest0022Service:
                     )
                 )
 
+        seek_pairs = []
+        reserved_by_item: dict[int, int] = {}
+        if consume_seeking and meta is not None:
+            required_items: dict[int, int] = {}
+            for item_id, count in seeking_required_pairs(meta):
+                required_items[item_id] = required_items.get(item_id, 0) + count
+            cleanup_items: dict[int, int] = {}
+            for item_id, count in seeking_completion_consume_pairs(meta):
+                cleanup_items[item_id] = cleanup_items.get(item_id, 0) + count
+            if cleanup_items:
+                quest_index = get_quest_index()
+                for _slot, other_qid, _trigger in active_rows:
+                    other_id = int(other_qid) & 0xFFFF
+                    if other_id <= 0 or other_id == qid:
+                        continue
+                    other_meta = quest_index.get_meta(other_id)
+                    if other_meta is not None:
+                        for item_id, count in seeking_completion_consume_pairs(other_meta):
+                            reserved_by_item[item_id] = reserved_by_item.get(item_id, 0) + count
+                owned = repo.count_inventory_items_by_template(int(cid), list_type=0, item_ids=tuple(cleanup_items))
+                available = {item_id: max(0, owned.get(item_id, 0) - reserved_by_item.get(item_id, 0))
+                             for item_id in cleanup_items}
+                if any(available[item_id] < required for item_id, required in required_items.items()):
+                    packets = [self.server._codec_response(1, 0x0022, build_finish_quest_ack(
+                        success=False, error_code=0x16,
+                    ))] if send_ack else []
+                    return packets, base + "; reject=seeking_items"
+                # A capture tool can already have been used. Remove leftover copies only.
+                seek_pairs = [(item_id, min(count, available[item_id])) for item_id, count in cleanup_items.items()
+                              if available[item_id] > 0]
+
         reward = resolve_quest_reward(
             qid,
             player_level=int(level or 1),
@@ -578,11 +676,11 @@ class FinishQuest0022Service:
             gold = env_int("USDOF_GAME_QUEST_FINISH_DEFAULT_GOLD", gold)
         if policy in {"gold_only", "state_only"}:
             exp = 0
-        if policy == "state_only" or replay:
+        if policy == "state_only" or suppress_replay_rewards:
             gold = 0
-        if replay:
+        if suppress_replay_rewards:
             exp = 0
-        grant_rewards = not replay and env_bool("USDOF_GAME_QUEST_GRANT_REWARDS", True)
+        grant_rewards = not suppress_replay_rewards and env_bool("USDOF_GAME_QUEST_GRANT_REWARDS", True)
         grant_items = (
             policy == "default"
             and env_bool("USDOF_GAME_QUEST_GRANT_ITEMS", True)
@@ -602,13 +700,6 @@ class FinishQuest0022Service:
         seeking_gold_spent = 0
         seeking_gold_total = 0
         if consume_seeking:
-            quest_index = get_quest_index()
-            meta_q = quest_index.get_meta(qid)
-            seek_pairs = (
-                seeking_completion_consume_pairs(meta_q)
-                if meta_q is not None
-                else []
-            )
             if seeking_gold_cost > 0:
                 gold_ok, gold_note, seeking_gold_total = repo.spend_wallet_gold(
                     int(cid),
@@ -638,22 +729,6 @@ class FinishQuest0022Service:
                     seeking_gold_total,
                 )
             if seek_pairs:
-                reserved_by_item: dict[int, int] = {}
-                for _slot, other_qid, _trigger in active_rows:
-                    other_id = int(other_qid) & 0xFFFF
-                    if other_id <= 0 or other_id == qid:
-                        continue
-                    other_meta = quest_index.get_meta(other_id)
-                    if other_meta is None:
-                        continue
-                    for other_item_id, other_need in seeking_completion_consume_pairs(
-                        other_meta
-                    ):
-                        iid_other = int(other_item_id) & 0xFFFFFFFF
-                        reserved_by_item[iid_other] = (
-                            int(reserved_by_item.get(iid_other, 0))
-                            + max(0, int(other_need))
-                        )
                 notes_c: list[str] = []
                 for item_id, _need in seek_pairs:
                     keep_count = int(reserved_by_item.get(int(item_id), 0))
@@ -664,6 +739,8 @@ class FinishQuest0022Service:
                         reserved_count=keep_count,
                         list_type=0,
                     )
+                    if not ok_c and deferred_notifications is not None:
+                        raise RuntimeError("ordinary quest item hand-in failed")
                     notes_c.append(cnote if ok_c else "fail:%s" % cnote)
                     for m in muts:
                         slot = int(m.get("slot_index", -1))
@@ -754,6 +831,8 @@ class FinishQuest0022Service:
                         )
                     )
                 return packets, base + "; reject=gold_reward_persist %s" % econ_note
+            elif deferred_notifications is not None:
+                raise RuntimeError("ordinary quest economy write failed")
 
         granted: list[tuple[int, int, int]] = []
         mailed: list[tuple[int, int]] = []
@@ -881,6 +960,8 @@ class FinishQuest0022Service:
                 ),
                 count_for_adventure=policy == "default" and not force_complete and not replay,
             )
+        if not ok and deferred_notifications is not None:
+            raise RuntimeError("ordinary quest completion write failed")
 
         if ok:
             post_dependency_updates, post_dependency_note = (
@@ -909,9 +990,11 @@ class FinishQuest0022Service:
 
         finished_quest_ids: tuple[int, ...] = ()
         quest_snapshot = None
-        if ok:
+        if ok and emit_packets:
             quest_snapshot = _quest_completion.load_finished_quest_snapshot(repo, int(cid))
             finished_quest_ids = quest_snapshot.finished_quest_ids
+        elif ok:
+            finished_quest_ids = _quest_completion.load_finished_quest_ids(repo, int(cid))
         clear_grade_event_note = "daily_clear_grade_event=not_armed"
         clear_grade_daily_ids: tuple[int, ...] = ()
         claimed_clear_grade_ids: tuple[int, ...] = ()
@@ -970,15 +1053,15 @@ class FinishQuest0022Service:
             is_time_fragment_reward_quest,
         )
 
-        personality_reward_refresh = qid in get_personality_reward_index()
-        time_fragment_reward_refresh = is_time_fragment_reward_quest(
+        personality_reward_refresh = emit_packets and qid in get_personality_reward_index()
+        time_fragment_reward_refresh = emit_packets and is_time_fragment_reward_quest(
             qid,
             job_id=int(job or 0),
         )
         special_reward_refresh = bool(
             personality_reward_refresh or time_fragment_reward_refresh
         )
-        map_unlock_refresh = qid in get_quest_index().get_map_unlock_quest_ids()
+        map_unlock_refresh = emit_packets and qid in get_quest_index().get_map_unlock_quest_ids()
 
         packets: list[bytes] = []
         if send_ack and ok:
@@ -991,7 +1074,7 @@ class FinishQuest0022Service:
                 _job_change = load_chain("helper-job_change.py")
                 packets.append(
                     _job_change.pack_job_change_skillinfo(
-                        self.server,
+                        self.server, character_id=int(cid),
                         skills=profession_result.skills,
                         remaining_sp=profession_result.remaining_sp,
                         remaining_tp=profession_result.remaining_tp,
@@ -1176,7 +1259,7 @@ class FinishQuest0022Service:
                 if env_bool("USDOF_GAME_QUEST_PROFESSION_POST_ACK_SKILLINFO", False):
                     packets.append(
                         _job_change.pack_job_change_skillinfo(
-                            self.server,
+                            self.server, character_id=int(cid),
                             skills=profession_result.skills,
                             remaining_sp=profession_result.remaining_sp,
                             remaining_tp=profession_result.remaining_tp,
@@ -1314,94 +1397,102 @@ class FinishQuest0022Service:
             profession_refresh = bool(
                 profession_result is not None and profession_result.ok
             )
-            if env_bool("USDOF_GAME_QUEST_FINISH_DELAYED_USERINFO1", True) and (
-                profession_refresh
-                or exp
-                or gold
-                or slot_expansion_refresh
-                or personality_reward_refresh
-                or time_fragment_reward_refresh
-            ):
-                # Rebuild USERINFO1 after progression or profession changes.
-                # 硬约束：equipment 必须带 live 穿戴；空 equip_count 会经
-                # sub_166AED0 清空客户端装备栏（2026-07-21：通关交任务领装后槽全空）。
-                # 副本内默认跳过 delayed U1（mid-dungeon reprime 禁令），经验仍靠 ACK/0025。
-                rec = detail.get("record")
-                in_dungeon = bool(
-                    getattr(session, "in_dungeon_run", False) if session is not None else False
-                )
-                skip_u1_in_dungeon = in_dungeon and not env_bool(
-                    "USDOF_GAME_QUEST_FINISH_DELAYED_USERINFO1_IN_DUNGEON", False
-                )
-                if rec is not None and not skip_u1_in_dungeon:
-                    exp_now, _g, _w, _j, _gr = repo.get_character_economy(int(cid))
-                    equipment = ()
-                    equip_note = "equip=none"
-                    try:
-                        equip_helper = load_chain("helper-userinfo_equipment.py")
-                        equipment, equip_note = equip_helper.resolve_enter_room_equipment(
-                            rec,
-                            enabled=True,
-                            backfill_from_pvf=False,
-                            repo=repo,
-                            prefer_live_db=True,
-                        )
-                    except Exception as equip_exc:
-                        equipment = getattr(rec, "equipped_entries", None) or ()
-                        equip_note = "equip_fallback=%s err=%s" % (
-                            len(equipment),
-                            type(equip_exc).__name__,
-                        )
-                    adventure_progression = calculate_adventure_group_for_character(
-                        repo,
-                        rec,
+            def prepare_delayed_userinfo():
+                if env_bool("USDOF_GAME_QUEST_FINISH_DELAYED_USERINFO1", True) and (
+                    profession_refresh
+                    or exp
+                    or gold
+                    or slot_expansion_refresh
+                    or personality_reward_refresh
+                    or time_fragment_reward_refresh
+                ):
+                    # Rebuild USERINFO1 after progression or profession changes.
+                    # 硬约束：equipment 必须带 live 穿戴；空 equip_count 会经
+                    # sub_166AED0 清空客户端装备栏（2026-07-21：通关交任务领装后槽全空）。
+                    # 副本内默认跳过 delayed U1（mid-dungeon reprime 禁令），经验仍靠 ACK/0025。
+                    rec = detail.get("record")
+                    in_dungeon = bool(
+                        getattr(session, "in_dungeon_run", False) if session is not None else False
                     )
-                    adventure_group_level = int(
-                        adventure_progression.adventure_level
+                    skip_u1_in_dungeon = in_dungeon and not env_bool(
+                        "USDOF_GAME_QUEST_FINISH_DELAYED_USERINFO1_IN_DUNGEON", False
                     )
-                    guild_membership_active = has_active_guild_membership(repo, rec)
-                    u1 = build_userinfo_subtype1_min(
-                        rec,
-                        exp=int(exp_now),
-                        entry_flag=0,
-                        skills=(
-                            profession_result.skills if profession_refresh else None
-                        ),
-                        equipment=equipment,
-                        finished_quest_ids=finished_quest_ids,
-                        adventure_group_level=adventure_group_level,
-                        guild_membership_active=guild_membership_active,
-                        collection_repo=repo,
-                    )
-                    delayed.append(
-                        (
-                            self.server._codec_response(0, 0x0002, u1),
-                            "finish delayed 0x0002 userinfo1 exp=%s equip_n=%s skill_n=%s %s "
-                            "time_fragments=%s adventure_level=%s %s"
-                            % (
-                                exp_now,
+                    if rec is not None and not skip_u1_in_dungeon:
+                        exp_now, _g, _w, _j, _gr = repo.get_character_economy(int(cid))
+                        equipment = ()
+                        equip_note = "equip=none"
+                        try:
+                            equip_helper = load_chain("helper-userinfo_equipment.py")
+                            equipment, equip_note = equip_helper.resolve_enter_room_equipment(
+                                rec,
+                                enabled=True,
+                                backfill_from_pvf=False,
+                                repo=repo,
+                                prefer_live_db=True,
+                            )
+                        except Exception as equip_exc:
+                            equipment = getattr(rec, "equipped_entries", None) or ()
+                            equip_note = "equip_fallback=%s err=%s" % (
                                 len(equipment),
-                                (
-                                    len(profession_result.skills)
-                                    if profession_refresh
-                                    else 0
-                                ),
-                                equip_note,
-                                time_fragment_count,
-                                adventure_group_level,
-                                quest_snapshot.describe() if quest_snapshot else "quest_snapshot=none",
+                                type(equip_exc).__name__,
+                            )
+                        adventure_progression = calculate_adventure_group_for_character(
+                            repo,
+                            rec,
+                        )
+                        adventure_group_level = int(
+                            adventure_progression.adventure_level
+                        )
+                        guild_membership_active = has_active_guild_membership(repo, rec)
+                        u1 = build_userinfo_subtype1_min(
+                            rec,
+                            exp=int(exp_now),
+                            entry_flag=0,
+                            skills=(
+                                profession_result.skills if profession_refresh else None
                             ),
+                            equipment=equipment,
+                            finished_quest_ids=finished_quest_ids,
+                            adventure_group_level=adventure_group_level,
+                            guild_membership_active=guild_membership_active,
+                            collection_repo=repo,
                         )
-                    )
-                    delayed.extend(
-                        pack_guild_membership_status_rows(
-                            self.server,
-                            guild_membership_active,
+                        delayed.append(
+                            (
+                                self.server._codec_response(0, 0x0002, u1),
+                                "finish delayed 0x0002 userinfo1 exp=%s equip_n=%s skill_n=%s %s "
+                                "time_fragments=%s adventure_level=%s %s"
+                                % (
+                                    exp_now,
+                                    len(equipment),
+                                    (
+                                        len(profession_result.skills)
+                                        if profession_refresh
+                                        else 0
+                                    ),
+                                    equip_note,
+                                    time_fragment_count,
+                                    adventure_group_level,
+                                    quest_snapshot.describe() if quest_snapshot else "quest_snapshot=none",
+                                ),
+                            )
                         )
-                    )
-                # skip_u1_in_dungeon：不入 delayed（mid-dungeon 禁 U1 reprime）
-            if delayed and hasattr(self.server, "queue_delayed_response_packets"):
-                self.server.queue_delayed_response_packets(delayed)
+                        delayed.extend(
+                            pack_guild_membership_status_rows(
+                                self.server,
+                                guild_membership_active, session=session,
+                            )
+                        )
+                    # skip_u1_in_dungeon：不入 delayed（mid-dungeon 禁 U1 reprime）
+            def queue_notifications():
+                prepare_delayed_userinfo()
+                if delayed and hasattr(self.server, "queue_delayed_response_packets"):
+                    self.server.queue_delayed_response_packets(delayed)
+
+            if deferred_notifications is not None:
+                deferred_notifications.append(queue_notifications)
+            else:
+                queue_notifications()
 
             return packets, (
                 "%s; finished_persist=%s; reward=%s exp=%s gold=%s items=%s mailed=%s "

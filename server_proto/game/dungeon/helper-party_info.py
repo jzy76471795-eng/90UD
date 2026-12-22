@@ -188,6 +188,15 @@ def build_current_namespace_party_clear(*, party_id: int) -> bytes:
     return struct.pack('<HHHBBB', 1, 0, party_id, 0, 0, 3)
 
 
+def build_temporary_solo_party_clear() -> bytes:
+    """Retire the solo actor namespace record without a party disband notice."""
+    body = bytearray(build_current_namespace_party_clear(party_id=1))
+    # Stage3 reads and discards this byte. The paired assist uses it only
+    # at the native party notice branch.
+    body[7] = 0xA7
+    return bytes(body)
+
+
 def build_current_namespace_party_slots(**kwargs) -> bytes:
     """Publish every slot, including the native 0xFFFF empty-slot sentinel.
 

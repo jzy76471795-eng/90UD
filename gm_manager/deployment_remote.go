@@ -3,11 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"golang.org/x/sys/windows"
+	"io"
 	_ "modernc.org/sqlite"
 	"net/url"
 	"newadmin/internal/adminapi"
@@ -17,12 +19,39 @@ import (
 )
 
 type managerBackup struct {
-	RuntimeSHA  string `json:"runtime_sha256"`
-	Directory   string `json:"directory"`
-	BinarySHA   string `json:"binary_sha256"`
-	DatabaseSHA string `json:"database_sha256"`
-	ConfigSHA   string `json:"config_sha256"`
-	Endpoint    string `json:"endpoint"`
+	RuntimeSHA     string `json:"runtime_sha256"`
+	Directory      string `json:"directory"`
+	BinarySHA      string `json:"binary_sha256"`
+	DatabaseSHA    string `json:"database_sha256"`
+	DatabaseFile   string `json:"database_file,omitempty"`
+	DatabaseFormat string `json:"database_format,omitempty"`
+	ConfigSHA      string `json:"config_sha256"`
+	Endpoint       string `json:"endpoint"`
+}
+
+func checkMySQLBackup(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	header := make([]byte, len("-- MySQL dump"))
+	if _, err = io.ReadFull(file, header); err != nil || string(header) != "-- MySQL dump" {
+		return fmt.Errorf("本机 MySQL 备份缺少 SQL 导出签名")
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	tailStart := max(0, info.Size()-1024)
+	if _, err = file.Seek(tailStart, io.SeekStart); err != nil {
+		return err
+	}
+	tail, err := io.ReadAll(io.LimitReader(file, 1024))
+	if err != nil || !bytes.Contains(tail, []byte("-- Dump completed on ")) {
+		return fmt.Errorf("本机 MySQL 备份缺少导出完成标记")
+	}
+	return nil
 }
 
 func privateDirectory(path string) error {
@@ -87,11 +116,21 @@ func backupManager(ctx context.Context, c *adminapi.Client) (managerBackup, erro
 	if err = checkRuntimeArchive(runtimePath); err != nil {
 		return result, err
 	}
-	database := filepath.Join(result.Directory, "players.db")
+	var status adminapi.Status
+	if err = c.Do(ctx, "GET", "/manage/v1/status", "", nil, &status); err != nil {
+		return result, err
+	}
+	result.DatabaseFile, result.DatabaseFormat = "players.db", "sqlite"
+	verifyDatabase := checkBackupDatabase
+	if status.WriteMode == "mysql" || status.WriteMode == "mysql_rehearsal" {
+		result.DatabaseFile, result.DatabaseFormat = "players.mysql.sql", "mysql-sql"
+		verifyDatabase = checkMySQLBackup
+	}
+	database := filepath.Join(result.Directory, result.DatabaseFile)
 	if result.DatabaseSHA, err = c.Download(ctx, "/manage/v1/database/snapshot", database); err != nil {
 		return result, err
 	}
-	if err = checkBackupDatabase(database); err != nil {
+	if err = verifyDatabase(database); err != nil {
 		return result, err
 	}
 	raw, _ := json.MarshalIndent(result, "", "  ")
@@ -99,6 +138,10 @@ func backupManager(ctx context.Context, c *adminapi.Client) (managerBackup, erro
 	return result, err
 }
 func (d *deploymentUI) backup() {
+	if d.updating {
+		d.output.SetText("当前部署正在核对本机备份和服务器状态。")
+		return
+	}
 	d.button.SetEnabled(false)
 	var backup managerBackup
 	managerJob("一键部署", "下载本机一致备份", func(c *adminapi.Client) error {
@@ -115,6 +158,15 @@ func (d *deploymentUI) backup() {
 	})
 }
 func (d *deploymentUI) deploy() {
+	if d.updating {
+		d.output.SetText("正在核对当前部署，请等待本次操作回执。")
+		return
+	}
+	credentials, err := winRMCredentialPath(d.winRM.Text())
+	if err != nil {
+		d.output.SetText(err.Error())
+		return
+	}
 	source := d.source.Text()
 	newSHA, err := sha256File(source)
 	if err != nil {
@@ -129,6 +181,8 @@ func (d *deploymentUI) deploy() {
 		return
 	}
 	d.button.SetEnabled(false)
+	d.updating = true
+	d.output.SetText("正在下载备份并校验独立 GM 更新条件…")
 	id := adminapi.NewRequestID()
 	var receipt adminapi.Receipt
 	managerJob("一键部署", "更新独立GM", func(c *adminapi.Client) error {
@@ -139,18 +193,34 @@ func (d *deploymentUI) deploy() {
 		if err != nil {
 			return err
 		}
-		raw, _ := json.Marshal(map[string]string{"id": id, "endpoint": c.Endpoint(), "backup": backup.Directory})
-		if err = os.WriteFile(d.pendingPath(), raw, 0600); err != nil {
+		reserve := func() error {
+			raw, _ := json.Marshal(map[string]string{"id": id, "endpoint": c.Endpoint(), "backup": backup.Directory})
+			reservation, err := os.OpenFile(d.pendingPath(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				return fmt.Errorf("本机已有待核对的部署请求，或请求记录目录不可写")
+			}
+			_, err = reservation.Write(raw)
+			if closeErr := reservation.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				_ = os.Remove(d.pendingPath())
+			}
 			return err
 		}
-		if err = deployUsingWinRM(ctx, c, source, newSHA, id, backup, &receipt); err != nil {
+		if err = deployUsingWinRM(ctx, c, source, newSHA, id, credentials, backup, reserve, &receipt); err != nil {
 			return err
 		}
 		return waitDeployment(ctx, c, id, &receipt)
 	}, func(err error) {
+		d.updating = false
 		d.button.SetEnabled(true)
 		if err != nil {
-			d.output.SetText(err.Error() + "\r\n请求：" + id + "\r\n请查询原部署回执。")
+			msg := err.Error()
+			if _, pendingErr := os.Stat(d.pendingPath()); pendingErr == nil {
+				msg += "\r\n请查询原部署回执。"
+			}
+			d.output.SetText(msg)
 			return
 		}
 		_ = os.Remove(d.pendingPath())
@@ -182,6 +252,10 @@ func (d *deploymentUI) pendingPath() string {
 	return filepath.Join(localDataDirectory(), "pending-deployment.json")
 }
 func (d *deploymentUI) receipt() {
+	if d.updating {
+		d.output.SetText("正在核对当前部署，请等待本次操作回执。")
+		return
+	}
 	raw, err := os.ReadFile(d.pendingPath())
 	if err != nil {
 		d.output.SetText("没有本机待核对部署请求。")

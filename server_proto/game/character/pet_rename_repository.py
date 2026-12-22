@@ -108,7 +108,8 @@ def rename_equipped_creature(
 
     try:
         with repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             character = conn.execute(
                 "SELECT 1 FROM characters "
                 "WHERE character_id = ? AND delete_flag = 0 LIMIT 1",
@@ -149,20 +150,21 @@ def rename_equipped_creature(
                 return False, "pet_changed", detail
 
             state = conn.execute(
-                "SELECT 1 FROM character_creatures "
+                "SELECT creature_text FROM character_creatures "
                 "WHERE character_id = ? AND creature_key = ? LIMIT 1",
                 (cid, creature_key),
             ).fetchone()
             if state is None:
                 return False, "pet_state_missing", detail
 
-            renamed = conn.execute(
-                "UPDATE character_creatures SET creature_text = ? "
-                "WHERE character_id = ? AND creature_key = ?",
-                (sqlite3.Binary(raw_name), cid, creature_key),
-            )
-            if int(renamed.rowcount or 0) != 1:
-                raise _PetRenameRollback("creature_update_lost")
+            if state[0] is None or bytes(state[0]) != raw_name:
+                renamed = conn.execute(
+                    "UPDATE character_creatures SET creature_text = ? "
+                    "WHERE character_id = ? AND creature_key = ?",
+                    (sqlite3.Binary(raw_name), cid, creature_key),
+                )
+                if int(renamed.rowcount or 0) != 1:
+                    raise _PetRenameRollback("creature_update_lost")
 
             remaining = original - 1
             if remaining <= 0:

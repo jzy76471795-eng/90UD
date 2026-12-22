@@ -15,11 +15,12 @@ import (
 )
 
 type launcherReward struct {
-	Kind     string `json:"kind"`
-	ItemID   int64  `json:"itemId,omitempty"`
-	ItemName string `json:"itemName,omitempty"`
-	Quantity int64  `json:"quantity,omitempty"`
-	Amount   int64  `json:"amount,omitempty"`
+	Kind        string `json:"kind"`
+	ItemID      int64  `json:"itemId,omitempty"`
+	ItemName    string `json:"itemName,omitempty"`
+	Quantity    int64  `json:"quantity,omitempty"`
+	Amount      int64  `json:"amount,omitempty"`
+	SeasonStart int64  `json:"seasonStart,omitempty"`
 }
 type launcherCDK struct {
 	id, enabled                         int
@@ -76,6 +77,10 @@ func launcherValidateRewards(items []launcherReward) error {
 		case "item":
 			if v.ItemID < 1 || v.ItemID > 2000000000 || v.Quantity < 1 || v.Quantity > 9999 || len([]rune(v.ItemName)) > 100 {
 				return fail(409, "CDK_REJECTED", "invalid item reward")
+			}
+		case adventureAdvancedReward:
+			if len(items) != 1 || v.SeasonStart <= 0 || v.ItemID != 0 || v.ItemName != "" || v.Quantity != 0 || v.Amount != 0 {
+				return fail(409, "CDK_REJECTED", "invalid advanced Explorer reward")
 			}
 		default:
 			return fail(409, "CDK_REJECTED", "unknown reward")
@@ -138,6 +143,14 @@ func launcherCDKPrior(ctx context.Context, q launcherQuerier, rid, digest string
 func (l *launcherService) redeem(ctx context.Context, r *http.Request, aid int) (any, error) {
 	return l.redeemWithRefresh(ctx, r, aid, true)
 }
+
+func (l *launcherService) cdkDatabase() *sql.DB {
+	if l.mysqlCDK != nil {
+		return l.mysqlCDK
+	}
+	return l.manager.store.db
+}
+
 func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request, aid int, notify bool) (any, error) {
 	body, err := launcherBody(r, []string{"code", "character_id", "request_id"})
 	if err != nil {
@@ -165,14 +178,22 @@ func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	saved, err := launcherCDKPrior(ctx, l.manager.store.db, rid, digest)
+	db := l.cdkDatabase()
+	transaction := l.manager.store.transaction
+	mysql := l.mysqlCDK != nil
+	if mysql {
+		transaction = func(ctx context.Context, fn func(*sql.Tx) error) error {
+			return mySQLWriteTransaction(ctx, db, fn)
+		}
+	}
+	saved, err := launcherCDKPrior(ctx, db, rid, digest)
 	if err != nil {
 		return nil, err
 	}
 	if saved != nil {
 		return launcherCDKReply(saved), nil
 	}
-	c, err := launcherReadCDK(ctx, l.manager.store.db, strings.ToUpper(code))
+	c, err := launcherReadCDK(ctx, db, strings.ToUpper(code))
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +207,9 @@ func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request
 	}
 	prepared := rewards
 	if needsMetadata {
+		// Decode into a fresh slice so split equipment cannot overwrite the
+		// original reward quantities used to validate the response.
+		prepared = nil
 		if err = l.engine(ctx, "prepare_rewards", map[string]any{"rewards": rewards}, &prepared); err != nil {
 			return nil, err
 		}
@@ -198,7 +222,7 @@ func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request
 		return nil, fail(502, "CDK_REJECTED", "prepared rewards mismatch")
 	}
 	var reply map[string]any
-	err = l.manager.store.transaction(ctx, func(tx *sql.Tx) error {
+	err = transaction(ctx, func(tx *sql.Tx) error {
 		old, e := launcherCDKPrior(ctx, tx, rid, digest)
 		if e != nil {
 			return e
@@ -260,7 +284,7 @@ func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request
 			}
 		}
 		if points > 0 {
-			if _, e = directCredit(ctx, tx, directTarget{account: aid, character: cid}, "cera", points, rid+":points"); e != nil {
+			if _, e = directCreditForBackend(ctx, tx, directTarget{account: aid, character: cid}, "cera", points, rid+":points", mysql); e != nil {
 				return e
 			}
 		}
@@ -269,10 +293,19 @@ func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request
 			title = title[:78]
 		}
 		mails := []int64{}
+		advancedExplorer := false
 		for index, reward := range prepared {
 			var mid any
 			state := "credited"
-			if reward.Kind == "item" || reward.Kind == "gold" {
+			if reward.Kind == adventureAdvancedReward {
+				id, e := l.activateAdventureCDK(ctx, tx, reward, aid, cid, mysql)
+				if e != nil {
+					return e
+				}
+				mid = id
+				mails = append(mails, id)
+				advancedExplorer = true
+			} else if reward.Kind == "item" || reward.Kind == "gold" {
 				gold := int64(0)
 				if reward.Kind == "gold" {
 					gold = reward.Amount
@@ -296,7 +329,19 @@ func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request
 			}
 			mails = append(mails, id)
 		}
-		if _, e = tx.ExecContext(ctx, "UPDATE gmkit_cdks SET used=used+1 WHERE id=?", c.id); e != nil {
+		if mysql {
+			result, e := tx.ExecContext(ctx, "UPDATE gmkit_cdks SET used=used+1 WHERE id=? AND enabled=1 AND (max_uses<=0 OR used<max_uses)", c.id)
+			if e != nil {
+				return e
+			}
+			changed, e := result.RowsAffected()
+			if e != nil {
+				return e
+			}
+			if changed != 1 {
+				return fail(409, "CDK_UNAVAILABLE", "redemption code unavailable")
+			}
+		} else if _, e = tx.ExecContext(ctx, "UPDATE gmkit_cdks SET used=used+1 WHERE id=?", c.id); e != nil {
 			return e
 		}
 		var first any
@@ -304,6 +349,9 @@ func (l *launcherService) redeemWithRefresh(ctx context.Context, r *http.Request
 			first = mails[0]
 		}
 		result := map[string]any{"redemptionId": redemptionID, "points": points, "mailId": first, "mailIds": mails}
+		if advancedExplorer {
+			result["adventureAdvanced"] = true
+		}
 		reply = map[string]any{"message": "兑换奖励已提交", "result": result}
 		if _, e = tx.ExecContext(ctx, "INSERT INTO gmkit_atomic_receipts(id,action,fingerprint,response) VALUES(?,?,?,?)", rid, "cdk.redeem", digest, jsonText(reply)); e != nil {
 			return e
@@ -328,9 +376,13 @@ func launcherSameRewards(a, b []launcherReward) bool {
 		for _, v := range items {
 			key := v.Kind
 			amount := v.Amount
-			if v.Kind == "item" {
+			switch v.Kind {
+			case "item":
 				key += ":" + strconv.FormatInt(v.ItemID, 10)
 				amount = v.Quantity
+			case adventureAdvancedReward:
+				key += ":" + strconv.FormatInt(v.SeasonStart, 10)
+				amount = 1
 			}
 			m[key] += amount
 		}
@@ -363,5 +415,8 @@ func launcherSendMail(ctx context.Context, tx *sql.Tx, cid int, title, body stri
 	return id, err
 }
 func launcherCDKReply(saved map[string]any) map[string]any {
+	if result, ok := saved["result"].(map[string]any); ok && result["adventureAdvanced"] == true {
+		return map[string]any{"message": "高级探险家资格已激活，本赛季内账号共享。", "result": result}
+	}
 	return map[string]any{"message": "兑换成功，奖励邮件已寄至所选角色的游戏内邮箱；点券奖励直接计入账号。", "result": saved["result"]}
 }

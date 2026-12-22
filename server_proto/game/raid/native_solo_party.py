@@ -107,7 +107,8 @@ class NativeSoloParty:
             self._parties.pop(id(session), None)
             self._auto_prepare_paused[id(session)] = key
             self.service.forget_lobby_refresh(session)
-            return packets, 'actual owned native self-party left; raid membership retained'
+            outcome = 'removed' if party is not None else 'already_absent'
+            return packets, 'actual owned native self-party left; raid membership retained seat=' + outcome
 
     def display_group(self, entry, character_id, fallback):
         if len(entry.domain.members) == 1 and entry.domain.members[0].character_id == character_id:

@@ -151,11 +151,33 @@ func (f *grantForm) execute() {
 		f.output.SetText(err.Error())
 		return
 	}
+	f.submitAction(action)
+}
+
+func (f *grantForm) executeDebit() {
+	if f != f.owner.points || !f.owner.debitAvailable || currentManager() == nil || f.scope.CurrentIndex() != 0 {
+		f.output.SetText("扣减仅支持已接入的指定账号普通点券")
+		return
+	}
+	action, err := f.databaseAction()
+	if err != nil {
+		f.output.SetText(err.Error())
+		return
+	}
+	if action.Amount < 1 || action.Amount > 99999999 {
+		f.output.SetText("扣减数量须为 1 到 99999999")
+		return
+	}
+	action.Name = "currency.debit"
+	f.submitAction(action)
+}
+
+func (f *grantForm) submitAction(action adminapi.Action) {
 	if currentManager() == nil {
 		f.output.SetText("请先连接管理服务。")
 		return
 	}
-	if _, err = os.Stat(f.pendingPath()); err == nil {
+	if _, err := os.Stat(f.pendingPath()); err == nil {
 		f.output.SetText("有待核对请求，请先查询原回执。")
 		return
 	}
@@ -163,10 +185,18 @@ func (f *grantForm) execute() {
 	if f.mail {
 		details = f.rewards.bundle().description() + "\r\n正文：" + action.Body
 	}
-	if !walkConfirm(f.owner.window, "确认数据库发放", fmt.Sprintf("范围：%s\r\n目标：%s\r\n%s\r\n此操作直接追加数据库资产，在线显示可能需要重新登录。\r\n是否提交？", f.scopeNames()[f.scope.CurrentIndex()], action.Target, details)) {
+	title := "确认数据库发放"
+	effect := "此操作直接追加数据库资产，在线显示可能需要重新登录。"
+	if action.Name == "currency.debit" {
+		title = "确认扣减普通点券"
+		details = fmt.Sprintf("扣减普通点券：%d", action.Amount)
+		effect = "操作将从指定账号扣减普通点券，余额不足会被拒绝。"
+	}
+	if !walkConfirm(f.owner.window, title, fmt.Sprintf("范围：%s\r\n目标：%s\r\n%s\r\n%s\r\n是否提交？", f.scopeNames()[f.scope.CurrentIndex()], action.Target, details, effect)) {
 		return
 	}
 	f.send.SetEnabled(false)
+	f.refreshDebit()
 	id := adminapi.NewRequestID()
 	var receipt adminapi.Receipt
 	managerJob("账号管理", f.title, func(c *adminapi.Client) error {
@@ -180,6 +210,7 @@ func (f *grantForm) execute() {
 		return c.Do(context.Background(), "POST", "/manage/v1/actions", id, action, &receipt)
 	}, func(err error) {
 		f.send.SetEnabled(true)
+		f.refreshDebit()
 		if err != nil {
 			if failure, ok := err.(*adminapi.ClientError); ok && !failure.Unknown {
 				_ = os.Remove(f.pendingPath())
@@ -189,7 +220,11 @@ func (f *grantForm) execute() {
 		}
 		_ = os.Remove(f.pendingPath())
 		f.output.SetText(fmt.Sprintf("请求：%s\r\n结果：%s\r\n%s", receipt.RequestID, receipt.State, receipt.Message))
-		logUIAction("账号管理", f.title, action.Target, receipt.Message)
+		auditAction := f.title
+		if action.Name == "currency.debit" {
+			auditAction = "普通点券扣减"
+		}
+		logUIAction("账号管理", auditAction, action.Target, receipt.Message)
 		f.owner.queryAccounts()
 		f.owner.queryCharacters()
 	})

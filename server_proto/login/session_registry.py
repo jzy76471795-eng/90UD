@@ -29,6 +29,7 @@ class _StoredSession:
     token_digest: str
     last_seen_at: float
     revoked: bool = False
+    assist_pickup: bool = False
 
 
 class SessionConflictError(RuntimeError):
@@ -235,6 +236,21 @@ class LoginSessionRegistry:
                 return None
             stored.last_seen_at = now
             return stored.identity
+
+    def set_assist_pickup(self, account_id: int, session_id: str, enabled: bool) -> bool:
+        with self._lock:
+            stored = self._by_digest.get(self._digest_by_account_id.get(account_id, ""))
+            if (stored is None or stored.identity.login_session_id != session_id
+                    or stored.identity.expires_at <= time.time()):
+                return False
+            stored.assist_pickup = enabled
+            return True
+
+    def assist_pickup_enabled(self, account_id: int, session_id: str) -> bool:
+        with self._lock:
+            stored = self._by_digest.get(self._digest_by_account_id.get(account_id, ""))
+            return bool(stored and stored.assist_pickup and stored.identity.login_session_id == session_id
+                        and stored.identity.expires_at > time.time())
 
     def authenticate_native_from_peer(self, session_id, nonce, proof, remote_ip):
         """A valid per-stream proof identifies modern clients across NAT exits.

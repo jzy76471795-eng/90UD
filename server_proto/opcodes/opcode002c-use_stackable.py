@@ -39,15 +39,29 @@ S4/90 普通消耗：成功只回 class1 ACK（客户端本地扣 1），**不**
 from __future__ import annotations
 
 from contextlib import nullcontext
+import sqlite3
 import struct
+from game.shop.new_year_gift import (
+    NEW_YEAR_FORTUNE_BAG_ID,
+    NEW_YEAR_RANDOM_BOX_IDS,
+    NEW_YEAR_SECONDARY_BOX_ID,
+)
+from secrets import randbelow
+from time import monotonic, time
+from game.character.random_title_enchant import RANDOM_TITLE_BEAD_IDS
+from game.character.sao_crystal_light import (
+    CRYSTAL_LIGHT_ITEM_ID, GM_PRIVILEGE_ITEM_ID, activate_crystal_light,
+)
 from typing import Any
 
 from game.chain_loader import load_chain
 from game.character import exp_bonus_consumable as _exp_bonus_consumable
 from game.character import experience_consumable as _experience_consumable
-from game.character.item_metadata import resolve_item_metadata
+from game.character.item_metadata import EPIC_PRODUCTION_PLUS_COUNT, resolve_item_metadata
+from game.character.character_db import InventoryGrantSpec
 from game.character.personal_safe_ticket import SEASON_SAFE_TICKET
 from game.character.collectbox_buff import COLLECTION_EXTENSION_TICKET, CollectionBoxes, FeatureError, load_catalog
+from game.quest import adventure_reward_items
 from game.quest.quest_common import env_bool
 from game.quest.quest_residual import (
     apply_used_item_to_active_quests,
@@ -61,6 +75,14 @@ from game.quest.quest_session import (
     resolve_selected_character_detail,
 )
 
+_COUPON_SETTLEMENT_ERRORS = (adventure_reward_items.CouponRejected, sqlite3.Error)
+try:
+    from pymysql import MySQLError
+except ImportError:
+    pass
+else:
+    _COUPON_SETTLEMENT_ERRORS += (MySQLError,)
+
 _payloads = load_chain("helper-dungeon_payloads.py")
 build_item_list_update_000e = _payloads.build_item_list_update_000e
 build_item_list_clear_slot_000e = _payloads.build_item_list_clear_slot_000e
@@ -68,6 +90,29 @@ build_item_list_clear_slot_000e = _payloads.build_item_list_clear_slot_000e
 _tower_inventory = load_chain("helper-death_tower_inventory.py")
 _skill_point_books = load_chain("helper-skill_point_books.py")
 skill_point_book_effect = _skill_point_books.skill_point_book_effect
+
+# Original PVF [chn random image percent] weights and reward item IDs.
+LEGACY_FAIRY_TAIL_BAG_IDS = frozenset((2682802, 2682806))
+UNLIMITED_WAREHOUSE_OWL_ID = 51
+UNLIMITED_WAREHOUSE_OWL_COOLDOWN_SECONDS = 3
+_CNY_FIREWORKS = {
+    10008554: ((30000, None), (30000, None), (39000, None), (1000, 10008555)),
+    490700711: ((30000, None), (30000, None), (39000, None), (1000, 490700712)),
+    490701730: ((99000, None), (1000, 490701733)),
+}
+
+
+def _draw_cny_firework(item_id: int, draw: Any) -> int | None:
+    branches = _CNY_FIREWORKS[item_id]
+    total = sum(weight for weight, _ in branches)
+    cursor = draw(total)
+    if not 0 <= cursor < total:
+        raise ValueError("firework_roll_out_of_range")
+    for weight, reward in branches:
+        if cursor < weight:
+            return reward
+        cursor -= weight
+    raise ValueError("firework_weight_invalid")
 
 
 def parse_use_stackable_body(plain: bytes) -> dict[str, Any] | None:
@@ -167,8 +212,124 @@ def _session_hardcore(session: Any) -> bool:
 
 
 class UseStackable002CService:
-    def __init__(self, server: Any) -> None:
+    def __init__(self, server: Any, *, firework_draw: Any = randbelow) -> None:
         self.server = server
+        self._firework_draw = firework_draw
+
+    def _handle_unlimited_warehouse_owl(self, parsed, repo, character_id, session, base):
+        slot = parsed["slot_index"]
+        list_type = parsed["list_type"]
+        instance = parsed["instance_value"]
+        item_id = UNLIMITED_WAREHOUSE_OWL_ID
+
+        def reject(reason):
+            ack = build_use_stackable_ack_error(
+                list_type=list_type, item_template_id=item_id, instance_value=instance,
+            )
+            packet, mode = self._emit(1, 0x002C, ack)
+            return [packet], f"{base}; reject=unlimited_warehouse_owl:{reason}; ACK_fail/{mode}"
+
+        if list_type != 0 or slot < 2 or not _in_dungeon_run(session):
+            return reject("requires_dungeon_main_inventory")
+        account_id = int(getattr(session, "account_id", 0) or 0)
+        if account_id <= 0 or repo.get_account_id_for_character(character_id) != account_id:
+            return reject("not_character_owner")
+        metadata = resolve_item_metadata(item_id)
+        if not metadata.is_stackable or metadata.stackable_type != "[unlimited waste] 0":
+            return reject("unexpected_pvf_type")
+
+        now = monotonic()
+        previous = getattr(session, "unlimited_warehouse_owl_used_at", None)
+        generation = getattr(session, "chat_selection_generation", 0)
+        if (previous is not None and previous[:2] == (character_id, generation)
+                and now - previous[2] < UNLIMITED_WAREHOUSE_OWL_COOLDOWN_SECONDS):
+            return reject("cooldown")
+        row = repo.get_inventory_item_at(character_id, list_type=0, slot_index=slot)
+        if row is None or row["item_template_id"] != item_id or not row["stack_count"]:
+            return reject("source_not_owned")
+
+        ack = build_use_stackable_ack_ok(
+            slot_index=slot, list_type=0, instance_value=instance or row["stack_count"],
+            item_template_id=item_id,
+        )
+        packet, mode = self._emit(1, 0x002C, ack)
+        updates, _ = load_chain("helper-random_container.py").build_changed_inventory_refreshes(
+            self.server, repo, character_id=character_id,
+            detail={"changed_slots": {0: (slot,)}, "changed_list_types": (0,)},
+            now_unix=int(time()),
+        )
+        complete, _ = self._emit(0, 0x0012, _payloads.build_quiet_inventory_completion_0012())
+        session.unlimited_warehouse_owl_used_at = (character_id, generation, now)
+        return [packet, *updates, complete], (
+            f"{base}; unlimited_warehouse_owl kept={row['stack_count']}; ACK_ok/{mode}"
+        )
+
+    def _handle_cny_firework(
+        self, parsed: dict[str, Any], *, repo: Any, character_id: int, session: Any, base: str,
+    ) -> tuple[list[bytes], str]:
+        item_id = int(parsed["item_template_id"])
+        slot = int(parsed["slot_index"])
+        instance = int(parsed["instance_value"])
+        list_type = int(parsed["list_type"])
+
+        def reject(reason: str) -> tuple[list[bytes], str]:
+            body = build_use_stackable_ack_error(
+                list_type=list_type, item_template_id=item_id, instance_value=instance,
+            )
+            packet, mode = self._emit(1, 0x002C, body)
+            return [packet], f"{base}; reject=cny_firework:{reason}; ACK_fail/{mode}"
+
+        if list_type != 0:
+            return reject("main_inventory_required")
+        account_id = int(getattr(session, "account_id", 0) or 0)
+        if account_id <= 0 or repo.get_account_id_for_character(character_id) != account_id:
+            return reject("not_character_owner")
+        firework = resolve_item_metadata(item_id)
+        source_type = str(firework.stackable_type or "").casefold().split("]", 1)[0] + "]"
+        allowed_types = ("[random reward item]", "[waste]")
+        if not firework.is_stackable or source_type not in allowed_types:
+            return reject("unsupported_source_type")
+
+        reward = _draw_cny_firework(item_id, self._firework_draw)
+        if reward is None:
+            ok, note, detail = repo.consume_stackable_at(
+                character_id, list_type=0, slot_index=slot, expected_item_id=item_id, count=1,
+            )
+            remaining = detail.get("remaining", 0)
+            refresh = {"changed_slots": {0: (slot,)}, "changed_list_types": (0,)}
+        else:
+            reward_meta = resolve_item_metadata(reward)
+            if not reward_meta.is_stackable or not str(reward_meta.stackable_type or "").casefold().startswith("[booster]"):
+                return reject("missing_reward_box")
+            ok, note, detail = repo.open_cera_package(
+                account_id=account_id,
+                character_id=character_id,
+                source_slot=slot,
+                expected_package_item_id=item_id,
+                source_metadata=firework,
+                allowed_source_types=allowed_types,
+                grants=(InventoryGrantSpec(reward, 1, metadata=reward_meta),),
+            )
+            remaining = detail.get("source_remaining", 0)
+            refresh = detail
+        if not ok:
+            return reject(note)
+
+        body = build_use_stackable_ack_ok(
+            slot_index=slot, list_type=0, instance_value=instance or (1+int(remaining)),
+            item_template_id=item_id,
+        )
+        packet, mode = self._emit(1, 0x002C, body)
+        packets = [packet]
+        # Use settled rows so a newly inserted box can safely reuse the consumed slot.
+        updates, update_notes = load_chain("helper-random_container.py").build_changed_inventory_refreshes(
+            self.server, repo, character_id=character_id, detail=refresh, now_unix=int(time()),
+        )
+        packets.extend(updates)
+        if _in_dungeon_run(session):
+            completion, _ = self._emit(0, 0x0012, _payloads.build_quiet_inventory_completion_0012())
+            packets.append(completion)
+        return packets, f"{base}; cny_firework reward={reward} source_remaining={remaining}; ACK_ok/{mode}; {update_notes}"
 
     def _emit(self, flag: int, opcode: int, body: bytes, mode: str = "codec") -> tuple[bytes, str]:
         mode_norm = (mode or "codec").strip().lower()
@@ -235,7 +396,7 @@ class UseStackable002CService:
         packet_e, mode_e = self._emit(0, 0x000E, body_e)
         packets.append(packet_e)
 
-        completion_body = struct.pack("<H", 0)
+        completion_body = _payloads.build_quiet_inventory_completion_0012()
         packet_done, mode_done = self._emit(0, 0x0012, completion_body)
         packets.append(packet_done)
         return packets, (
@@ -396,17 +557,60 @@ class UseStackable002CService:
             return [pkt], base + "; skip=no_cid; ACK_fail/%s" % mode
 
         repo = self.server._repo()
+        if req_item == UNLIMITED_WAREHOUSE_OWL_ID:
+            return self._handle_unlimited_warehouse_owl(parsed, repo, cid, session, base)
+        if req_item in _CNY_FIREWORKS:
+            return self._handle_cny_firework(parsed, repo=repo, character_id=cid, session=session, base=base)
+        if req_item == NEW_YEAR_FORTUNE_BAG_ID and list_type == 0:
+            def acknowledge(ok: bool) -> bytes:
+                if ok:
+                    ack = build_use_stackable_ack_ok(
+                        slot_index=slot, list_type=list_type,
+                        instance_value=instance, item_template_id=req_item,
+                    )
+                else:
+                    ack = build_use_stackable_ack_error(
+                        list_type=list_type, item_template_id=req_item, instance_value=instance,
+                    )
+                return self._emit(1, 0x002C, ack)[0]
+
+            def complete() -> bytes:
+                return self._emit(0, 0x0012, _payloads.build_quiet_inventory_completion_0012())[0]
+
+            return self.server.use_random_box_item_00d0.open_fortune_bag_from_stackable(
+                box_slot=slot, session=session, acknowledge=acknowledge,
+                complete=complete if _in_dungeon_run(session) else None,
+            )
         # add-fatigue uses the independently observed C1/0204 action 0x36.
         # Do not let the generic drink path consume a potion without its effect.
         dedicated_actions = {
+            EPIC_PRODUCTION_PLUS_COUNT: "epic_production_unavailable",
             "[add fatigue]": "fatigue_requires_0204",
             "[character name change]": "rename_requires_01fe",
             "[cargo transport stone]": "cargo_transport_requires_022e",
+            "[limited cube]": "limited_cube_requires_0152",
+            "[add battleship dungeon enter count]": "national_day_battleship_entry_unavailable",
         }
-        reason = ("zero_template" if req_item == 0 else
+        # A legacy skill-style voucher must never fall through to a generic drink.
+        reason = ("legacy_skill_style_voucher" if req_item == 821 else
+                  "zero_template" if req_item == 0 else
                   dedicated_actions.get(resolve_item_metadata(req_item & 0xFFFFFFFF).action_type))
+        if req_item in NEW_YEAR_RANDOM_BOX_IDS:
+            reason = "new_year_random_box_requires_00d0"
+        elif req_item == NEW_YEAR_SECONDARY_BOX_ID:
+            reason = "new_year_secondary_reward_table_unavailable"
+        if req_item in LEGACY_FAIRY_TAIL_BAG_IDS:
+            reason = "fairy_tail_historical_material_source_unavailable"
+        if req_item in RANDOM_TITLE_BEAD_IDS:
+            # This request has no target title. Consuming a bead here would leave the title unchanged.
+            reason = "random_title_enchant_requires_target"
+        if req_item == 10015524:
+            # Never spend the assistant through generic consumption without a stall.
+            reason = "disjoint_shop_requires_open"
         if req_item == SEASON_SAFE_TICKET:
             reason = "personal_safe_ticket_requires_0198"
+        if req_item == GM_PRIVILEGE_ITEM_ID:
+            reason = "sao_gm_privilege_original_effect_unavailable"
         if reason:
             ack = build_use_stackable_ack_error(
                 list_type=list_type, item_template_id=req_item, instance_value=instance
@@ -467,7 +671,22 @@ class UseStackable002CService:
             )
         exp_bonus_rule = _exp_bonus_consumable.resolve_exp_bonus_consumable(req_item)
         with self._stage("db_consume"):
-            if req_item == COLLECTION_EXTENSION_TICKET:
+            if req_item in adventure_reward_items.COUPON_IDS:
+                try:
+                    detail = adventure_reward_items.redeem(
+                        self.server, session, int(cid), req_item, list_type, slot, instance, reserved,
+                    )
+                    ok, consume_note = True, "adventure_coupon_redeemed"
+                except _COUPON_SETTLEMENT_ERRORS as exc:
+                    from game.native_chat import system_notice
+
+                    ack = build_use_stackable_ack_error(
+                        list_type=list_type, item_template_id=req_item, instance_value=instance,
+                    )
+                    packet, mode = self._emit(1, 0x002C, ack)
+                    notice = str(exc) if isinstance(exc, adventure_reward_items.CouponRejected) else "兑换失败，请稍后再试。"
+                    return [packet, system_notice(self.server, notice)], base + "; reject=adventure_coupon; ACK_fail/" + mode
+            elif req_item == COLLECTION_EXTENSION_TICKET:
                 try:
                     if (list_type != 0 or _in_dungeon_run(session)
                             or not env_bool("USDOF_COLLECTBOX_BUFF_PREVIEW", False)):
@@ -478,6 +697,11 @@ class UseStackable002CService:
                     ok, consume_note = True, "collectbox_extended"
                 except FeatureError as exc:
                     ok, consume_note, detail = False, str(exc), {}
+            elif req_item == CRYSTAL_LIGHT_ITEM_ID:
+                ok, consume_note, detail = activate_crystal_light(
+                    repo, int(getattr(session, "account_id", 0) or 0), int(cid),
+                    list_type=list_type, slot=int(slot), instance=instance, reserved=parsed["reserved"],
+                )
             elif exp_bonus_rule is not None:
                 ok, consume_note, detail = (
                     _exp_bonus_consumable.activate_exp_bonus_consumable_at(
@@ -569,17 +793,23 @@ class UseStackable002CService:
             # even when entry_count is zero.  ACK+000E alone left that wait
             # armed across leave/re-enter and after the revive wallet refresh,
             # so the client stopped emitting the next C1/002C.
-            completion_body = struct.pack("<H", 0)
+            completion_body = _payloads.build_quiet_inventory_completion_0012()
             pkt_done, mode_done = self._emit(0, 0x0012, completion_body)
             packets.append(pkt_done)
             notes.append(
                 "0012_COMPLETE/%s entry_count=0 clear_inventory_wait" % mode_done
             )
 
+        if req_item == adventure_reward_items.CERA_COUPON:
+            from game.cera_notifications import CERA_BALANCE_OPCODE, build_cera_balance
+
+            packet, _ = self._emit(0, CERA_BALANCE_OPCODE, build_cera_balance(detail["cera_balance"]))
+            packets.append(packet)
+
         if req_item == COLLECTION_EXTENSION_TICKET:
             refresh = load_chain("helper-enter_seria_equip_refresh.py")
             applied, summary = refresh.build_post_settle_equip_refresh_packets(
-                self.server, character_id=int(cid), account_id=account_id, reason="collectbox")
+                self.server, character_id=int(cid), account_id=account_id, reason="collectbox", session=session)
             packets.extend(packet for packet, _ in applied)
             notes.append(summary)
 

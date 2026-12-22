@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,22 +56,75 @@ type reported struct {
 	Probe  map[int]int64 `json:"probe_sizes_ms"`
 }
 type relaySession struct {
-	grant      sessionGrant
-	owner      binding
-	secret     []byte
-	tokenHash  [32]byte
-	created    time.Time
-	tokenUsed  bool
-	closed     atomic.Bool
-	connected  atomic.Bool
-	up, down   *Codec
-	q, probes  *Queue
-	send       sync.Mutex
-	guard      *requestGuard
-	report     reported
-	disconnect func() error
-	udp        *sessionUDP
-	path       attemptPath
+	lan6Retry, rankLAN                     bool
+	mediaBits                              bool
+	peerUDPReference, rankDual, combatPack bool
+	ackBatch, fightPair                    bool
+	roomSource                             bool
+	roomPack                               bool
+	wssScoped                              bool
+	peer6                                  netip.Addr
+	parallelUDP                            bool
+	commitWait                             bool
+	verifiedHairpin                        bool
+	peerRecovery                           bool
+	peerMedia                              bool
+	peerRoom                               bool
+	peerTrial                              bool
+	openingScore                           bool
+	peerReference                          bool
+	peerCompact                            bool
+	grant                                  sessionGrant
+	owner                                  binding
+	secret                                 []byte
+	tokenHash                              [32]byte
+	created                                time.Time
+	tokenUsed                              bool
+	closed                                 atomic.Bool
+	connected                              atomic.Bool
+	httpsLease                             edgeControlLease
+	idleProbeCapable                       atomic.Bool
+	extendedUDPCapable                     atomic.Bool
+	wssProbeCapable                        atomic.Bool
+	stateStreaming                         atomic.Bool
+	stateStreamEnabled                     atomic.Bool
+	partyStateStream                       atomic.Bool
+	standaloneStream                       atomic.Bool
+	udpStandbyCapable                      atomic.Bool
+	compactUDP                             bool
+	edgeHTTPSHTTP2                         bool
+	directSource                           netip.Addr
+	offers                                 peerOffers
+	directWSS                              bool
+	directLAN                              bool
+	directWAN                              bool
+	udpPack                                bool
+	readyWSS                               bool
+	autoPeer                               bool
+	localSlot                              uint16
+	reoffer6                               bool
+	recent6                                [3]recent6
+	reofferWSS                             bool
+	recentWSS                              [3]recentWSS
+	autoLocal                              netip.Addr
+	wanMaps                                mappingTable
+	directIngress                          netip.Addr
+	directWire                             bool
+	peerOnly                               bool
+	wssRepetition                          *wssOrderedReliable
+	directRecovery                         string
+	directRecoveryMu                       sync.Mutex
+	directRecoveryRate                     requestBucket
+	directRequestsMu                       sync.Mutex
+	directRequests                         requestBucket
+	up, down                               *Codec
+	q, probes                              *Queue
+	send                                   sync.Mutex
+	guard                                  *requestGuard
+	report                                 reported
+	disconnect                             func() error
+	udp                                    *sessionUDP
+	path                                   attemptPath
 }
 type registry struct {
 	mu                          sync.RWMutex
@@ -85,6 +139,7 @@ type registry struct {
 	issued                      map[string]issuedRequest
 	authority                   *Authority
 	assemblyBudget, queueBudget *Budget
+	purgedNative                atomic.Uint64
 }
 type issuedRequest struct {
 	fingerprint [32]byte
@@ -103,7 +158,8 @@ func (r *registry) reap(now time.Time) {
 	}
 	expired := make([]uint32, 0)
 	for id, s := range r.byID {
-		if s.closed.Load() || (!s.tokenUsed && now.UnixMilli() >= s.grant.Expires) {
+		if s.closed.Load() || (!s.tokenUsed && now.UnixMilli() >= s.grant.Expires) ||
+			(!s.connected.Load() && s.httpsLease.expired(now)) {
 			expired = append(expired, id)
 		}
 	}
@@ -119,15 +175,23 @@ func newRegistry(key []byte, maxSessions int) *registry {
 	return r
 }
 func (r *registry) purge(ids []uint32) {
+	// Published member maps are immutable. Release the authority lock before
+	// touching codecs, because ingress authorizes frames under the codec lock.
+	r.authority.mu.RLock()
+	members := r.authority.members
+	r.authority.mu.RUnlock()
+	isCurrent := func(h Header) bool { return permitsMemberRoute(members, h) }
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, id := range ids {
-		s:=r.byID[id]
-		if s==nil {continue}
-		s.q.clear()
-		s.probes.clear()
-		s.up.clear()
-		s.down.clear()
+		s := r.byID[id]
+		if s == nil {
+			continue
+		}
+		r.purgedNative.Add(s.q.purgeInactiveRoutes(isCurrent))
+		keepAssembly := func(h Header) bool { return isSessionProbe(h, s.grant.Member) || isCurrent(h) }
+		s.up.purgeInactiveRoutes(keepAssembly)
+		s.down.purgeInactiveRoutes(keepAssembly)
 	}
 }
 func (r *registry) revoke(id uint32) {
@@ -141,7 +205,14 @@ func (r *registry) revoke(id uint32) {
 	r.authority.mu.Lock()
 	if old, ok := r.authority.members[id]; ok {
 		r.authority.tombstones[id] = old.Epoch
-		delete(r.authority.members, id)
+		members := make(map[uint32]Member, len(r.authority.members)-1)
+		for member, row := range r.authority.members {
+			if member != id {
+				members[member] = row
+			}
+		}
+		r.authority.traffic.install(members)
+		r.authority.members = members
 	}
 	delete(r.authority.pending, id)
 	delete(r.authority.allowed, id)

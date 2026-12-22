@@ -1,4 +1,4 @@
-"""SQLite transactions for Stage3 title-book custom storage slots."""
+"""Transactions for Stage3 title-book custom storage slots."""
 from __future__ import annotations
 
 import threading
@@ -17,6 +17,46 @@ _SCHEMA_LOCK = threading.RLock()
 _MAIN_EQUIPMENT_SLOT_MIN = 9
 _MAIN_EQUIPMENT_SLOT_MAX = 64
 _PENDING_MAIN_TTL_SECONDS = 120
+_CUSTOM_FIELDS = (
+    "item_uid", "item_template_id", "item_kind", "stack_count", "instance_value",
+    "durability", "seal_flag", "option_value", "expire_time", "marker_16",
+    "pet_serial_or_handle", "sort_lock_flag", "equipment_lock_id", "extra_json",
+    "original_created_at", "original_updated_at",
+)
+
+
+def _store_slot(conn, table, key, values, timestamp):
+    """Replace only the requested slot, even when item_uid is also unique."""
+    predicate = " AND ".join(f"{column}=?" for column in key)
+    if conn.execute(f"SELECT 1 FROM {table} WHERE {predicate}", tuple(key.values())).fetchone():
+        assignments = ", ".join(f"{column}=?" for column in values)
+        conn.execute(f"UPDATE {table} SET {assignments}, {timestamp}=CURRENT_TIMESTAMP WHERE {predicate}",
+                     (*values.values(), *key.values()))
+    else:
+        columns = ", ".join((*key, *values, timestamp))
+        placeholders = ", ".join("?" for _ in (*key, *values))
+        conn.execute(f"INSERT INTO {table} ({columns}) VALUES ({placeholders}, CURRENT_TIMESTAMP)",
+                     (*key.values(), *values.values()))
+
+
+def _stored_instance(source):
+    values = {column: int(source[column] or 0) for column in _CUSTOM_FIELDS
+              if column not in ("item_kind", "extra_json", "original_created_at", "original_updated_at")}
+    keys = source.keys()
+    values.update(
+        item_kind=str(source["item_kind"] or "equipment"),
+        sort_lock_flag=int(bool(values["sort_lock_flag"])),
+        extra_json=str(source["extra_json"] or "{}"),
+        original_created_at=str(source["created_at"] if "created_at" in keys else source["original_created_at"]),
+        original_updated_at=str(source["updated_at"] if "updated_at" in keys else source["original_updated_at"]),
+    )
+    return values
+
+
+def _pending_is_fresh(conn):
+    if getattr(conn, "dialect", None) == "mysql":
+        return "staged_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ? SECOND)", _PENDING_MAIN_TTL_SECONDS
+    return "datetime(staged_at) >= datetime('now', ?)", f"-{_PENDING_MAIN_TTL_SECONDS} seconds"
 
 
 class TitleBookCustomRepository:
@@ -42,6 +82,13 @@ class TitleBookCustomRepository:
             ensure = getattr(self.character_repo, "_ensure_schema", None)
             if callable(ensure):
                 ensure()
+            if getattr(self.character_repo, "mysql_backend", None) is not None:
+                with self.character_repo.open() as conn:
+                    conn.execute("SELECT book_index FROM character_titlebook_custom_items LIMIT 0")
+                    conn.execute("SELECT equip_slot FROM character_titlebook_equipped_custom_items LIMIT 0")
+                    conn.execute("SELECT staged_at FROM character_titlebook_pending_main_titles LIMIT 0")
+                self.character_repo._titlebook_custom_schema_ready = True
+                return
             with self.character_repo.open() as conn:
                 conn.executescript(
                     """
@@ -223,34 +270,16 @@ class TitleBookCustomRepository:
         enchant_index, enchant_upgrade_count = parse_enchant_state(extra_json)
         amplify_type, amplify_value = parse_amplify_state(extra_json)
         item_id = int(source["item_template_id"])
-        conn.execute(
-            "INSERT INTO character_titlebook_items ("
-            "character_id, category, book_index, item_id, value, attr, durability, "
-            "seal_flag, enchant_index, enchant_upgrade_count, amplify_type, "
-            "amplify_value, source_quest_id, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP) "
-            "ON CONFLICT(character_id, category, book_index) DO UPDATE SET "
-            "item_id=excluded.item_id, value=excluded.value, attr=excluded.attr, "
-            "durability=excluded.durability, seal_flag=excluded.seal_flag, "
-            "enchant_index=excluded.enchant_index, "
-            "enchant_upgrade_count=excluded.enchant_upgrade_count, "
-            "amplify_type=excluded.amplify_type, amplify_value=excluded.amplify_value, "
-            "source_quest_id=0, updated_at=CURRENT_TIMESTAMP",
-            (
-                int(character_id),
-                int(category),
-                int(book_index),
-                item_id,
-                int(source["instance_value"] or item_id),
-                int(source["option_value"] or 0) & 0xFF,
-                int(source["durability"] or 0) & 0xFFFF,
-                int(source["seal_flag"] or 0) & 0xFF,
-                int(enchant_index) & 0xFFFFFFFF,
-                int(enchant_upgrade_count) & 0xFF,
-                int(amplify_type) & 0xFF,
-                int(amplify_value) & 0xFFFF,
-            ),
-        )
+        _store_slot(conn, "character_titlebook_items",
+                    {"character_id": int(character_id), "category": int(category), "book_index": int(book_index)},
+                    {"item_id": item_id, "value": int(source["instance_value"] or item_id),
+                     "attr": int(source["option_value"] or 0) & 0xFF,
+                     "durability": int(source["durability"] or 0) & 0xFFFF,
+                     "seal_flag": int(source["seal_flag"] or 0) & 0xFF,
+                     "enchant_index": int(enchant_index) & 0xFFFFFFFF,
+                     "enchant_upgrade_count": int(enchant_upgrade_count) & 0xFF,
+                     "amplify_type": int(amplify_type) & 0xFF,
+                     "amplify_value": int(amplify_value) & 0xFFFF, "source_quest_id": 0}, "updated_at")
 
     @staticmethod
     def _replace_custom_row(
@@ -261,59 +290,9 @@ class TitleBookCustomRepository:
         book_index: int,
         source: Mapping[str, Any],
     ) -> None:
-        source_keys = set(source.keys())
-        created_at = (
-            source["created_at"]
-            if "created_at" in source_keys
-            else source["original_created_at"]
-        )
-        updated_at = (
-            source["updated_at"]
-            if "updated_at" in source_keys
-            else source["original_updated_at"]
-        )
-        conn.execute(
-            "INSERT INTO character_titlebook_custom_items ("
-            "character_id, category, book_index, item_uid, item_template_id, item_kind, "
-            "stack_count, instance_value, durability, seal_flag, option_value, "
-            "expire_time, marker_16, pet_serial_or_handle, sort_lock_flag, "
-            "equipment_lock_id, extra_json, original_created_at, original_updated_at, "
-            "stored_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "CURRENT_TIMESTAMP) "
-            "ON CONFLICT(character_id, category, book_index) DO UPDATE SET "
-            "item_uid=excluded.item_uid, item_template_id=excluded.item_template_id, "
-            "item_kind=excluded.item_kind, stack_count=excluded.stack_count, "
-            "instance_value=excluded.instance_value, durability=excluded.durability, "
-            "seal_flag=excluded.seal_flag, option_value=excluded.option_value, "
-            "expire_time=excluded.expire_time, marker_16=excluded.marker_16, "
-            "pet_serial_or_handle=excluded.pet_serial_or_handle, "
-            "sort_lock_flag=excluded.sort_lock_flag, "
-            "equipment_lock_id=excluded.equipment_lock_id, extra_json=excluded.extra_json, "
-            "original_created_at=excluded.original_created_at, "
-            "original_updated_at=excluded.original_updated_at, stored_at=CURRENT_TIMESTAMP",
-            (
-                int(character_id),
-                int(category),
-                int(book_index),
-                int(source["item_uid"]),
-                int(source["item_template_id"]),
-                str(source["item_kind"] or "equipment"),
-                int(source["stack_count"] or 0),
-                int(source["instance_value"] or 0),
-                int(source["durability"] or 0),
-                int(source["seal_flag"] or 0),
-                int(source["option_value"] or 0),
-                int(source["expire_time"] or 0),
-                int(source["marker_16"] or 0),
-                int(source["pet_serial_or_handle"] or 0),
-                1 if int(source["sort_lock_flag"] or 0) else 0,
-                int(source["equipment_lock_id"] or 0),
-                str(source["extra_json"] or "{}"),
-                str(created_at),
-                str(updated_at),
-            ),
-        )
+        _store_slot(conn, "character_titlebook_custom_items",
+                    {"character_id": int(character_id), "category": int(category), "book_index": int(book_index)},
+                    _stored_instance(source), "stored_at")
 
     @staticmethod
     def _replace_equipped_custom_row(
@@ -323,59 +302,9 @@ class TitleBookCustomRepository:
         equip_slot: int,
         source: Mapping[str, Any],
     ) -> None:
-        source_keys = set(source.keys())
-        created_at = (
-            source["created_at"]
-            if "created_at" in source_keys
-            else source["original_created_at"]
-        )
-        updated_at = (
-            source["updated_at"]
-            if "updated_at" in source_keys
-            else source["original_updated_at"]
-        )
-        conn.execute(
-            "INSERT INTO character_titlebook_equipped_custom_items ("
-            "character_id, equip_slot, item_uid, item_template_id, item_kind, "
-            "stack_count, instance_value, durability, seal_flag, option_value, "
-            "expire_time, marker_16, pet_serial_or_handle, sort_lock_flag, "
-            "equipment_lock_id, extra_json, original_created_at, original_updated_at, "
-            "equipped_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "CURRENT_TIMESTAMP) "
-            "ON CONFLICT(character_id, equip_slot) DO UPDATE SET "
-            "item_uid=excluded.item_uid, item_template_id=excluded.item_template_id, "
-            "item_kind=excluded.item_kind, stack_count=excluded.stack_count, "
-            "instance_value=excluded.instance_value, durability=excluded.durability, "
-            "seal_flag=excluded.seal_flag, option_value=excluded.option_value, "
-            "expire_time=excluded.expire_time, marker_16=excluded.marker_16, "
-            "pet_serial_or_handle=excluded.pet_serial_or_handle, "
-            "sort_lock_flag=excluded.sort_lock_flag, "
-            "equipment_lock_id=excluded.equipment_lock_id, extra_json=excluded.extra_json, "
-            "original_created_at=excluded.original_created_at, "
-            "original_updated_at=excluded.original_updated_at, "
-            "equipped_at=CURRENT_TIMESTAMP",
-            (
-                int(character_id),
-                int(equip_slot),
-                int(source["item_uid"]),
-                int(source["item_template_id"]),
-                str(source["item_kind"] or "equipment"),
-                int(source["stack_count"] or 0),
-                int(source["instance_value"] or 0),
-                int(source["durability"] or 0),
-                int(source["seal_flag"] or 0),
-                int(source["option_value"] or 0),
-                int(source["expire_time"] or 0),
-                int(source["marker_16"] or 0),
-                int(source["pet_serial_or_handle"] or 0),
-                1 if int(source["sort_lock_flag"] or 0) else 0,
-                int(source["equipment_lock_id"] or 0),
-                str(source["extra_json"] or "{}"),
-                str(created_at),
-                str(updated_at),
-            ),
-        )
+        _store_slot(conn, "character_titlebook_equipped_custom_items",
+                    {"character_id": int(character_id), "equip_slot": int(equip_slot)},
+                    _stored_instance(source), "equipped_at")
 
     def prepare_equipped_custom_for_main(
         self,
@@ -388,7 +317,8 @@ class TitleBookCustomRepository:
         wear = int(equip_slot)
         result = {"prepared": 0, "legacy_migrated": 0, "item_id": 0}
         with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             worn = conn.execute(
                 "SELECT item_id, COALESCE(title_source, 0), "
                 "COALESCE(title_category, -1), COALESCE(title_book_index, -1) "
@@ -482,7 +412,8 @@ class TitleBookCustomRepository:
             "item_uid": 0,
         }
         with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             bag = self._inventory_row_at(conn, cid, slot)
             if bag is None or int(bag["item_template_id"] or 0) & 0xFFFFFFFF != iid:
                 conn.execute(
@@ -531,15 +462,8 @@ class TitleBookCustomRepository:
                 "DELETE FROM character_titlebook_pending_main_titles WHERE item_uid = ?",
                 (item_uid,),
             )
-            conn.execute(
-                "INSERT INTO character_titlebook_pending_main_titles ("
-                "character_id, equip_slot, main_slot, item_uid, item_id, staged_at"
-                ") VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(character_id, equip_slot) DO UPDATE SET "
-                "main_slot=excluded.main_slot, item_uid=excluded.item_uid, "
-                "item_id=excluded.item_id, staged_at=CURRENT_TIMESTAMP",
-                (cid, wear, slot, item_uid, iid),
-            )
+            _store_slot(conn, "character_titlebook_pending_main_titles", {"character_id": cid, "equip_slot": wear},
+                        {"main_slot": slot, "item_uid": item_uid, "item_id": iid}, "staged_at")
             result["captured"] = 1
             result["item_uid"] = item_uid
             return True, "title_0013_main_captured", result
@@ -575,7 +499,8 @@ class TitleBookCustomRepository:
             return False, "invalid_custom_title", result
 
         with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             parent = conn.execute(
                 "SELECT 1 FROM characters WHERE character_id = ? AND delete_flag = 0",
                 (cid,),
@@ -627,13 +552,14 @@ class TitleBookCustomRepository:
                     return False, "custom_swap_return_fail %s" % return_note, result
                 result["fixed_title_returned"] = worn_id
 
+            is_fresh, cutoff_arg = _pending_is_fresh(conn)
             pending = conn.execute(
                 "SELECT main_slot, item_uid, item_id, "
-                "CASE WHEN datetime(staged_at) >= datetime('now', ?) "
+                f"CASE WHEN {is_fresh} "
                 "THEN 1 ELSE 0 END AS is_fresh "
                 "FROM character_titlebook_pending_main_titles "
                 "WHERE character_id = ? AND equip_slot = ?",
-                ("-%s seconds" % _PENDING_MAIN_TTL_SECONDS, cid, wear),
+                (cutoff_arg, cid, wear),
             ).fetchone()
             pending_bag = None
             if pending is not None:
@@ -750,14 +676,15 @@ class TitleBookCustomRepository:
         iid = int(item_id) & 0xFFFFFFFF
         cat = int(category)
         idx = int(book_index)
+        is_fresh, cutoff_arg = _pending_is_fresh(conn)
         pending_rows = conn.execute(
             "SELECT equip_slot, main_slot, item_uid, item_id, staged_at, "
-            "CASE WHEN datetime(staged_at) >= datetime('now', ?) "
+            f"CASE WHEN {is_fresh} "
             "THEN 1 ELSE 0 END AS is_fresh "
             "FROM character_titlebook_pending_main_titles "
             "WHERE character_id = ? AND main_slot = ? AND item_id = ? "
             "ORDER BY equip_slot ASC",
-            ("-%s seconds" % _PENDING_MAIN_TTL_SECONDS, cid, slot, iid),
+            (cutoff_arg, cid, slot, iid),
         ).fetchall()
         if not pending_rows:
             return False, "main_source_missing_or_ambiguous", result
@@ -934,7 +861,8 @@ class TitleBookCustomRepository:
             return False, "invalid_main_title_slot", result
 
         with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             source = self._inventory_row_at(conn, cid, slot)
             if source is None:
                 source_count = conn.execute(
@@ -1062,7 +990,8 @@ class TitleBookCustomRepository:
             return False, "invalid_main_title_slot", result
 
         with self.character_repo.open() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             target = conn.execute(
                 "SELECT 1 FROM character_items "
                 "WHERE character_id = ? AND list_type = 0 AND slot_index = ? LIMIT 1",

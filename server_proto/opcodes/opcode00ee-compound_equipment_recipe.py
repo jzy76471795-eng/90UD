@@ -21,7 +21,7 @@ input and one equipment output enter the transform path.  The source script's
 valueless ``[maintain socket stat]`` marker may be absent from normalized
 reader text, so it is recorded when visible but is not the runtime identity
 gate.  The repository retargets the source row in place and settles every
-other material in the same SQLite transaction.
+other material in the same inventory transaction.
 """
 from __future__ import annotations
 

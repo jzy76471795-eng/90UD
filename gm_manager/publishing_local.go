@@ -125,7 +125,7 @@ func (p *publishingUI) buildDownloader() {
 		p.buildOutput.SetText(err.Error())
 		return
 	}
-	config := downloader.Config{Version: 1, Name: strings.TrimSuffix(name, ".exe"), URL: p.clientURL.Text(), FileName: p.archiveName.Text(), Extract: true, Launcher: strings.ReplaceAll(p.archiveLauncher.Text(), "\\", "/"), AutoStart: true}
+	config := downloader.Config{Version: 1, Name: strings.TrimSuffix(name, ".exe"), URL: p.downloaderURL.Text(), FileName: p.archiveName.Text(), Extract: true, Launcher: strings.ReplaceAll(p.archiveLauncher.Text(), "\\", "/"), AutoStart: true}
 	if err = config.Validate(); err != nil {
 		p.buildOutput.SetText(err.Error())
 		return
@@ -209,19 +209,12 @@ func (p *publishingUI) savePublishing() {
 		p.pvfOutput.SetText(err.Error())
 		return
 	}
-	address, err := checkedDirectURL(p.updateURL.Text())
+	updateURL, clientURL, err := p.readPublishingURLs()
 	if err != nil {
 		p.pvfOutput.SetText(err.Error())
 		return
 	}
-	value := map[string]any{"update_url": address, "client_url": ""}
-	if p.clientURL != nil && p.clientURL.Text() != "" {
-		if _, err = checkedDirectURL(p.clientURL.Text()); err != nil {
-			p.pvfOutput.SetText(err.Error())
-			return
-		}
-		value["client_url"] = p.clientURL.Text()
-	}
+	value := map[string]any{"update_url": updateURL, "client_url": clientURL}
 	var result adminapi.ConfigEntry
 	revision := p.revision
 	saveSequence := p.configRead.saveStarted(p.saveConfigButton)
@@ -259,9 +252,7 @@ func (p *publishingUI) loadPublishing() {
 		}
 		p.revision = result.Revision
 		p.updateURL.SetText(stringValue(result.Value, "update_url"))
-		if p.clientURL != nil {
-			p.clientURL.SetText(stringValue(result.Value, "client_url"))
-		}
+		p.publishedClientURL.SetText(stringValue(result.Value, "client_url"))
 		p.pvfOutput.SetText(fmt.Sprintf("已读取当前玩家版本使用的下载地址，管理配置版本%d。", result.Revision))
 	})
 }

@@ -427,6 +427,7 @@ def generate_passive_object_item_entries(
     items: List[Any],
     *,
     passive_objects: Iterable[Any] = (),
+    room_cell: tuple[int, int] | None = None,
     allow_item: Optional[Callable[[int], bool]] = None,
 ) -> List[Dict[str, Any]]:
     """从 .dgn ``[special passive object item]`` 表 roll **物品掉落条目**。
@@ -516,6 +517,7 @@ def generate_passive_object_item_entries(
                 upgrade_level=0,
                 source="passive_object_item",
                 object_key=int(slot),
+                passive_drop_actor=(*room_cell, obj_index) if room_cell is not None else None,
             )
             drops.append(drop)
             out.append(
@@ -536,6 +538,40 @@ def generate_passive_object_item_entries(
             allow_item=candidate_is_registered,
         )
     return out
+
+
+def _room_cell(session: Any) -> tuple[int | None, int | None]:
+    return getattr(session, "dungeon_cell_x", None), getattr(session, "dungeon_cell_y", None)
+
+
+def mark_passive_drop_visible(session: Any, actor: dict, *, now: float | None = None) -> int:
+    """Release reservations for the special passive that the client broke."""
+    if str(actor.get("kind") or "").lower() != "special_passive":
+        return 0
+    actor_key = (*_room_cell(session), actor.get("packet_index"))
+    if any(type(value) is not int or not 0 <= value <= 255 for value in actor_key):
+        return 0
+
+    # Wait before auto-pickup so the native break animation publishes the item.
+    visible_at = (time.monotonic() if now is None else float(now)) + 0.5
+    released = 0
+    for drop in (getattr(session, "dungeon_drops", None) or {}).values():
+        if drop.passive_drop_actor == actor_key and drop.passive_visible_at is None:
+            drop.passive_visible_at = visible_at
+            released += 1
+    return released
+
+
+def passive_drop_ready(session: Any, drop: DropInfo, *, now: float | None = None) -> bool:
+    """A reserved drop belongs to the current room and a broken building."""
+    actor = drop.passive_drop_actor
+    visible_at = drop.passive_visible_at
+    return (
+        actor is not None
+        and actor[:2] == _room_cell(session)
+        and visible_at is not None
+        and (now is None or visible_at <= now)
+    )
 
 
 def clear_session_drops(session: Any) -> None:

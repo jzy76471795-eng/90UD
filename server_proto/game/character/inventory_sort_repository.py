@@ -144,7 +144,7 @@ def _load_character_rows(
     start_slot: int,
     end_slot: int,
 ) -> list[tuple[int, int, int, int]]:
-    with repo.open() as conn:
+    with repo.open(read_snapshot=True) as conn:
         rows = conn.execute(
             "SELECT item_uid, slot_index, item_template_id, sort_lock_flag "
             "FROM character_items WHERE character_id = ? AND list_type = ? "
@@ -217,8 +217,7 @@ def set_inventory_sort_lock(
         )
 
     repo._ensure_schema()
-    with repo.open() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with repo.inventory_transaction_scope() as conn:
         row = conn.execute(
             "SELECT item_uid, item_template_id, item_kind, sort_lock_flag "
             "FROM character_items WHERE character_id = ? AND list_type = ? "
@@ -384,8 +383,7 @@ def _apply_character_plan(
     stack_snapshot: list[tuple] | None = None,
     merged_counts: dict[int, int] | None = None,
 ) -> None:
-    with repo.open() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with repo.inventory_transaction_scope() as conn:
         current = conn.execute(
             "SELECT item_uid, slot_index, item_template_id, sort_lock_flag "
             "FROM character_items WHERE character_id = ? AND list_type = ? "
@@ -439,8 +437,7 @@ def _apply_account_plan(
     plan: list[tuple[int, int, int, int, int]],
 ) -> None:
     del list_type
-    with repo.open() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with repo.inventory_transaction_scope() as conn:
         repo._ensure_account_cargo_schema(conn)
         current = conn.execute(
             "SELECT item_uid, slot_index, item_template_id "
@@ -488,9 +485,9 @@ def sort_inventory_container(
 ) -> InventorySortResult:
     """Compact one Stage3 inventory segment using cached PVF sort keys.
 
-    PVF metadata resolution is deliberately completed before ``BEGIN IMMEDIATE``.
-    Each unique template is resolved once per attempt, so SQLite write-lock time
-    contains only validated count changes and the two-phase slot update.
+    PVF metadata resolution is completed before the write transaction. Each
+    unique template is resolved once per attempt. The transaction validates the
+    slot snapshot and applies stack changes and the two-phase slot update.
     """
     started = time.perf_counter()
     cid = int(character_id)
@@ -559,7 +556,7 @@ def sort_inventory_container(
             for item_id, metadata in metadata_by_id.items():
                 if metadata.item_kind == "stackable" and metadata.allows_stack_merge:
                     limits[item_id] = min(0xFFFFFFFF, metadata.effective_stack_limit or 0xFFFFFFFF)
-            with repo.open() as conn:
+            with repo.open(read_snapshot=True) as conn:
                 stack_snapshot = _load_consumable_stacks(conn, owner_id, start_slot, end_slot)
             merged_counts = _stack_changes(stack_snapshot, limits)
             # The segment/slot snapshot can become stale between the two reads.

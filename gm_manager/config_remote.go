@@ -244,15 +244,11 @@ func (r *registrationUI) save() {
 }
 func (r *registrationUI) load() {
 	sequence := r.configRead.begin(r.saveConfigButton)
-	codesRevision := r.codesRevision
 	r.revision = 0
 	var result adminapi.ConfigEntry
-	var codes adminapi.Page[adminapi.Code]
+	r.loadCodes(1)
 	managerJob("注册管理", "读取注册规则", func(c *adminapi.Client) error {
-		if err := c.Do(context.Background(), "GET", "/manage/v1/config/registration", "", nil, &result); err != nil {
-			return err
-		}
-		return c.Do(context.Background(), "GET", "/manage/v1/codes?kind=registration&page_size=200", "", nil, &codes)
+		return c.Do(context.Background(), "GET", "/manage/v1/config/registration", "", nil, &result)
 	}, func(err error) {
 		if sequence != r.configRead.sequence {
 			return
@@ -279,20 +275,51 @@ func (r *registrationUI) load() {
 			r.rewardEnabled.SetChecked(boolValue(result.Value, "reward_enabled"))
 			applyReward(r.rewards, result.Value["reward"])
 		}
-		if codesRevision == r.codesRevision {
-			r.codeTable.SetCurrentIndex(-1)
-			r.copyStatus.SetText("")
-			r.codes.rows = nil
-			for _, code := range codes.Items {
-				r.codes.rows = append(r.codes.rows, []string{code.Name, code.Code, codeStateText(code.State)})
-			}
-			r.codes.PublishRowsReset()
-			r.output.SetText(fmt.Sprintf("已读取规则版本 %d，游戏注册码共 %d 条，本页显示 %d 条。", result.Revision, codes.Total, len(codes.Items)))
-		} else {
-			r.output.SetText(fmt.Sprintf("已读取规则版本 %d。", result.Revision))
-		}
+		r.output.SetText(fmt.Sprintf("已读取规则版本 %d。", result.Revision))
 	})
 }
+
+func (r *registrationUI) loadCodes(page int) {
+	const size = 50
+	page = max(1, page)
+	r.codesRevision++
+	sequence := r.codesRevision
+	r.previousCodes.SetEnabled(false)
+	r.nextCodes.SetEnabled(false)
+	r.codesCount.SetText("正在查询注册码…")
+	var codes adminapi.Page[adminapi.Code]
+	managerJob("注册管理", "查询激活码", func(c *adminapi.Client) error {
+		path := fmt.Sprintf("/manage/v1/codes?kind=registration&page=%d&page_size=%d", page, size)
+		return c.Do(context.Background(), "GET", path, "", nil, &codes)
+	}, func(err error) {
+		if sequence != r.codesRevision {
+			return
+		}
+		if err != nil {
+			r.codeTable.SetCurrentIndex(-1)
+			r.codes.rows = nil
+			r.codes.PublishRowsReset()
+			r.codesCount.SetText(err.Error())
+			return
+		}
+		lastPage := max(1, (codes.Total+size-1)/size)
+		if page > lastPage {
+			r.loadCodes(lastPage)
+			return
+		}
+		r.codesPage = page
+		r.codeTable.SetCurrentIndex(-1)
+		r.codes.rows = nil
+		for _, code := range codes.Items {
+			r.codes.rows = append(r.codes.rows, []string{code.Name, code.Code, codeStateText(code.State)})
+		}
+		r.codes.PublishRowsReset()
+		r.codesCount.SetText(fmt.Sprintf("游戏注册码共 %d 条，第 %d / %d 页", codes.Total, page, lastPage))
+		r.previousCodes.SetEnabled(page > 1)
+		r.nextCodes.SetEnabled(page < lastPage)
+	})
+}
+
 func (r *registrationUI) generateManagedCodes() {
 	if r.generating {
 		return
@@ -309,18 +336,9 @@ func (r *registrationUI) generateManagedCodes() {
 			r.output.SetText(err.Error())
 			return
 		}
-		r.codesRevision++
 		r.generatedCodes = generatedCodeStrings(codes)
 		r.copyStatus.SetText("")
-		rows := make([][]string, 0, len(codes)+len(r.codes.rows))
-		for _, code := range codes {
-			rows = append(rows, []string{code.Name, code.Code, codeStateText(code.State)})
-		}
-		r.codes.rows = append(rows, r.codes.rows...)
-		r.codes.PublishRowsReset()
-		if len(codes) > 0 {
-			r.codeTable.SetCurrentIndex(0)
-		}
+		r.loadCodes(1)
 		r.output.SetText(fmt.Sprintf("已保存 %d 个激活码，可点击“复制本批激活码”。", len(codes)))
 		logUIAction("注册管理", "生成管理码", name, fmt.Sprintf("已提交数据库%d个", len(codes)))
 	})

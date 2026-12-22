@@ -1,6 +1,8 @@
 """C1/0204 dispatches PVF-backed stackable actions used by Stage3."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+from copy import copy
 import sqlite3
 import struct
 from typing import Any
@@ -24,6 +26,7 @@ from game.quest.weekly_attendance import ARMOR_VOUCHER, redeem_armor_voucher
 USE_DAMAGE_FONT_OPCODE = 0x0204
 DAMAGE_FONT_ACTION_TYPE = 0x82
 ARMOR_VOUCHER_ACTION_TYPE = 0x64
+STORY_BOOK_ACTION_TYPE = 0x67
 MAIN_LIST_TYPE = 0
 EXTERNAL_CLEAR_TOAST = (
     "正在清空所有主线/外传/系统/成就/个性/时空碎片任务，请耐心等待。"
@@ -31,6 +34,7 @@ EXTERNAL_CLEAR_TOAST = (
 
 _quest_tickets = load_chain("helper-quest_completion_ticket.py")
 MAIN_STORY_COMPLETION_TICKET = 202690001
+CN_EARRING_COMPLETION_TICKETS = frozenset((10303919, 10158900))
 _titlebook = load_chain("helper-titlebook_grant.py")
 
 # Stage3 live vectors captured on 2026-08-10. Achievement clear remains
@@ -43,18 +47,22 @@ _LIVE_ACTION_BY_QUEST_TICKET = {
 }
 
 
+class _QuestTicketNotConsumed(RuntimeError):
+    pass
+
+
 def parse_use_damage_font_0204(body: bytes) -> dict[str, int] | None:
     """Parse ``i16 slot, u8 list, u32 instance/action/arg1/arg2`` exactly."""
     raw = bytes(body or b"")
-    # The native period confirmation uses Noekeon and arrives in two blocks.
-    padded_voucher = len(raw) == 32 and not any(raw[19:])
-    if len(raw) != 19 and not padded_voucher:
+    # Native armor confirmations and story books may occupy two cipher blocks.
+    padded = len(raw) == 32 and not any(raw[19:])
+    if len(raw) != 19 and not padded:
         return None
     slot, list_type, instance, action_type, argument1, argument2 = struct.unpack_from(
         "<hBIIII",
         raw,
     )
-    if slot < 0 or (padded_voucher and action_type != ARMOR_VOUCHER_ACTION_TYPE):
+    if slot < 0 or (padded and action_type not in (ARMOR_VOUCHER_ACTION_TYPE, STORY_BOOK_ACTION_TYPE)):
         return None
     return {
         "slot_index": int(slot),
@@ -122,7 +130,7 @@ def handle_use_damage_font_0204(
         return voucher_result
     # 01A858C0 -> 01A85540: [story book] uses action 0x67 and the
     # PVF quest ID as argument1. It cannot pass the zero-argument gate below.
-    if parsed["action_type"] == 0x67:
+    if parsed["action_type"] == STORY_BOOK_ACTION_TYPE:
         from game.quest.story_book import use_story_book
         return use_story_book(server, parsed, session=session)
     if (
@@ -183,7 +191,7 @@ def handle_use_damage_font_0204(
             % (item_id, balance.remaining, metadata.source_path, inventory_note)
         )
     allow_cn_earring = False
-    if item_id == 10303919:
+    if item_id in CN_EARRING_COMPLETION_TICKETS:
         from game.character.cn2018_shop import enabled as cn_shop_enabled
 
         allow_cn_earring = cn_shop_enabled()
@@ -229,20 +237,77 @@ def handle_use_damage_font_0204(
                 toast_note = "toast=error_%s" % type(exc).__name__
 
         titlebook_before = _titlebook_identity(repo, character_id)
-        result = _quest_tickets.auto_complete_quest_completion_ticket(
-            server,
-            character_id=character_id,
-            job=int(detail.get("job") or 0),
-            level=max(1, int(detail.get("level") or 1)),
-            grow_type=int(detail.get("grow_type") or 0),
-            rule=task_rule,
-            session=session,
-        )
+        targeted = task_rule.action_type == _quest_tickets.ANY_QUEST_CLEAR_ACTION
+        ordinary_achievement = task_rule.action_type == _quest_tickets.ACHIEVEMENT_CLEAR_ACTION
+        atomic = targeted or ordinary_achievement
+        if atomic:
+            # The completion snapshot reads Daily Challenge flags. SQLite's
+            # initial schema script must run before we borrow a write transaction.
+            from game.quest.daily_challenge_repository import DailyChallengeRepository
+
+            DailyChallengeRepository(repo)
+        transaction = repo.inventory_transaction_scope() if atomic else nullcontext()
+        ticket_session = copy(session) if atomic else session
+        consumed = False
+        ordinary_titles = 0
+        consume_note = "batch_failed_ticket_preserved"
+        consume_detail: dict[str, Any] = {}
+        try:
+            with transaction as conn:
+                result = _quest_tickets.auto_complete_quest_completion_ticket(
+                    server,
+                    character_id=character_id,
+                    job=int(detail.get("job") or 0),
+                    level=max(1, int(detail.get("level") or 1)),
+                    grow_type=int(detail.get("grow_type") or 0),
+                    rule=task_rule,
+                    session=ticket_session,
+                )
+                metro_pending = False
+                if task_rule.main_story_only and int(detail.get("level") or 0) >= 86:
+                    flags = dict(repo.list_finished_quests(character_id))
+                    metro_pending = bool(flags.get(2899) and not flags.get(2734))
+                if metro_pending:
+                    consume_note = "metro_route_pending_ticket_preserved"
+                if ordinary_achievement:
+                    if not result.ok:
+                        raise _QuestTicketNotConsumed("ordinary_achievement_batch_failed")
+                    ordinary_titles = _titlebook.fill_ordinary_titlebook(
+                        conn, character_id=character_id,
+                    )
+                if (result.completed_quest_ids or ordinary_titles) and result.ok and not metro_pending:
+                    consumed, consume_note, consume_detail = repo.consume_stackable_at(
+                        character_id,
+                        list_type=MAIN_LIST_TYPE,
+                        slot_index=slot,
+                        expected_item_id=item_id,
+                        count=1,
+                    )
+                    if atomic and not consumed:
+                        raise _QuestTicketNotConsumed(consume_note)
+        except (_QuestTicketNotConsumed, _titlebook.OrdinaryTitleBookConfigurationError) as exc:
+            packet, inventory_note = build_main_inventory_refresh_packet(server, repo, character_id)
+            reason = "ordinary_titlebook_unavailable" if isinstance(
+                exc, _titlebook.OrdinaryTitleBookConfigurationError
+            ) else "consume_failed"
+            return [packet], f"C1/0204 QUEST_COMPLETION_TICKET reject={reason} ticket=preserved; {inventory_note}"
+        if atomic and session is not None:
+            session.__dict__.update(ticket_session.__dict__)
+        log = getattr(server, "log", None)
+        if ordinary_achievement and consumed and callable(log):
+            log(
+                f"[QuestTicket] ordinary_achievement_consumed character={character_id} "
+                f"item={item_id} completed={len(result.completed_quest_ids)} ordinary_titles={ordinary_titles}"
+            )
         completed_count = len(result.completed_quest_ids)
         failed_count = len(result.failed_quest_ids)
         skipped_count = len(result.skipped_quest_ids)
-        if completed_count <= 0:
-            return [], (
+        route_notices = []
+        if metro_pending:
+            from game.player_assist import _batch_notice
+            route_notices.append(_batch_notice(server, "地轨中心尚未解锁，请检查阵营主线进度后再使用完成卷。本张完成卷已保留。"))
+        if completed_count <= 0 and ordinary_titles <= 0:
+            return route_notices, (
                 "C1/0204 QUEST_COMPLETION_TICKET no_effect character=%d "
                 "slot=%d item=%d pvf_action=%s values=%s failed=%d skipped=%d "
                 "source=%s ticket=preserved %s"
@@ -257,18 +322,6 @@ def handle_use_damage_font_0204(
                     metadata.source_path or "-",
                     toast_note,
                 )
-            )
-
-        consumed = False
-        consume_note = "batch_failed_ticket_preserved"
-        consume_detail: dict[str, Any] = {}
-        if result.ok:
-            consumed, consume_note, consume_detail = repo.consume_stackable_at(
-                character_id,
-                list_type=MAIN_LIST_TYPE,
-                slot_index=slot,
-                expected_item_id=item_id,
-                count=1,
             )
 
         level, exp, expertise_exp = repo.get_character_progression(character_id)
@@ -297,11 +350,11 @@ def handle_use_damage_font_0204(
                     character_id=character_id,
                 )
             )
-        packets = [*refresh_packets, *title_packets, inventory_packet]
+        packets = [*refresh_packets, *title_packets, inventory_packet, *route_notices]
         return packets, (
             "C1/0204 QUEST_COMPLETION_TICKET character=%d slot=%d item=%d "
             "pvf_action=%s values=%s completed=%d failed=%d skipped=%d "
-            "consumed=%d remain=%d consume=%s source=%s packets=%d %s; %s; %s; %s"
+            "consumed=%d remain=%d consume=%s source=%s packets=%d %s; %s; %s; %s; ordinary_titles=%d"
             % (
                 character_id,
                 slot,
@@ -320,6 +373,7 @@ def handle_use_damage_font_0204(
                 refresh_note,
                 title_note,
                 inventory_note,
+                ordinary_titles,
             )
         )
 

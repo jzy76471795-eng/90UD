@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
 from typing import Any, Iterable
 
 from game.character.character_db import InventoryGrantSpec
@@ -13,6 +14,7 @@ from game.character.item_metadata import (
 )
 from game.character.payloads import build_item_list_update_000e
 from game.character.random_container_index import RandomRewardCandidate
+from game.character.seria_luck_index import get_seria_luck_index
 from game.shop.cerashop_index import resolve_purchase_expire_time
 
 
@@ -177,7 +179,9 @@ def build_random_reward_grants(
     rewards: Iterable[RandomRewardCandidate],
     *,
     now_unix: int,
+    source_box_id: int | None = None,
 ) -> tuple[list[InventoryGrantSpec], dict[int, ItemMetadata]]:
+    timed = get_seria_luck_index().timed_direct_rewards.get(source_box_id, {}) if source_box_id is not None else {}
     grants: list[InventoryGrantSpec] = []
     metadata_by_id: dict[int, ItemMetadata] = {}
     for reward in rewards:
@@ -186,6 +190,9 @@ def build_random_reward_grants(
         metadata = metadata_by_id.get(item_id)
         if metadata is None:
             metadata = resolve_item_metadata(item_id)
+            days = timed.get(item_id)
+            if days is not None:
+                metadata = replace(metadata, usable_period_days=days, stack_limit=1)
             metadata_by_id[item_id] = metadata
         if (
             item_id <= 0

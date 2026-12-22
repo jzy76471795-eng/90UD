@@ -46,11 +46,34 @@ func (s *Service) directTargets(ctx context.Context, tx *sql.Tx, body adminapi.A
 			nameOnly = true
 		}
 	}
-	query := "SELECT account_id,0,CAST(m_id AS BLOB) FROM accounts ORDER BY account_id"
+	wanted := body.AccountID
 	if characters {
-		query = "SELECT account_id,character_id,CAST(name AS BLOB) FROM characters WHERE delete_flag=0 ORDER BY character_id"
+		wanted = body.CharacterID
 	}
-	rows, err := tx.QueryContext(ctx, query)
+	if wanted == 0 && forcedID > 0 {
+		wanted = forcedID
+	}
+	binaryType := "BLOB"
+	if s.mysqlGMAccounts != nil {
+		binaryType = "BINARY"
+	}
+	query := "SELECT account_id,0,CAST(m_id AS " + binaryType + ") FROM accounts"
+	idColumn := "account_id"
+	if characters {
+		query = "SELECT account_id,character_id,CAST(name AS " + binaryType + ") FROM characters WHERE delete_flag=0"
+		idColumn = "character_id"
+	}
+	args := []any{}
+	if s.mysqlGMAccounts != nil && scope == "single" && wanted > 0 {
+		if characters {
+			query += " AND "
+		} else {
+			query += " WHERE "
+		}
+		query += idColumn + "=?"
+		args = append(args, wanted)
+	}
+	rows, err := tx.QueryContext(ctx, query+" ORDER BY "+idColumn, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -68,13 +91,6 @@ func (s *Service) directTargets(ctx context.Context, tx *sql.Tx, body adminapi.A
 			id = row.character
 		}
 		if scope == "single" {
-			wanted := body.AccountID
-			if characters {
-				wanted = body.CharacterID
-			}
-			if wanted == 0 && forcedID > 0 {
-				wanted = forcedID
-			}
 			if wanted > 0 {
 				if wanted != id {
 					continue
@@ -107,6 +123,14 @@ func (s *Service) directTargets(ctx context.Context, tx *sql.Tx, body adminapi.A
 }
 
 func directCredit(ctx context.Context, tx *sql.Tx, t directTarget, currency string, amount int64, reference string) (map[string]any, error) {
+	return directCreditForBackend(ctx, tx, t, currency, amount, reference, false)
+}
+
+func directCreditForBackend(ctx context.Context, tx *sql.Tx, t directTarget, currency string, amount int64, reference string, mysql bool) (map[string]any, error) {
+	return directAdjustCurrency(ctx, tx, t, currency, amount, reference, mysql, false)
+}
+
+func directAdjustCurrency(ctx context.Context, tx *sql.Tx, t directTarget, currency string, amount int64, reference string, mysql, debit bool) (map[string]any, error) {
 	column, table, idColumn, id, limit := currency, "accounts", "account_id", t.account, int64(99999999)
 	switch currency {
 	case "gold":
@@ -116,17 +140,33 @@ func directCredit(ctx context.Context, tx *sql.Tx, t directTarget, currency stri
 		return nil, fail(400, "invalid_currency", "币种无效")
 	}
 	if amount < 1 || amount > limit {
+		if debit {
+			return nil, fail(400, "invalid_amount", "扣减数量超出范围")
+		}
 		return nil, fail(400, "invalid_amount", "追加数量超出范围")
 	}
 	var before int64
-	var kind string
-	if err := tx.QueryRowContext(ctx, "SELECT "+column+",typeof("+column+") FROM "+table+" WHERE "+idColumn+"=?", id).Scan(&before, &kind); err != nil {
+	kind := "integer"
+	var readErr error
+	if mysql {
+		readErr = tx.QueryRowContext(ctx, "SELECT "+column+" FROM "+table+" WHERE "+idColumn+"=? FOR UPDATE", id).Scan(&before)
+	} else {
+		readErr = tx.QueryRowContext(ctx, "SELECT "+column+",typeof("+column+") FROM "+table+" WHERE "+idColumn+"=?", id).Scan(&before, &kind)
+	}
+	if readErr != nil {
 		return nil, fail(409, "wallet_unavailable", "目标权威钱包不可用，未创建替代余额")
 	}
-	if kind != "integer" || before < 0 || before > limit-amount {
+	if debit && (kind != "integer" || before < amount || before > limit) {
+		return nil, fail(409, "balance_limit", "余额不足或原余额无效，未扣减点券")
+	}
+	if !debit && (kind != "integer" || before < 0 || before > limit-amount) {
 		return nil, fail(409, "balance_limit", "追加后余额超过范围或原余额无效")
 	}
-	after := before + amount
+	delta := amount
+	if debit {
+		delta = -amount
+	}
+	after := before + delta
 	statement := "UPDATE " + table + " SET " + column + "=? WHERE " + idColumn + "=? AND " + column + "=?"
 	if currency == "gold" {
 		statement = "UPDATE character_wallets SET gold=?,updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND gold=?"
@@ -143,27 +183,46 @@ func directCredit(ctx context.Context, tx *sql.Tx, t directTarget, currency stri
 	if t.character > 0 {
 		cid = t.character
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO gmkit_value_credits(request_id,account_id,character_id,currency,amount,balance_before,balance_after,client_sync,created_at) VALUES(?,?,?,?,?,?,?,?,?)", reference, t.account, cid, currency, amount, before, after, "database_direct_next_login", gameStamp())
-	return map[string]any{"account_id": t.account, "character_id": t.character, "currency": currency, "amount": amount, "balance_before": before, "balance_after": after}, err
+	_, err = tx.ExecContext(ctx, "INSERT INTO gmkit_value_credits(request_id,account_id,character_id,currency,amount,balance_before,balance_after,client_sync,created_at) VALUES(?,?,?,?,?,?,?,?,?)", reference, t.account, cid, currency, delta, before, after, "database_direct_next_login", gameStamp())
+	return map[string]any{"account_id": t.account, "character_id": t.character, "currency": currency, "amount": delta, "balance_before": before, "balance_after": after}, err
 }
 
 // directBanAccount writes the account-only rule and its legacy login mirror.
 func directBanAccount(ctx context.Context, tx *sql.Tx, account int, reason string) error {
+	return directBanAccountForBackend(ctx, tx, account, reason, false)
+}
+
+func directBanAccountForBackend(ctx context.Context, tx *sql.Tx, account int, reason string, mysql bool) error {
 	stamp := gameStamp()
-	if _, err := tx.ExecContext(ctx, "INSERT INTO gmkit_ban_rules(kind,value,account_id,reason,created_at,expires_at,revoked_at) VALUES('account',?,?,?,?,NULL,NULL) ON CONFLICT(kind,value) DO UPDATE SET account_id=excluded.account_id,reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL,revoked_at=NULL", strconv.Itoa(account), account, reason, stamp); err != nil {
+	rulesQuery := "INSERT INTO gmkit_ban_rules(kind,value,account_id,reason,created_at,expires_at,revoked_at) VALUES('account',?,?,?,?,NULL,NULL)"
+	rulesArgs := []any{strconv.Itoa(account), account, reason, stamp}
+	legacyQuery := "INSERT INTO gmkit_bans(account_id,reason,created_at,expires_at) VALUES(?,?,?,NULL)"
+	legacyArgs := []any{account, reason, stamp}
+	if mysql {
+		rulesQuery += " ON DUPLICATE KEY UPDATE account_id=?,reason=?,created_at=?,expires_at=NULL,revoked_at=NULL"
+		rulesArgs = append(rulesArgs, account, reason, stamp)
+		legacyQuery += " ON DUPLICATE KEY UPDATE reason=?,created_at=?,expires_at=NULL"
+		legacyArgs = append(legacyArgs, reason, stamp)
+	} else {
+		rulesQuery += " ON CONFLICT(kind,value) DO UPDATE SET account_id=excluded.account_id,reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL,revoked_at=NULL"
+		legacyQuery += " ON CONFLICT(account_id) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL"
+	}
+	if _, err := tx.ExecContext(ctx, rulesQuery, rulesArgs...); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO gmkit_bans(account_id,reason,created_at,expires_at) VALUES(?,?,?,NULL) ON CONFLICT(account_id) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,expires_at=NULL", account, reason, stamp); err != nil {
-		return err
-	}
-	return nil
+	_, err := tx.ExecContext(ctx, legacyQuery, legacyArgs...)
+	return err
 }
 
 func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body adminapi.Action) {
 	switch body.Name {
-	case "currency.credit", "mail.send", "account.ban", "account.unban":
+	case "currency.credit", "currency.debit", "mail.send", "account.ban", "account.unban":
 	default:
 		writeError(w, fail(501, "unsupported_database_action", "该动作不是已接通的数据库操作"), r.Header.Get("Idempotency-Key"))
+		return
+	}
+	if err := s.checkGMAccountAction(body); err != nil {
+		writeError(w, err, r.Header.Get("Idempotency-Key"))
 		return
 	}
 	if len([]rune(body.Body)) > 2000 || len([]rune(body.Target)) > 100 {
@@ -192,7 +251,14 @@ func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body admi
 			}
 		}
 	}
-	s.mutateAfter(w, r, body, "账号管理", body.Name, body.Target, func(tx *sql.Tx) (any, error) {
+	transaction := s.store.transaction
+	mysql := s.mysqlGMAccounts != nil
+	if mysql {
+		transaction = func(ctx context.Context, run func(*sql.Tx) error) error {
+			return mySQLWriteTransaction(ctx, s.mysqlGMAccounts, run)
+		}
+	}
+	s.mutateAfterTransaction(w, r, body, "账号管理", body.Name, body.Target, transaction, func(tx *sql.Tx) (any, error) {
 		targets, err := s.directTargets(r.Context(), tx, body, characters, online)
 		if err != nil {
 			return nil, err
@@ -203,12 +269,12 @@ func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body admi
 		for _, target := range targets {
 			reference := id + ":" + strconv.Itoa(target.account) + ":" + strconv.Itoa(target.character)
 			switch body.Name {
-			case "currency.credit":
+			case "currency.credit", "currency.debit":
 				currency := body.Currency
 				if currency == "tokens" {
 					currency = "token_cera"
 				}
-				result, e := directCredit(r.Context(), tx, target, currency, body.Amount, reference)
+				result, e := directAdjustCurrency(r.Context(), tx, target, currency, body.Amount, reference, mysql, body.Name == "currency.debit")
 				if e != nil {
 					return nil, e
 				}
@@ -220,7 +286,7 @@ func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body admi
 						if amount > 0 {
 							accountTarget := target
 							accountTarget.character = 0
-							if _, e := directCredit(r.Context(), tx, accountTarget, currency, amount, id+":"+strconv.Itoa(target.account)+":"+currency); e != nil {
+							if _, e := directCreditForBackend(r.Context(), tx, accountTarget, currency, amount, id+":"+strconv.Itoa(target.account)+":"+currency, mysql); e != nil {
 								return nil, e
 							}
 						}
@@ -265,7 +331,7 @@ func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body admi
 				if len([]rune(reason)) > 300 {
 					return nil, fail(400, "invalid_reason", "封禁原因最多300字")
 				}
-				if err := directBanAccount(r.Context(), tx, target.account, reason); err != nil {
+				if err := directBanAccountForBackend(r.Context(), tx, target.account, reason, mysql); err != nil {
 					return nil, err
 				}
 				results = append(results, map[string]any{"account_id": target.account, "banned": true})
@@ -289,4 +355,22 @@ func (s *Service) directAction(w http.ResponseWriter, r *http.Request, body admi
 			s.refreshCreatedMails(r.Context(), value)
 		}
 	})
+}
+
+func (s *Service) checkGMAccountAction(body adminapi.Action) error {
+	switch body.Name {
+	case "currency.debit":
+		if s.mysqlGMAccounts == nil {
+			return fail(501, "unsupported_database_action", "此环境尚未启用点券扣减")
+		}
+		if body.Currency != "cera" {
+			return fail(400, "invalid_currency", "目前仅支持扣减账号点券")
+		}
+	case "currency.credit", "mail.send", "account.ban", "account.unban":
+	default:
+		if s.mysqlGMAccounts != nil {
+			return fail(503, "action_storage_unavailable", "此操作尚未绑定当前账号数据库")
+		}
+	}
+	return nil
 }

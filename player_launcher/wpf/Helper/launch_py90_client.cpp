@@ -22,6 +22,7 @@
 #include "py90_multi_instance.h"
 #include "py90_mutex_scope.h"
 #include "py90_client_protection.h"
+#include "py90_plain_client_identity.h"
 
 #pragma comment(lib, "psapi.lib")
 
@@ -35,6 +36,8 @@ static const wchar_t* kNativeLoadoutThreadPathEnv =
 static const wchar_t* kFuncExtendThreadPathEnv =
     L"USDOF_FUNC_EXTEND_THREAD_PATH";
 static const wchar_t* kStage3MainWindowClass = L"Dungeon Fighter Online";
+static const wchar_t* kStage3MainWindowClassChinese =
+    L"\u5730\u4e0b\u57ce\u4e0e\u52c7\u58eb";
 static const DWORD kNativeLoadoutWindowTimeoutMs = 30000;
 
 #pragma pack(push, 1)
@@ -517,7 +520,8 @@ static BOOL CALLBACK find_stage3_main_window_callback(HWND hwnd, LPARAM value) {
             hwnd,
             class_name,
             static_cast<int>(sizeof(class_name) / sizeof(class_name[0]))) == 0 ||
-        wcscmp(class_name, kStage3MainWindowClass) != 0) {
+        (wcscmp(class_name, kStage3MainWindowClass) != 0 &&
+         wcscmp(class_name, kStage3MainWindowClassChinese) != 0)) {
         return TRUE;
     }
 
@@ -640,9 +644,15 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     std::array<unsigned char,32> code_key={};py90_protection::Image protected_image;
-    bool code_ready=py90_protection::read_key(code_key)&&protected_image.load(exe,code_key);
-    SecureZeroMemory(code_key.data(),code_key.size());
-    if(!code_ready){std::fwprintf(stderr,L"[launch] protected client is missing, damaged or does not match this launcher\n");return 6;}
+    const bool has_code_key = py90_protection::read_key(code_key);
+    py90_protection::ApprovedPlainClient plain_client;
+    const bool plain_ready = plain_client.load(exe);
+    const bool code_ready = !plain_ready && has_code_key && protected_image.load(exe, code_key);
+    SecureZeroMemory(code_key.data(), code_key.size());
+    if (!plain_ready && !code_ready) {
+        std::fwprintf(stderr, L"[launch] game image does not match an approved client\n");
+        return 6;
+    }
     enable_debug_privilege();
 
     // WinMain receives the raw command tail. Stage3's 9?... protocol must
@@ -692,11 +702,11 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    if(!protected_image.apply(pi.hProcess)) {
+    if (code_ready && !protected_image.apply(pi.hProcess)) {
         std::fwprintf(stderr,L"[launch] protected image initialization failed before DLL loading\n");
         TerminateProcess(pi.hProcess,6);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);return 6;
     }
-    std::printf("[launch] protected code restored bytes=%u\n",py90_protection::kCodeBytes);
+    if (code_ready) std::printf("[launch] protected code restored bytes=%u\n", py90_protection::kCodeBytes);
     if (environment_value(L"DNF_PYTHON_ALLOW_SECOND_INSTANCE") == L"1" &&
         !allow_stage3_instance(pi.hProcess)) {
         std::fwprintf(stderr,L"[launch] instance signature check failed; suspended child stopped\n");

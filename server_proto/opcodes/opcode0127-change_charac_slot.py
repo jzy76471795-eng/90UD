@@ -4,8 +4,8 @@ Live Stage3 evidence (game_server_20260714_175933.log):
   - flag=1, opcode=0x0127, codec_index=1 (CAST-128 seed0, 8-byte align)
   - plain body = u32 from_slot + u32 to_slot (LE)
 
-S->C 0x0127: minimal success flag byte (1=ok, 0=fail). Default follow-up:
-USERINFO roster refresh so UI roster matches DB slot_index.
+S->C 0x0127 carries the status byte. The success handler does not update the
+character list. Send the updated USERINFO roster in a separate delayed response.
 """
 from __future__ import annotations
 
@@ -58,13 +58,22 @@ class CharChangeCharacSlotService:
             "USERINFO refresh suppressed by USDOF_CHANGE_CHARAC_SLOT_SEND_USERINFO_REFRESH=0"
         )
         if _env_bool("USDOF_CHANGE_CHARAC_SLOT_SEND_USERINFO_REFRESH", True):
-            userinfo_packets, userinfo_note = self.server._db_userinfo_packet_stream(
-                "change-charac-slot-refresh",
-                include_followups=_env_bool(
-                    "USDOF_CHANGE_CHARAC_SLOT_USERINFO_FOLLOWUPS", False
-                ),
-            )
-            packets.extend(userinfo_packets)
+            if _env_bool("USDOF_CHANGE_CHARAC_SLOT_USERINFO_FOLLOWUPS", False):
+                userinfo_packets, userinfo_note = self.server._db_userinfo_packet_stream(
+                    "change-charac-slot-refresh", include_followups=True,
+                )
+            else:
+                roster_packet, userinfo_note = self.server._encoded_userinfo_packet(
+                    "change-charac-slot-refresh",
+                )
+                card_frames, card_frame_note = self.server._card_frame_006a_packets()
+                userinfo_packets = [roster_packet, *card_frames]
+                if card_frame_note:
+                    userinfo_note += "; " + card_frame_note
+            self.server.queue_delayed_response_packets([
+                (packet, "roster reorder USERINFO refresh" if not index else "roster reorder card followup")
+                for index, packet in enumerate(userinfo_packets)
+            ])
             refresh_note = userinfo_note
         return packets, (
             "CHANGE_CHARAC_SLOT ok from=%s to=%s; %s; roster=[%s]; sent status=01 wire=%s + %s"

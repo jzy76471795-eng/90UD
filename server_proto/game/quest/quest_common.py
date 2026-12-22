@@ -333,7 +333,9 @@ def build_quest_trigger_list_0123(pairs: Sequence[tuple[int, int]] = ()) -> byte
     return bytes(body)
 
 
-def build_clear_quest_list_0164(finished_quest_ids: Sequence[int] = ()) -> bytes:
+def build_clear_quest_list_0164(
+    finished_quest_ids: Sequence[int] = (), *, minimum_size: int = 0,
+) -> bytes:
     """S0/0164 CLEAR_QUEST (IDA sub_164EA10 -> sub_2BF4BC0).
 
     Wire: u32 payload_len + raw bytes[payload_len]; index=quest_id, value=1 finished.
@@ -344,12 +346,8 @@ def build_clear_quest_list_0164(finished_quest_ids: Sequence[int] = ()) -> bytes
         for q in (finished_quest_ids or ())
         if int(q) > 0 and not is_client_hidden_quest_id(q)
     ]
-    if not ids:
-        return struct.pack("<I", 0)
-    payload_len = max(ids) + 1
-    if payload_len > 30000:
-        payload_len = 30000
-        ids = [q for q in ids if q < payload_len]
+    # A selector can reserve a range so zeros clear flags from the prior open day.
+    payload_len = min(30000, max(max(ids, default=-1) + 1, minimum_size))
     blob = bytearray(payload_len)
     for qid in ids:
         if 0 <= qid < payload_len:

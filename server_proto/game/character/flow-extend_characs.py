@@ -362,8 +362,19 @@ class CharExtendCharacsService:
                     and _env_bool("USDOF_CHANNELINFO_UNIQUE_PORTS")):
                 raise ValueError("bound-channel LOGIN requires local raid channels and unique ports")
             channel_id = getattr(session, "selected_channel_id", None)
-            # Reviewed local fixture IDs; no general row.kind == native type rule.
-            local_types = {10: 1, 23: 23, 32: 32}
+            from channel.channel_info import DUEL_CHANNEL_ID, DUEL_CHANNEL_KIND
+            # Native login kinds match the specific advertised local channel roles.
+            local_types = {
+                10: 1,
+                23: 23,
+                32: 32,
+                DUEL_CHANNEL_ID: DUEL_CHANNEL_KIND,
+            }
+            from channel.imperial_arena import US_CHANNEL_TYPE
+            from game.imperial_arena_channel import is_arena_channel
+
+            if is_arena_channel(session):
+                local_types[channel_id] = US_CHANNEL_TYPE
             if type(channel_id) is not int or channel_id not in local_types:
                 raise ValueError("bound-channel LOGIN requires a known per-connection channel binding")
             state = local_types[channel_id]

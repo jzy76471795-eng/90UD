@@ -38,6 +38,7 @@ class SkillStaticData:
     is_tp_skill: bool = False
     is_special: bool = False  # skill_id 200..208 → ACK slot 0xFF
     growtype_max_levels: tuple[int, ...] = ()
+    second_growtype_max_levels: tuple[int, ...] = ()
     purchase_cost: tuple[int, ...] = ()
     special_purchase_cost: tuple[int, ...] = ()
     pre_required: tuple[tuple[int, int], ...] = ()  # (skill_id, level)*
@@ -60,19 +61,18 @@ class SkillStaticData:
         return max(1, int(self.max_level or 1))
 
     def max_level_for_grow(self, grow_type: int = 0) -> int:
-        """Return the [growtype maximum level] learnable cap."""
-        gt = max(0, int(grow_type) & 0x0F)
-        if self.growtype_max_levels:
-            if gt < len(self.growtype_max_levels):
-                v = int(self.growtype_max_levels[gt])
-                if v > 0:
-                    return v
-            # 表存在但该方向 0 = 不可学
-            if any(int(x) > 0 for x in self.growtype_max_levels):
-                # 若 grow 越界，取 0
-                if gt >= len(self.growtype_max_levels):
-                    return 0
-                return max(0, int(self.growtype_max_levels[gt]))
+        """Return the learnable cap from the configured advancement tables."""
+        grow = int(grow_type)
+        gt = grow & 0x0F
+        primary = self.growtype_max_levels
+        secondary = self.second_growtype_max_levels
+        if primary or secondary:
+            base_cap = primary[gt] if gt < len(primary) else 0
+            # Stage3 has one slot per awakening, in pairs by first advancement.
+            awakening = min(2, (grow >> 4) & 0x0F)
+            slot = 2 * gt + awakening - 1
+            awakened_cap = secondary[slot] if awakening and slot < len(secondary) else 0
+            return max(0, base_cap, awakened_cap)
         return self.maximum_level_for_grow(gt)
 
     def cost_for(self, from_level: int, to_level: int) -> int:
@@ -273,6 +273,7 @@ def _parse_skl(job: int, skill_id: int, rel: str, text: str) -> SkillStaticData:
     interval = max(1, _first_int(_section_body(text, "required level range"), 1))
     skill_class = _first_int(_section_body(text, "skill class"), 0)
     grow_max = _ints(_section_body(text, "growtype maximum level"))
+    second_grow_max = _ints(_section_body(text, "second growtype maximum level"))
     purchase = _ints(_section_body(text, "purchase cost"))
     special_purchase = _ints(_section_body(text, "special purchase cost"))
     feature = _strip_bt(_section_body(text, "feature skill type") or "")
@@ -302,6 +303,7 @@ def _parse_skl(job: int, skill_id: int, rel: str, text: str) -> SkillStaticData:
         is_tp_skill=is_tp,
         is_special=200 <= sid <= 208,
         growtype_max_levels=grow_max,
+        second_growtype_max_levels=second_grow_max,
         purchase_cost=purchase,
         special_purchase_cost=special_purchase,
         pre_required=tuple(pre),
@@ -397,7 +399,7 @@ def skill_allowed_for_growth(job: int, grow_type: int, skill_id: int, grants: se
         return True
     skill = get_skill_static(job, skill_id)
     first_grow = int(grow_type) & 0x0F
-    return (skill is not None and skill.max_level_for_grow(first_grow) > 0
+    return (skill is not None and skill.max_level_for_grow(grow_type) > 0
             and skill.maximum_level_for_grow(first_grow) > 0)
 
 

@@ -8,7 +8,7 @@ from game.guild.guild_benefits import has_active_guild_membership
 from game.raid.runtime import RaidError
 
 
-def build_profiles(server, member):
+def build_profiles(server, member, *, record_equipment_layout=False):
     """Run on the profile owner's account thread, outside coordinator locks."""
     from game.town_social import service_for
     selection = member.selection
@@ -48,7 +48,8 @@ def build_profiles(server, member):
     combat = build_userinfo_subtype1_min(record, exp=int(exp), skills=skills,
         entry_flag=0, equipment=equipment, finished_quest_ids=quests.finished_quest_ids,
         adventure_group_level=int(adventure.adventure_level),
-        guild_membership_active=has_active_guild_membership(repo, record))
+        guild_membership_active=has_active_guild_membership(repo, record),
+        record_equipment_layout=record_equipment_layout)
     # Frozen018D3A70 reads the target UID here; it is not an own-only message.
     if combat[:4] != b'\1\1\0\0' or int.from_bytes(combat[22:24], 'little') != member.character_id:
         raise RaidError('peer combat snapshot factory ownership mismatch')

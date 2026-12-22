@@ -6,13 +6,15 @@ import struct
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+from game.chain_loader import load_chain
+from game.character.avatar_recast_emblem_index import plan_avatar_recast_rewards
 from game.character.avatar_recast_repository import (
     AvatarRecastReward,
     apply_avatar_recast,
 )
-from game.character.avatar_recast_emblem_index import plan_avatar_recast_rewards
 from game.character.item_metadata import resolve_item_metadata
 from game.quest.quest_session import resolve_selected_character_detail
+from game.town_social import appearance_changed
 
 
 ERROR_INVALID = 0x13
@@ -176,7 +178,22 @@ class DisjointAvatar00CAService:
             avatar_slot=request.avatar_slot,
             reward_rows=reward_rows,
         )
-        return [self._emit(success)], (
+        packets = [self._emit(success)]
+        appearance_note = ""
+        if detail.get("appearance_changed"):
+            try:
+                appearance_changed(session)
+                record = resolve_selected_character_detail(
+                    self.server, session, maintain_inventory=False,
+                ).get("record")
+                helper = load_chain("helper-userinfo_equipment.py")
+                appearance_packets, appearance_note = helper.build_userinfo0_appearance_packets(
+                    self.server, character_id=character_id, record=record, session=session,
+                )
+                packets.extend(appearance_packets)
+            except Exception as exc:
+                appearance_note = "clone_appearance_refresh_failed=" + type(exc).__name__
+        note = (
             "%s; OK target_kind=%s rarities=%s rolled=%s rewards=%s "
             "ACK/codec len=%d; %s"
             % (
@@ -197,6 +214,7 @@ class DisjointAvatar00CAService:
                 db_note,
             )
         )
+        return packets, "; ".join(filter(None, (note, appearance_note)))
 
 
 def handle_disjoint_avatar_00ca(
