@@ -10,6 +10,7 @@ from game.chain_loader import load_chain
 from game.character.enchant_by_bead import (
     parse_enchant_upgrade_count,
     resolve_enchant_by_bead,
+    snow_lily_card_for_storage,
 )
 from game.character.enchant_repository import apply_enchant_by_bead
 from game.character.inventory_item_view import InventoryItemView
@@ -321,7 +322,8 @@ class EnchantByBead0110Service:
                     else ERROR_UNSUPPORTED if reject_reason.startswith("upgrade_") else ERROR_INVALID_TARGET
                 )
                 return self._error(error_code, base + "; reject=" + reject_reason)
-            card_id, upgrade_count = resolution.card_item_id, resolution.upgrade_count
+            card_id = snow_lily_card_for_storage(bead_item_id, resolution.card_item_id)
+            upgrade_count = resolution.upgrade_count
 
         ok, db_note, detail = apply_enchant_by_bead(
             repo,

@@ -1,4 +1,5 @@
 {
+  "source_pvf": "E:\\Game\\DNF\\Study\\server_proto\\resources\\pvf\\USDOF_client_script_readable_20260705.pvf",
   "scale": 10,
   "note": "Values are int(float * 10) from .chr tags, matching S4A12 CharacterStatComputer. USERINFO subtype1 combat blob is 82B + 1B stat_level (total length prefix 83). Growth phases: base=[initial value]; pre-class=[growtype 1] for lv2-15; post-class=[growtype first+1] for lv16-50; awakening=[awakening second] for lv51+. No premium HP/MP bonus applied here.",
   "growth_rules": {

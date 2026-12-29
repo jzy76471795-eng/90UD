@@ -6,7 +6,7 @@ from game.chain_loader import load_chain
 from game.character.buff_skill_levels import active_set_skill_data
 from game.character.collectbox_buff import (
     BUFF_PAGE, BUFF_SLOTS, WORN_LIST, BuffRegistration, CollectionBoxes,
-    FeatureError, load_catalog, require_actor, registered_buff_loadout,
+    FeatureError, buff_equipment_gate_level, load_catalog, require_actor, registered_buff_loadout,
 )
 from game.character.character_stats import decode_grow_type
 from game.character.inventory_item_view import InventoryItemView
@@ -87,16 +87,13 @@ def _effective_cap(job, grow, skill):
     return min(255, (definition.maximum_level_for_grow(grow) if definition is not None else 0) or 255)
 
 
-def _buff_state(repo, actor, catalog):
-    buffs = BuffRegistration(repo, catalog)
-    allowed, pages = buffs.state(*actor)
-    with repo.open() as conn:
-        role = require_actor(conn, *actor)
-        grow, _ = decode_grow_type(role['grow_type'])
-        levels = buffs.learned_levels(conn, actor[0])
-        options, worn = buffs.level_options(conn, actor[0], role, allowed, pages)
-        worn_items = buffs.worn_items(conn, actor[0])
-    skill, items = pages[BUFF_PAGE]
+def _buff_state(repo, actor, catalog, *, snapshot=None):
+    if snapshot is None:
+        snapshot = BuffRegistration(repo, catalog).snapshot(*actor)
+    role, levels, allowed = snapshot.role, snapshot.levels, snapshot.allowed
+    skill, items, worn_items = snapshot.skill, snapshot.items, snapshot.worn
+    grow, _ = decode_grow_type(role['grow_type'])
+    options, worn = BuffRegistration.loadout_levels(role, allowed, skill, items, worn_items)
     skills = []
     for sid, name in sorted(allowed.items()):
         if sid not in levels:
@@ -127,16 +124,15 @@ def _buff_state(repo, actor, catalog):
 def _dungeon_skill_deltas(repo, actor):
     if getattr(repo, 'is_pvp_skill_profile', False) is True:
         return {}
-    buffs = BuffRegistration(repo, load_catalog())
-    allowed, pages = buffs.state(*actor)
-    if not pages[BUFF_PAGE][1]:
+    snapshot = BuffRegistration(repo, load_catalog()).snapshot(*actor, for_projection=True)
+    if not snapshot.items:
         return {}
-    with repo.open() as conn:
-        role = require_actor(conn, *actor)
-        projected, worn = buffs.level_options(conn, actor[0], role, allowed, pages)
-        grow, _ = decode_grow_type(role['grow_type'])
-        return {skill: (level, worn.get(skill, 0), _effective_cap(role['job'], grow, skill))
-                for skill, level in projected.items() if level != worn.get(skill, 0)}
+    role = snapshot.role
+    projected, worn = BuffRegistration.loadout_levels(
+        role, snapshot.allowed, snapshot.skill, snapshot.items, snapshot.worn)
+    grow, _ = decode_grow_type(role['grow_type'])
+    return {skill: (level, worn.get(skill, 0), _effective_cap(role['job'], grow, skill))
+            for skill, level in projected.items() if level != worn.get(skill, 0)}
 
 
 def _apply_skill_deltas(skills, delta):
@@ -240,36 +236,27 @@ def refresh_dungeon_skills(server, session, character_id):
         return []
 
 
-def _buff_choices(repo, actor, catalog, page, slot):
+def _buff_choices(repo, actor, catalog, page, slot, *, session=None, snapshot=None):
     if page != BUFF_PAGE or (slot != ALL_BUFF_SLOTS and slot not in BUFF_SLOTS):
         raise FeatureError('BUFF 页或装备部位无效。')
-    buffs = BuffRegistration(repo, catalog)
-    now = int(time())
+    if snapshot is None:
+        snapshot = BuffRegistration(repo, catalog).snapshot(*actor, with_choices=True)
+    role = snapshot.role
+    # A fresh contract lookup opens its own repository connection.
+    effective_level = buff_equipment_gate_level(repo, actor[1], role['level'], session=session)
     choices = []
-    with repo.open() as conn:
-        role = require_actor(conn, *actor)
-        if buffs.selected_skill(conn, actor[0], buffs._eligible(conn, actor[0], role)) is None:
-            raise FeatureError('请先选一个角色已学习的 BUFF 技能。')
-        rows = conn.execute(
-            "SELECT list_type, slot_index, item_template_id AS item_id, expire_time, item_uid "
-            "FROM character_items WHERE owner_scope='character' AND owner_id=? AND character_id=? "
-            "AND list_type IN (0, 1, 7) AND item_kind IN ('equipment', 'avatar', 'pet') AND stack_count=1 "
-            "UNION ALL SELECT 3, slot, item_id, expire_time, 0 "
-            "FROM character_equipped_entries WHERE character_id=? AND (? OR slot=?) ORDER BY 1, 2",
-            (actor[0], actor[0], actor[0], slot == ALL_BUFF_SLOTS, slot),
-        )
-        for row in rows:
-            if 0 < row['expire_time'] <= now:
-                continue
-            candidate = resolve_item_metadata(row['item_id'])
-            actual_slot = row['slot_index'] if row['list_type'] == WORN_LIST else candidate.equipment_slot()
-            if (candidate.is_equipment and actual_slot in BUFF_SLOTS
-                    and (slot == ALL_BUFF_SLOTS or actual_slot == slot)
-                    and candidate.can_equip(job=role['job'], level=role['level'], equip_slot=actual_slot)[0]):
-                choices.append({
-                    'name': candidate.name, 'item_id': candidate.item_id, 'source_slot': row['slot_index'],
-                    'list_type': row['list_type'], 'source_uid': row['item_uid'],
-                })
+    for row in snapshot.choices:
+        if row['list_type'] == WORN_LIST and slot != ALL_BUFF_SLOTS and row['slot_index'] != slot:
+            continue
+        candidate = resolve_item_metadata(row['item_id'])
+        actual_slot = row['slot_index'] if row['list_type'] == WORN_LIST else candidate.equipment_slot()
+        if (candidate.is_equipment and actual_slot in BUFF_SLOTS
+                and (slot == ALL_BUFF_SLOTS or actual_slot == slot)
+                and candidate.can_equip(job=role['job'], level=effective_level, equip_slot=actual_slot)[0]):
+            choices.append({
+                'name': candidate.name, 'item_id': candidate.item_id, 'source_slot': row['slot_index'],
+                'list_type': row['list_type'], 'source_uid': row['item_uid'] or 0,
+            })
     return choices
 
 
@@ -356,16 +343,18 @@ def execute(game, session, action, args):
             buffs.select(*actor, *args)
         elif action == 'buff-register-insert':
             page, list_type, slot, item, source_uid = args
-            buffs.register(*actor, page, list_type, slot, item, expected_uid=source_uid)
+            buffs.register(*actor, page, list_type, slot, item, expected_uid=source_uid, session=session)
         elif action == 'buff-register-clear':
             buffs.clear(*actor, *args)
-        state = _buff_state(repo, actor, catalog)
+        snapshot = buffs.snapshot(*actor, with_choices=action == 'buff-register-items')
+        state = _buff_state(repo, actor, catalog, snapshot=snapshot)
         if action in ('buff-register-select', 'buff-register-insert', 'buff-register-clear'):
             from game.character.buff_cast_sync import sync as sync_registered_cast_status
             packets.extend(refresh_dungeon_skills(game, session, actor[0]))
             packets.extend(sync_registered_cast_status(game, session, in_dungeon=bool(getattr(session, 'in_dungeon_run', False))))
         if action == 'buff-register-items':
             page, slot = args
-            state['choices'] = {'page': page, 'slot': slot, 'items': _buff_choices(repo, actor, catalog, page, slot)}
+            choices = _buff_choices(repo, actor, catalog, page, slot, session=session, snapshot=snapshot)
+            state['choices'] = {'page': page, 'slot': slot, 'items': choices}
             packets.extend(_registered_orb_notices(game, session, state, page, slot))
     return packets, state

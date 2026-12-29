@@ -74,6 +74,7 @@ Authority:
 from __future__ import annotations
 from game.raid.local_bindings import local_raid_hooks
 
+from copy import deepcopy
 import os
 import struct
 import time
@@ -510,8 +511,16 @@ def build_enter_select_dungeon_001b(user_id: int) -> bytes:
 
 
 
-class _ArenaEntryRejected(Exception):
-    """Carry native refusal packets out of the rolled-back SQLite scope."""
+def _snapshot_dungeon_session(session: Any) -> Any:
+    # The cast receipt ledger and its lock belong to the live connection.
+    # Admission stages the new run without touching room-scoped receipts.
+    cast_materials = getattr(session, "adventure_cast_materials", None)
+    memo = {} if cast_materials is None else {id(cast_materials): cast_materials}
+    return deepcopy(session, memo)
+
+
+class _DungeonEntryRejected(Exception):
+    """Carry native refusal packets out of a rolled-back admission."""
 
     def __init__(self, packets: list[bytes], note: str):
         self.packets = packets
@@ -580,7 +589,10 @@ class DungeonEnter000F0010Service:
         crack_quest_id: int,
     ) -> tuple[list[bytes], str]:
         """Validate a Stage3 random pair and enter its historical dungeon."""
-        clear_another_arad_session(session)
+        if session is None or self._cid(session) is None:
+            return [], "another_arad reject=character_unavailable"
+        if getattr(session, "in_dungeon_run", False):
+            return [], "another_arad ignored=already_in_dungeon"
         selection, validation = validate_another_arad_selection(
             historical_dungeon_id,
             crack_quest_id,
@@ -595,18 +607,64 @@ class DungeonEnter000F0010Service:
                     int(crack_quest_id),
                 )
             )
-        packets, note = self.grant_by_dungeon_id(
-            session=session,
-            dungeon_id=int(selection.historical_dungeon_id),
-            difficulty=maximum_another_arad_difficulty(
-                int(selection.historical_dungeon_id)
-            ),
-            source="another_arad_02b6",
-            another_arad_selection=selection,
-        )
-        if not packets:
-            clear_another_arad_session(session)
-        return packets, "another_arad pair=ok; %s" % note
+        def refuse(reason: str) -> tuple[list[bytes], str]:
+            packet, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+            return [packet], f"another_arad reject={reason}"
+
+        character = int(self._cid(session) or 0)
+        account = int(getattr(session, "account_id", None) or 0)
+        if character <= 0 or account <= 0 or account != int(self.server.account_id or 0):
+            return refuse("entry_owner")
+
+        from game.character.fatigue_flow import login_balance, native_body, prepare_run
+
+        try:
+            limit = _another_arad.another_arad_daily_limit()
+            repo = self.server._repo()
+            draft = _snapshot_dungeon_session(session)
+            clear_another_arad_session(draft)
+            # Fatigue initializes its daily balance in a separate transaction.
+            # The loading acknowledgement remains responsible for spending it.
+            if not prepare_run(self.server, draft, int(selection.historical_dungeon_id)):
+                fatigue_packet, _ = self._emit(0, 0x0024, native_body(login_balance(repo, character)), "codec")
+                refused, note = refuse("fatigue_exhausted")
+                return [fatigue_packet, *refused], note
+            with repo.inventory_transaction_scope() as conn:
+                remaining = _another_arad.record_another_arad_entry(
+                    conn, account_id=account, character_id=character, limit=limit,
+                )
+                if remaining is None:
+                    packets, note = refuse(f"daily_entry_limit limit={limit} remaining=0")
+                    packets.append(self._another_arad_daily_info_packet(limit))
+                    now = time.monotonic()
+                    if now >= getattr(session, "_another_arad_quota_notice_after", 0):
+                        from game.native_chat import system_notice
+
+                        packets.append(system_notice(
+                            self.server,
+                            f"镜像阿拉德今日次数已用完（{limit}/{limit}），每天06:00重置。",
+                        ))
+                        session._another_arad_quota_notice_after = now + 5
+                    return packets, note
+                packets, note = self.grant_by_dungeon_id(
+                    session=draft,
+                    dungeon_id=int(selection.historical_dungeon_id),
+                    difficulty=maximum_another_arad_difficulty(int(selection.historical_dungeon_id)),
+                    source="another_arad_02b6",
+                    another_arad_selection=selection,
+                )
+                if not draft.in_dungeon_run:
+                    raise _DungeonEntryRejected(packets, note)
+                frames = {packet[:3] for packet in packets}
+                if not draft.another_arad_active or not {b"\x00\x1c\x00", b"\x00\x1d\x00"} <= frames:
+                    raise _DungeonEntryRejected(*refuse("native_entry_incomplete"))
+        except _DungeonEntryRejected as exc:
+            return exc.packets, exc.note
+        except Exception as exc:
+            return refuse(f"entry_error error={type(exc).__name__}")
+
+        session.__dict__ = draft.__dict__
+        return packets, f"another_arad pair=ok remaining={remaining}/{limit}; {note}"
 
     def handle_0308(self, body: bytes, *, session: Any = None) -> tuple[list[bytes], str]:
         """C1/0x0308 红色引导进本：解析 dungeon_id 后复用 0010 grant。
@@ -720,13 +778,10 @@ class DungeonEnter000F0010Service:
             return None
         try:
             repo = self.server._repo()
-            account_id = int(getattr(self.server, "account_id", 1) or 1)
-            for row in repo.list_by_account(account_id):
-                if int(row.character_id) == int(character_id):
-                    return row
-            for row in repo.list_all_alive():
-                if int(row.character_id) == int(character_id):
-                    return row
+            account_id = int(getattr(self.server, "account_id", 1) or 0)
+            return _preselect_weapon_avatar_userinfo1.load_owned_character(
+                repo, account_id, character_id,
+            )
         except Exception:
             return None
         return None
@@ -842,6 +897,9 @@ class DungeonEnter000F0010Service:
             return pkt, "raw"
         pkt = self.server._codec_response(flag, opcode, body)
         return pkt, "codec"
+
+    def _another_arad_daily_info_packet(self, used: int) -> bytes:
+        return self._emit(0, 0x0279, _another_arad.build_another_arad_daily_info(used), "codec")[0]
 
     def _append_special_dungeon_selector_sync(
         self,
@@ -1132,6 +1190,7 @@ class DungeonEnter000F0010Service:
             if not _env_bool("USDOF_GAME_DUNGEON_ENTER_SEND_0164", True):
                 return
             finished_ids: list[int] = []
+            selector_body = None
             unlock_seeded = 0
             try:
                 cid = character_id
@@ -1152,7 +1211,12 @@ class DungeonEnter000F0010Service:
                         grow_type=grow,
                         session=session,
                     )
-                    finished_ids = [int(x) & 0xFFFF for x in (unlocked.get("finished_ids") or [])]
+                    raw_ids = unlocked.get("finished_ids") or []
+                    finished_ids = [int(x) & 0xFFFF for x in raw_ids]
+                    # The quest helper just encoded this projection. Do not
+                    # carry it across requests or into the activity selector.
+                    if finished_ids == raw_ids:
+                        selector_body = unlocked.get("body_0164")
                     unlock_seeded = int((unlocked.get("unlock") or {}).get("seeded", 0) or 0)
                     notes.append(
                         "unlock-quests n=%s finished=%s tag=%s"
@@ -1165,6 +1229,12 @@ class DungeonEnter000F0010Service:
                 visible_ids = [dungeon_id for dungeon_id, _ in entries]
                 body_0164 = day_of_dungeon.selector_quest_snapshot(finished_ids, visible_ids)
                 notes.append(f"day_of_dungeon selector_dungeons={visible_ids}")
+            elif (
+                isinstance(selector_body, bytes)
+                and len(selector_body) <= 30004
+                and int.from_bytes(selector_body[:4], "little") == len(selector_body) - 4
+            ):
+                body_0164 = selector_body
             else:
                 body_0164 = build_clear_quest_list_0164(finished_ids)
             flag = _env_int("USDOF_GAME_DUNGEON_ENTER_0164_FLAG", 0) & 0xFF
@@ -1308,6 +1378,24 @@ class DungeonEnter000F0010Service:
 
         # 0) CLEAR_QUEST 0164 finished memory (任务系统思路.md 7.4: before 0005/001B)
         _append_0164_finished(tag="pre_select")
+
+        if (
+            select_worldmap_id is not None
+            and select_worldmap_id == worldmap_id_for_dungeon(_another_arad.ANOTHER_ARAD_WRAPPER_DUNGEON_ID)
+            and character_id
+            and getattr(session, "account_id", None)
+        ):
+            try:
+                limit = _another_arad.another_arad_daily_limit()
+                used = _another_arad.read_another_arad_used_entries(
+                    self.server._repo(), account_id=int(session.account_id),
+                    character_id=int(character_id), limit=limit,
+                )
+                if used is not None:
+                    packets.append(self._another_arad_daily_info_packet(used))
+                    notes.append(f"S0/0279 mirror_daily_used={used}/{limit}")
+            except Exception as exc:
+                notes.append(f"S0/0279 skip=mirror_daily_unavailable error={type(exc).__name__}")
 
         # Dark Elf Ruins has local star and daily-open gates independent of
         # 0005.  Publish the warmed highest tier before selecting PVF day 0.
@@ -1466,6 +1554,7 @@ class DungeonEnter000F0010Service:
                 0x02FE: 2,
                 0x0301: 2,
                 0x02E6: 3,
+                0x0279: 3,
                 0x0005: 4,
                 0x0017: 5,
                 0x0002: 6,
@@ -1657,7 +1746,6 @@ class DungeonEnter000F0010Service:
     def _handle_arena_admission_0010(
         self, body: bytes, *, session: Any, another_arad_selection: Any,
     ) -> tuple[list[bytes], str]:
-        from copy import deepcopy
         from datetime import datetime, timezone
 
         from game.imperial_arena_admission import AdmissionDenied, admit_prepared, service_day_id
@@ -1695,13 +1783,13 @@ class DungeonEnter000F0010Service:
                 if character not in roster:
                     raise AdmissionDenied("arena_selected_character_not_in_roster")
 
-                draft = deepcopy(session)
+                draft = _snapshot_dungeon_session(session)
                 prepared_at = datetime.now(timezone.utc)
                 packets, note = self._prepare_0010(body, session=draft, arena_clock=prepared_at)
                 expected = [b"\x00\x1c\x00", b"\x00\x1d\x00"]
                 frames = [packet[:3] for packet in packets if packet[:3] in expected]
                 if not frames:
-                    raise _ArenaEntryRejected(packets, note)
+                    raise _DungeonEntryRejected(packets, note)
                 binding = draft.imperial_arena_room_binding
                 if (
                     frames != expected or not draft.in_dungeon_run or binding is None
@@ -1733,7 +1821,7 @@ class DungeonEnter000F0010Service:
                         draft.dungeon_run_generation,
                     )
                 result = (packets, f"{note}; arena_admission_charged={admission.charged}")
-        except _ArenaEntryRejected as exc:
+        except _DungeonEntryRejected as exc:
             return exc.packets, exc.note
         except AdmissionDenied as exc:
             return refuse(str(exc))
@@ -1749,6 +1837,10 @@ class DungeonEnter000F0010Service:
         another_arad_selection: Any = None,
         arena_clock: Any = None,
     ) -> tuple[list[bytes], str]:
+        trace_raid_entry = (getattr(session, 'selected_channel_id', None) in (23, 32)
+                            and os.environ.get('NINETYUS_PARTY_ENTRY_TIMING') == '1')
+        if trace_raid_entry:
+            native_started_at = time.monotonic()
         handle_on = _env_bool("USDOF_GAME_DUNGEON_ENTER_HANDLE", True)
         grant_on = _env_bool("USDOF_GAME_DUNGEON_ENTER_GRANT", False)
         cid = self._cid(session)
@@ -1879,6 +1971,8 @@ class DungeonEnter000F0010Service:
             return [refused], "%s; reject=license_dungeon_entry_state" % base
         if raid_hooks is not None:
             raid_hooks.guard_entry(session, int(dungeon_id))
+        if trace_raid_entry:
+            entry_guarded_at = time.monotonic()
         special_progress_key = 0
         special_highest_difficulty = 0
         special_account_id = None
@@ -2067,6 +2161,8 @@ class DungeonEnter000F0010Service:
             )
 
         from game.quest.achievement_refresh import finished_quest_access_rows
+        if trace_raid_entry:
+            quest_started_at = time.monotonic()
 
         # Prefer DB truth for maze quest_connection (session may only have finished from 0164).
         active_ids: list[int] = []
@@ -2147,6 +2243,8 @@ class DungeonEnter000F0010Service:
             finished_quest_ids=maze_finished,
             active_quest_pairs=boss_variant_pairs,
         )
+        if trace_raid_entry:
+            start_resolved_at = time.monotonic()
         another_arad_endpoint_note = ""
         if another_arad_selection is not None:
             start, another_arad_endpoint_note = correct_another_arad_start_room(
@@ -2344,16 +2442,19 @@ class DungeonEnter000F0010Service:
                 return [refused], f'{base}; reject=arena_admission_requires_fatigue_free_pvf'
             session._ordinary_fatigue_run = None
             session._ordinary_fatigue_room_costs = None
-        elif session is not None and (raid_plan is None or ordinary_plan):
-            from game.character.fatigue_flow import prepare_run, login_balance, native_body
-            if not prepare_run(self.server, session, int(dungeon_id)):
-                balance = login_balance(self.server._repo(), int(cid))
-                fatigue_packet, _ = self._emit(0, 0x0024, native_body(balance), "codec")
-                refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
-                return [fatigue_packet, refused], "%s; reject=fatigue_exhausted no_START_MAP" % base
-        elif session is not None:
-            session._ordinary_fatigue_run = None
+        elif session is not None and another_arad_selection is None:
+            if raid_plan is None or ordinary_plan:
+                from game.character.fatigue_flow import prepare_run, login_balance, native_body
+                if not prepare_run(self.server, session, int(dungeon_id)):
+                    balance = login_balance(self.server._repo(), int(cid))
+                    fatigue_packet, _ = self._emit(0, 0x0024, native_body(balance), "codec")
+                    refused, _ = self._emit(1, 0x0010, b"\x00\x13\x00", "codec")
+                    return [fatigue_packet, refused], "%s; reject=fatigue_exhausted no_START_MAP" % base
+            else:
+                session._ordinary_fatigue_run = None
         tournament_note = "tournament=skip_not_tournament"
+        if trace_raid_entry:
+            actors_started_at = time.monotonic()
         if is_tournament_run:
             tournament_actors, tournament_note = initialize_tournament_run(
                 session,
@@ -2585,6 +2686,16 @@ class DungeonEnter000F0010Service:
             session.in_dungeon_select = False
             session.dungeon_select_active = False
             session.in_dungeon_run = True
+            if trace_raid_entry:
+                published_at = time.monotonic()
+                self.server.log('[PartyRun/Timing] cid=%s dungeon=%s stage=native_entry '
+                                'guard_ms=%.1f prequest_ms=%.1f quests_and_start_ms=%.1f '
+                                'plan_ms=%.1f actors_recovery_ms=%.1f' %
+                                (cid, dungeon_id, (entry_guarded_at-native_started_at)*1000,
+                                 (quest_started_at-entry_guarded_at)*1000,
+                                 (start_resolved_at-quest_started_at)*1000,
+                                 (actors_started_at-start_resolved_at)*1000,
+                                 (published_at-actors_started_at)*1000))
             session.dungeon_run_generation = (
                 int(getattr(session, "dungeon_run_generation", 0) or 0) + 1
             )

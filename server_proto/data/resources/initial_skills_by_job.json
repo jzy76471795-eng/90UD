@@ -1,4 +1,5 @@
 {
+  "source_pvf": "E:\\Game\\DNF\\Study\\server_proto\\resources\\pvf\\USDOF_client_script_readable_20260705.pvf",
   "note": "Extracted from character .chr [initial value]/[skill]. Active slots 0+; passive slots 102+ from offline .skl [type] (contains 'active' => active; else passive / always-on).",
   "active_slot_start": 0,
   "passive_slot_start": 102,

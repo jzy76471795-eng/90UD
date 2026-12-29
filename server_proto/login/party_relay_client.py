@@ -132,6 +132,7 @@ class RelayControl:
         self._capacity=threading.BoundedSemaphore(8);self._lock=threading.RLock()
         self._issued={};self._accounts={};self._account_locks={}
         self._idle_probe_supported=False
+        self._squad_views_supported=False
         self._udp_budget_supported=False
         self._peer_town_supported=False
         self._peer_media_supported=False
@@ -157,6 +158,9 @@ class RelayControl:
                 if not isinstance(result,dict):raise RelayUnavailable('invalid relay control response')
                 if path=='/v1/control/status':
                     self._idle_probe_supported=result.get('idle_probe_v1') is True
+                    self._squad_views_supported=(self._idle_probe_supported
+                        and result.get('direct_party_peer_only') is True
+                        and result.get('squad_views_v1') is True)
                     self._udp_budget_supported=result.get('established_udp_budget_v1') is True
                     self._peer_town_supported=(result.get('peer_town_upgrade_v1') is True
                         and result.get('direct_party_peer_only') is True)
@@ -219,8 +223,12 @@ class RelayControl:
                 peer_town_members=None,peer_room_members=None,peer_batch_members=None,peer_wss_members=None,peer_udp_source=False):
         snapshot={'boot':boot,'version':version,'issued_ms':int(time.time()*1000),'lease_ms':5000,'members':members,'pending':pending,'mac':''}
         snapshot['mac']=hmac.new(self._key,authority_body(snapshot),hashlib.sha256).hexdigest()
-        if warm_probe_members is not None and self._idle_probe_supported:
-            value={'snapshot':snapshot,'warm_probe_members':warm_probe_members}
+        scoped=getattr(self,'_squad_views_supported',False)
+        # A pre-bind fence also publishes the retained squads. Keep their
+        # exact installation views while the new identity is unbound.
+        if (warm_probe_members is not None or scoped) and self._idle_probe_supported:
+            value={'snapshot':snapshot,'warm_probe_members':warm_probe_members or []}
+            if scoped:value['squad_views_v1']=True
             if peer_town_members and getattr(self,'_peer_town_supported',False):
                 active={row['id'] for row in members if row.get('active') is True}
                 town=sorted({m for m in peer_town_members if type(m) is int and m in active})
@@ -272,7 +280,11 @@ class RelayControl:
                     value['peer_udp_source']=True
                     if oversized():del value['peer_udp_source']
             route='established-udp-v1' if established_udp_budget and self._udp_budget_supported else 'idle-probe-v1'
-            return self.request('PUT','/v1/control/routes/'+route,value)
+            ack=self.request('PUT','/v1/control/routes/'+route,value)
+            if scoped and ('squad_views' not in ack or ack.get('boot')!=boot
+                    or ack.get('authority',{}).get('version')!=version):
+                raise RelayUnavailable('missing matching squad installation acknowledgement')
+            return ack
         return self.request('PUT','/v1/control/routes',snapshot)
 
 

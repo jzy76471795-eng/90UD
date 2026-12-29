@@ -27,6 +27,8 @@ DEFAULT_ITEM_PVF = BASE_DIR / "data" / "pvf" / "USDOF_client_script_readable_202
 EPIC_PRODUCTION_PLUS_COUNT = "[epic production plus count]"
 
 # Main bag (list_type=0) physical slot bands.
+# Stage3 ITEMLIST carries the expansion, not an absolute slot count.
+MAIN_BAG_FULL_EXPANSION = 16  # 40 base slots + 16 = 7 rows of 8 per Main tab
 # Stage3 IDA sub_1B676B0 / sub_1B67800（2026-07-19）真值；S4 旧值仅作对照。
 # 快捷消耗栏（角色 HUD）：QuickSlotStart/End = 3..8
 SLOT_RANGE_QUICK = (3, 8)

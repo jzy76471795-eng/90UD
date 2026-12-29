@@ -2,19 +2,19 @@
 
 ## 下载和准备
 
-从 GitHub 下载最新 Windows 自建包并解压到有写入权限的目录。继续使用 `v2026.12.02` 提供的配套资源。[最新发布](https://github.com/jzy76471795-eng/90UD/releases/latest)
+从 GitHub 下载 `90UD-Windows-x64-20261229.zip` 并解压到有写入权限的目录。运行 `Start-90UD.cmd` 即可在 Windows x64 启动独立实例。[最新发布](https://github.com/jzy76471795-eng/90UD/releases/latest)
 
 | 文件 | 放在哪里或怎么用 |
 | --- | --- |
-| [Windows x64 自建包](https://github.com/jzy76471795-eng/90UD/releases/latest) | 解压后的文件夹是服务端根目录，内含 Python、游戏服务端、GM 工具、组队中继和空库初始化脚本。 |
-| [Script.pvf](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/Script.pvf) | 本版的服务端游戏资源。放到解压目录的 `Start-90UD.cmd` 旁边，或启动时用 `--pvf` 指定路径。 |
+| [Windows x64 自建包](https://github.com/jzy76471795-eng/90UD/releases/latest) | 解压后的文件夹是服务端根目录，内含 Python、游戏服务端、GM 工具、组队中继、空库初始化脚本和公开的 `Script.pvf`。 |
+| [Script.pvf](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/Script.pvf) | 本包内置 12 月 2 日已公开的启动资源，同目录无需重复下载。可用 `--pvf` 指定本实例的兼容资源。仅随正式服客户端或新版 PVF 交付的玩法变更，需要另行配套。 |
 | [DFO.exe](https://github.com/jzy76471795-eng/90UD/releases/download/v2026.12.02/DFO.exe) | 配套的游戏客户端主程序。放到完整客户端的根目录。要使用包内的客户端会话启动组件，把整个客户端按原目录结构放进自建目录下的 `USDOF` 文件夹。 |
 
 服务端需要 Windows x64。组装客户端时，从完整的基准客户端复制一份，按发布顺序叠加对应更新包中的客户端资源，最后放入上表的配套 `DFO.exe`，并使用指向自建实例的玩家登录器。保留 `ImagePacks2` 等资源目录和客户端根目录的 `7z.exe`。配套 PVF 的客户端版本由实例自行登记，客户端与服务端的 PVF 文件可能有不同的校验值。其他机器的玩家还需要能够访问该实例的 IPv4 地址和 HTTPS 登录入口。
 
 ## 本机启动
 
-1. 把 `Script.pvf` 放在 `Start-90UD.cmd` 旁边。在解压目录打开 PowerShell，运行 `.\Start-90UD.cmd`。PVF 放在其他位置时，使用 `--pvf` 指定路径。
+1. 在解压目录双击 `Start-90UD.cmd`，或在 PowerShell 运行 `.\Start-90UD.cmd`。首次启动需要加载资源索引。使用本实例的其他 PVF 时，通过 `--pvf` 指定路径。
 
    ```powershell
    .\Start-90UD.cmd --pvf "D:\Game\Script.pvf"
@@ -65,6 +65,8 @@
 3. 让 Windows 防火墙和云安全组放行玩家的 HTTPS 登录端口，以及启动日志中列出的频道和游戏端口。频道默认 TCP 7001，游戏主端口默认 TCP 10052。GM 管理接口 `17890` 和游戏内部控制接口通过本机回环地址访问。
 4. 在 GM 后台设置注册策略。全新实例默认关闭注册，开放前按需要启用注册或配置注册码。
 5. 给玩家提供完整的配套客户端和玩家登录器。登录器使用本实例的 HTTPS 登录地址和配套公开证书。需要从仓库构建 WPF 登录器时，准备 .NET 8 SDK 和 x86 MSVC，按仓库说明构建辅助模块、桥接组件和主程序。[登录器构建说明](../README.md#2-构建并启动)
+
+自建包附带同一公开系列的组队协调端，支持现有公开客户端。要求新版组队探测协议的客户端和协调端需要配套部署。
 
 需要提供 PVF 下载或加载密钥时，在 GM 的 PVF 管理中登记自己资源的版本、文件 SHA-256、HTTPS 下载地址和配套密钥。需要跨网络组队时，另行配置 `party_relay\party-relay.exe`，使用实例自己的中继证书和控制密钥。[中继配置字段](../party_relay/main.go)
 

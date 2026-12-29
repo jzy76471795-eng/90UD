@@ -71,6 +71,7 @@ ROUTED_OPCODES: frozenset[int] = frozenset(
         0x0030,  # C->S DECREASE_DURABILITY
         0x0019,  # C->S COMPOUND_ITEM（PVF [recipe] 制作）
         0x019E, 0x025C,  # Native monster-card binder and upgrade
+        0x0172,  # Native Chronicle essence application
         0x00DE,  # Native NPC gift
         0x001A,  # C->S DISJOINT_ITEM（与 S->C 副本 UDP host 同号不同向）
         0x001B,  # C->S open PVF [legacy]/[upgradable legacy] lottery item
@@ -311,6 +312,11 @@ def _route_dynamic_game_packet(
 
     if opcode == 0x01F7:
         module = load_chain("opcode01f7-use_class_change_book.py")
+        packets, note = module.handle(server, bytes(plain), session=session)
+        return GameRouteResult(True, packets, note, pending)
+
+    if opcode == 0x0172:
+        module = load_chain("opcode0172-enchant_chronicle.py")
         packets, note = module.handle(server, bytes(plain), session=session)
         return GameRouteResult(True, packets, note, pending)
 

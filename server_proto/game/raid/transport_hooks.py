@@ -48,6 +48,7 @@ class _Scope:
     hatchery_source: object = None
     hatchery_reservation: object = None
     hatchery_source_state: dict | None = None
+    selector_epoch: object = None
 
 
 @dataclass
@@ -212,6 +213,16 @@ class RaidTransportHooks:
         return world.actor_identity(session, binding.owner, row)
 
     def _raid_channel(self, session):
+        scope = self._scopes.get(id(session))
+        if (scope is not None and scope.session is session and
+                ((scope.opcode == 0x0010 and scope.entry is not None)
+                 or (scope.opcode == 0x002D and self.bridge.current(session) is not None))):
+            # The outer request already performed the selector's live squad
+            # refresh. These nested calls only distinguish ordinary maps from
+            # raid maps. Actual world ownership is checked independently.
+            check = getattr(self.battle, 'in_raid_channel', None)
+            if callable(check):
+                return check(session)
         return self.battle.selector_dungeon_ids(session) is not None
 
     def spend_revive_coin(self, session, spend):
@@ -271,7 +282,19 @@ class RaidTransportHooks:
         """Inside native 0010 after soft-preselect/link resolution, before run commit."""
         with self._lock:
             dgn = int(dungeon_id)
-            if not self._raid_channel(session):
+            scope = self._scopes.get(id(session))
+            # The outer SELECT already refreshed the roster. Only ask which
+            # channel we are in here. The live participant and readiness
+            # checks in guard_dungeon_entry still run before admission.
+            channel_check = self._raid_channel
+            if (scope is not None and scope.session is session and scope.opcode == 0x0010
+                    and scope.selector_epoch is not None
+                    and scope.selector_epoch is getattr(session, '_raid_selected_epoch', None)
+                    and id(session) not in self._hatchery_warps):
+                check = getattr(self.battle, 'in_raid_channel', None)
+                if callable(check):
+                    channel_check = check
+            if not channel_check(session):
                 if self.battle.is_raid_dungeon(dgn):
                     raise BridgeError("raid dungeon entered from ordinary channel")
                 return None
@@ -347,14 +370,18 @@ class RaidTransportHooks:
         raise BridgeError("server run has no transport-owned group")
 
     def _register(self, session, binding, opcode, packets, *, life_event=None):
+        loading_cycle = None
         for p in packets:
             pair = self._packet_key(p)
             if pair not in _RELEVANT.get(opcode, ()):
                 continue
+            # Both loading packets originate in one locked 0025 response.
+            # Each socket write still checks its own binding and map cycle.
+            if opcode == 0x0025 and loading_cycle is None:
+                loading_cycle = self.bridge.loading_receipt_cycle(session, binding)
             receipt = SendReceipt(uuid4().hex, session, binding, opcode, p, pair,
                                   self._room(session) if pair == (0, 0x001D) else None,
-                                  life_event,
-                                  self.bridge.loading_receipt_cycle(session, binding) if opcode == 0x0025 else None)
+                                  life_event, loading_cycle)
             pending_key = (id(session), id(p))
             previous = self._pending.get(pending_key)
             if previous is not None and previous.packet is p:
@@ -370,6 +397,8 @@ class RaidTransportHooks:
                 return self._ordinary(ordinary, body, session=session, **kwargs)
             opcode = int(opcode)
             binding = self.bridge.current(session)
+            selector_epoch = (getattr(session, '_raid_selected_epoch', None)
+                              if opcode == 0x0010 and binding is None else None)
             raid_channel = self._raid_channel(session)
             if (binding is not None and opcode in (0x0027, 0x002D, 0x002E)
                     and not self._group(binding).accepted):
@@ -455,6 +484,10 @@ class RaidTransportHooks:
             scope = _Scope(session, opcode, int(getattr(session, "dungeon_run_generation", 0) or 0))
             if opcode == 0x0010:
                 self._rejected_entries.pop(id(session), None)
+                if (raid_channel and selector_epoch is not None
+                        and selector_epoch is getattr(session, '_raid_selected_epoch', None)
+                        and id(session) not in self._hatchery_warps):
+                    scope.selector_epoch = selector_epoch
             self._scopes[id(session)] = scope
             try:
                 warp = self._hatchery_warps.get(id(session))
@@ -716,6 +749,11 @@ class RaidTransportHooks:
             return
         for row, death in deaths:
             identity = self.resolve_shared_actor(reporter, binding, row)
+            heart_projection = binding.ticket.dungeon_id == ANTON_HEART_DUNGEON
+            if heart_projection and (identity is None or not row.get('killed')
+                    or death.run_id != binding.ticket.run_id or death.run_generation != binding.run_generation
+                    or death.actor_identity != id(row) or death.room_key != identity.room_key):
+                continue
             views = (group.world.owned_actor_views(identity)
                      if row.get('passive_source_kind') == 'randomized_energy'
                      else group.world.living_peer_views(identity))
@@ -728,7 +766,10 @@ class RaidTransportHooks:
                     continue
                 room = self._room(peer)
                 try:
-                    cycle, _ = self.bridge.room_loading_delivery(peer, peer_binding, room)
+                    # The reporter's committed Heart clear can complete the raid
+                    # before we enqueue the other recipients' already journaled death.
+                    cycle, _ = self.bridge.room_loading_delivery(peer, peer_binding, room,
+                                                                 shared_death=heart_projection)
                 except RaidError:
                     continue
                 key = (id(peer), identity)
@@ -841,14 +882,13 @@ class RaidTransportHooks:
             else:
                 raise BridgeError("unknown server life event")
         else:
+            group = self._group(receipt.binding)
             update = self.bridge.note_send(receipt.session, receipt.binding, *receipt.packet_key,
                                            request_opcode=receipt.request_opcode, room_state=receipt.room_state,
-                                           loading_cycle=receipt.loading_cycle)
-            group = self._group(receipt.binding)
+                                           loading_cycle=receipt.loading_cycle,
+                                           enter_move=receipt.request_opcode == 0x002D)
             if update.accepted:
                 self._mark_group_entered(group)
-            elif receipt.packet_key == (0, 0x001D) and receipt.request_opcode == 0x002D:
-                self.bridge.note_room_enter(receipt.session, receipt.binding, receipt.room_state)
             if update.accepted or update.cleared:
                 notifications = self.battle.on_bridge_update(receipt.session, update)
         return notifications

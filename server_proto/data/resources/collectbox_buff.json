@@ -23,6 +23,7 @@
           "row": 1,
           "column": 2,
           "item_id": 10007327,
+          "item_aliases": [490781010],
           "bonus_code": 2,
           "empty": false,
           "name": "亚丝娜 (SAO)"
@@ -31,6 +32,7 @@
           "row": 1,
           "column": 3,
           "item_id": 10007332,
+          "item_aliases": [490781015],
           "bonus_code": 2,
           "empty": false,
           "name": "亚丝娜 (ALO)"
@@ -47,6 +49,7 @@
           "row": 2,
           "column": 2,
           "item_id": 10007328,
+          "item_aliases": [490781011],
           "bonus_code": 2,
           "empty": false,
           "name": "莉兹贝特 (SAO)"
@@ -55,6 +58,7 @@
           "row": 2,
           "column": 3,
           "item_id": 10007333,
+          "item_aliases": [490781016],
           "bonus_code": 2,
           "empty": false,
           "name": "莉兹贝特 (ALO)"
@@ -71,6 +75,7 @@
           "row": 3,
           "column": 2,
           "item_id": 10007329,
+          "item_aliases": [490781012],
           "bonus_code": 2,
           "empty": false,
           "name": "莉法 (SAO)"
@@ -79,6 +84,7 @@
           "row": 3,
           "column": 3,
           "item_id": 10007334,
+          "item_aliases": [490781017],
           "bonus_code": 2,
           "empty": false,
           "name": "莉法 (ALO)"
@@ -95,6 +101,7 @@
           "row": 4,
           "column": 2,
           "item_id": 10007330,
+          "item_aliases": [490781013],
           "bonus_code": 2,
           "empty": false,
           "name": "結衣 (SAO)"
@@ -103,6 +110,7 @@
           "row": 4,
           "column": 3,
           "item_id": 10007335,
+          "item_aliases": [490781018],
           "bonus_code": 2,
           "empty": false,
           "name": "結衣 (ALO)"
@@ -119,6 +127,7 @@
           "row": 5,
           "column": 2,
           "item_id": 10007331,
+          "item_aliases": [490781014],
           "bonus_code": 2,
           "empty": false,
           "name": "桐人 (SAO)"
@@ -127,6 +136,7 @@
           "row": 5,
           "column": 3,
           "item_id": 10007336,
+          "item_aliases": [490781019],
           "bonus_code": 2,
           "empty": false,
           "name": "桐人 (ALO)"
@@ -357,6 +367,7 @@
           "row": 1,
           "column": 1,
           "item_id": 490003861,
+          "item_aliases": [490736167],
           "bonus_code": 3,
           "empty": false,
           "name": "赤龙之魂宝珠"
@@ -365,6 +376,7 @@
           "row": 1,
           "column": 2,
           "item_id": 490003862,
+          "item_aliases": [490736168],
           "bonus_code": 3,
           "empty": false,
           "name": "青龙之魂宝珠"
@@ -373,6 +385,7 @@
           "row": 1,
           "column": 3,
           "item_id": 490003863,
+          "item_aliases": [490736169],
           "bonus_code": 3,
           "empty": false,
           "name": "苍龙之魂宝珠"
@@ -381,6 +394,7 @@
           "row": 2,
           "column": 1,
           "item_id": 490003864,
+          "item_aliases": [490736170],
           "bonus_code": 3,
           "empty": false,
           "name": "白龙之魂宝珠"
@@ -389,6 +403,7 @@
           "row": 2,
           "column": 2,
           "item_id": 490003865,
+          "item_aliases": [490736171],
           "bonus_code": 3,
           "empty": false,
           "name": "玄龙之魂宝珠"
@@ -397,6 +412,7 @@
           "row": 2,
           "column": 3,
           "item_id": 490003866,
+          "item_aliases": [490736172],
           "bonus_code": 3,
           "empty": false,
           "name": "幻龙之魂宝珠"
@@ -405,6 +421,7 @@
           "row": 3,
           "column": 1,
           "item_id": 490003867,
+          "item_aliases": [490736173],
           "bonus_code": 3,
           "empty": false,
           "name": "金龙之魂宝珠"
@@ -413,6 +430,7 @@
           "row": 3,
           "column": 2,
           "item_id": 490003868,
+          "item_aliases": [490736174],
           "bonus_code": 3,
           "empty": false,
           "name": "银龙之魂宝珠"
@@ -421,6 +439,7 @@
           "row": 3,
           "column": 3,
           "item_id": 490003869,
+          "item_aliases": [490736175],
           "bonus_code": 3,
           "empty": false,
           "name": "地龙之魂宝珠"
@@ -439,6 +458,7 @@
           "row": 1,
           "column": 1,
           "item_id": 490007148,
+          "item_aliases": [490736181],
           "bonus_code": 3,
           "empty": false,
           "name": "狐族英雄宝珠"
@@ -447,6 +467,7 @@
           "row": 1,
           "column": 2,
           "item_id": 490007147,
+          "item_aliases": [490736180],
           "bonus_code": 3,
           "empty": false,
           "name": "羊族英雄宝珠"
@@ -455,6 +476,7 @@
           "row": 1,
           "column": 3,
           "item_id": 490007146,
+          "item_aliases": [490736179],
           "bonus_code": 3,
           "empty": false,
           "name": "猫族英雄宝珠"
@@ -463,6 +485,7 @@
           "row": 2,
           "column": 1,
           "item_id": 490007150,
+          "item_aliases": [490736183],
           "bonus_code": 3,
           "empty": false,
           "name": "狼族英雄宝珠"
@@ -471,6 +494,7 @@
           "row": 2,
           "column": 2,
           "item_id": 490007149,
+          "item_aliases": [490736182],
           "bonus_code": 3,
           "empty": false,
           "name": "狮族英雄宝珠"
@@ -479,6 +503,7 @@
           "row": 2,
           "column": 3,
           "item_id": 490007151,
+          "item_aliases": [490736184],
           "bonus_code": 3,
           "empty": false,
           "name": "豹族英雄宝珠"
@@ -487,6 +512,7 @@
           "row": 3,
           "column": 1,
           "item_id": 490007144,
+          "item_aliases": [490736177],
           "bonus_code": 3,
           "empty": false,
           "name": "马族英雄宝珠"
@@ -495,6 +521,7 @@
           "row": 3,
           "column": 2,
           "item_id": 490007145,
+          "item_aliases": [490736178],
           "bonus_code": 3,
           "empty": false,
           "name": "牛族英雄宝珠"
@@ -503,6 +530,7 @@
           "row": 3,
           "column": 3,
           "item_id": 490007143,
+          "item_aliases": [490736176],
           "bonus_code": 3,
           "empty": false,
           "name": "猴族英雄宝珠"
@@ -767,6 +795,13 @@
       "skill": 261,
       "name": "超负荷装填",
       "path": "skill/atgunner/overcharge.skl"
+    },
+    {
+      "job": 6,
+      "grow": 1,
+      "skill": 118,
+      "name": "极限追击",
+      "path": "skill/thief/hitbleed.skl"
     },
     {
       "job": 6,

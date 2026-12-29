@@ -63,6 +63,7 @@ from game.quest.quest_index import (
     resolve_question_answer_flag,
 )
 from game.quest.quest_residual import (
+    compute_seeking_trigger,
     seeking_completion_consume_pairs,
     seeking_required_pairs,
     seeking_required_gold,
@@ -293,6 +294,7 @@ class FinishQuest0022Service:
             if meta is not None and not force_complete and (
                 qid == 3139 or qid in DUEL_INTRO_QUEST_IDS
                 or str(meta.grade).strip().lower() in {"[normal]", "[side]", "[epic]"}
+                or bool(seeking_required_pairs(meta))
             ):
                 from copy import copy
                 from game.quest.daily_challenge_repository import DailyChallengeRepository
@@ -487,6 +489,25 @@ class FinishQuest0022Service:
         if replay:
             base += "; achievement_replay=1"
         suppress_replay_rewards = replay and not rewarded_achievement_replay_enabled(repo)
+        # The UI counts inventory directly, but stored seeking residuals can go stale
+        # after acceptance with existing materials, normal pickup or shop exchange.
+        # Reconcile using the authoritative bag/account ledger before the gate.
+        required_seeking_pairs = seeking_required_pairs(meta) if meta is not None else []
+        seeking_reconciled = []
+        if not force_complete and required_seeking_pairs:
+            held = repo.count_inventory_items_by_template(
+                int(cid), list_type=0, item_ids=[iid for iid, _ in required_seeking_pairs])
+            refreshed = compute_seeking_trigger(
+                meta, held_count_by_item=held, current_trigger=int(active[qid]))
+            if refreshed is not None and int(refreshed) != int(active[qid]):
+                ok, note = repo.update_active_quest_trigger(int(cid), qid, int(refreshed))
+                if not ok:
+                    packets = [self.server._codec_response(
+                        1, 0x0022, build_finish_quest_ack(success=False, error_code=0x16)
+                    )] if send_ack else []
+                    return packets, base + "; reject=seeking_trigger_persist %s" % note
+                active[qid] = int(refreshed)
+                seeking_reconciled.append((qid, int(refreshed)))
         answer_count = question_answer_count(meta)
         question_flag = 1
         if answer_count is not None and not force_complete:
@@ -530,6 +551,9 @@ class FinishQuest0022Service:
                         1, 0x0022, build_finish_quest_ack(success=False, error_code=0x16)
                     )
                 )
+            if send_ack and seeking_reconciled:
+                correction, _note = pack_set_trigger_ack_packets(self.server, seeking_reconciled)
+                packets.extend(correction)
             return packets, base + "; reject=trigger_nonzero=%s" % active.get(qid)
 
         consume_seeking = (
@@ -646,6 +670,14 @@ class FinishQuest0022Service:
                         for item_id, count in seeking_completion_consume_pairs(other_meta):
                             reserved_by_item[item_id] = reserved_by_item.get(item_id, 0) + count
                 owned = repo.count_inventory_items_by_template(int(cid), list_type=0, item_ids=tuple(cleanup_items))
+                # A different active quest may also use this material. Reserve only
+                # what remains AFTER the current quest's exact requirements; never
+                # make 30/30 of a shared material unsubmitable for this quest.
+                for item_id in cleanup_items:
+                    reserved_by_item[item_id] = min(
+                        reserved_by_item.get(item_id, 0),
+                        max(0, owned.get(item_id, 0) - required_items.get(item_id, 0)),
+                    )
                 available = {item_id: max(0, owned.get(item_id, 0) - reserved_by_item.get(item_id, 0))
                              for item_id in cleanup_items}
                 if any(available[item_id] < required for item_id, required in required_items.items()):

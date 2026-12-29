@@ -31,6 +31,9 @@ def _skill_lines(options, job, grow, skill):
             yield f'{_name(job, target)} Lv.{bonus:+d}'
     for source, branch, lo, hi, amount, active, exclude_tp in ranges:
         if source in (JOB_TAGS[job], 'all') and branch in (0, grow):
+            if exclude_tp == 'tp_only':
+                yield f'{lo}–{hi}级特性技能 {amount:+d}'
+                continue
             kind = '主动技能' if active else '技能'
             suffix = '（不含TP）' if exclude_tp else ''
             yield f'{lo}–{hi}级{kind} {amount:+d}{suffix}'

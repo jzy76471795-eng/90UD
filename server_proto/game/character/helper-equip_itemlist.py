@@ -25,6 +25,8 @@ import struct
 from typing import Any
 
 from game.character.character_db import EQUIP_TOP_QUALITY_SEED, current_equipment_durability
+from game.character.enchant_by_bead import enchant_card_for_wire
+from game.character.chronicle_projection import ITEM_EXPIRATION_OFFSET, apply_chronicle_to_entry108
 from game.character.customability_state import apply_customability_state_to_entry108
 from game.character.random_title_enchant import apply_random_title_to_entry108
 from game.character.item_metadata import (
@@ -240,7 +242,7 @@ def pack_equipment_update_entry_108(
         "<I",
         row,
         ITEM_ENTRY_ENCHANT_INDEX_OFFSET,
-        max(0, int(enchant_index or 0)) & 0xFFFFFFFF,
+        enchant_card_for_wire(max(0, int(enchant_index or 0))) & 0xFFFFFFFF,
     )
     row[ITEM_ENTRY_ENCHANT_UPGRADE_COUNT_OFFSET] = (
         max(0, int(enchant_upgrade_count or 0)) & 0xFF
@@ -250,11 +252,14 @@ def pack_equipment_update_entry_108(
     # The equipped type-26 handle lives in Value, not Marker16. Stage3
     # sub_19D65B0 copies Marker16's low word into the creature remaining-time
     # field, so permanent creatures must use zero here. Body equipment keeps
-    # the established -1 marker; absolute expiration remains at offset 43.
+    # the established -1 marker. Preserve the old row shape without Chronicle state.
     marker = int(marker_16) & 0xFFFFFFFF
     struct.pack_into("<I", row, 0x16, marker)
+    expire_offset = 43
+    if not is_creature and apply_chronicle_to_entry108(row, extra_json):
+        expire_offset = ITEM_EXPIRATION_OFFSET
     struct.pack_into(
-        "<I", row, 43, max(0, int(expire_time or 0)) & 0xFFFFFFFF
+        "<I", row, expire_offset, max(0, int(expire_time or 0)) & 0xFFFFFFFF
     )
     row[ITEM_ENTRY_FORGING_LEVEL_OFFSET] = (
         max(0, int(forging_level or 0)) & 0xFF

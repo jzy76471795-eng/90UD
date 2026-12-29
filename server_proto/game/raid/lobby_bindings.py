@@ -86,6 +86,24 @@ def _logical_body(opcode, body):
     return body
 
 
+def _invite_reason(exc):
+    # Fixed labels only. Exceptions can contain account/actor identifiers.
+    note = str(exc)
+    if note == 'raid member already has a pending squad invitation':
+        return 'recipient_busy'
+    if 'slot' in note or 'full' in note:
+        return 'no_capacity_or_wrong_host'
+    if 'town' in note or 'dungeon' in note or 'room' in note:
+        return 'not_in_town'
+    if 'no matching delivered' in note:
+        return 'unmatched_response'
+    if 'relay' in note:
+        return 'relay_unavailable'
+    if 'squad' in note or 'party' in note:
+        return 'membership_changed'
+    return 'invalid_selection_or_request'
+
+
 def try_route(server, opcode, body, session):
     if not enabled():
         return None
@@ -109,9 +127,10 @@ def try_route(server, opcode, body, session):
                 result = (service.squad_invites.request(session, body) if opcode == 10
                           else service.squad_invites.accept(session, body))
             except (RaidError, ValueError) as exc:
+                reason = _invite_reason(exc)
                 result = ([server._codec_response(1, opcode, b'\x00\x13\x00')],
-                          'raid squad invitation rejected: ' + str(exc))
-                status = 'rejected'
+                          'raid squad invitation rejected: ' + reason)
+                status = 'rejected reason=' + reason
             else:
                 status = 'queued' if opcode == 10 else 'declined' if result[1]=='raid squad invitation declined' else 'accepted'
             server.log('[RaidLobby] opcode=%04X mode0 result=%s' % (opcode,status))

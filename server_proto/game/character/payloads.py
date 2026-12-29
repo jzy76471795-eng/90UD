@@ -6,10 +6,13 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from channel import CAIN_CHANNEL_SCRIPT_SERVER_KEY
+from game.character.enchant_by_bead import enchant_card_for_wire
+from game.character.chronicle_projection import ITEM_EXPIRATION_OFFSET, apply_chronicle_to_entry108
 from game.character.random_title_enchant import apply_random_title_to_entry108
 from game.character.adventure_group import project_adventure_group_effect_level
 from game.character.customability_state import apply_customability_state_to_entry108
 from game.character.item_metadata import (
+    MAIN_BAG_FULL_EXPANSION,
     GUILD_MEDAL_FULL_WIRE_LIST_TYPE,
     GUILD_MEDAL_INVENTORY_LIST_TYPE,
 )
@@ -613,7 +616,7 @@ def _pack_common_inventory_entry108(item: InventoryItemLike) -> bytes:
         "<I",
         row,
         ITEM_ENTRY_ENCHANT_INDEX_OFFSET,
-        max(0, int(getattr(item, "enchant_index", 0) or 0)) & 0xFFFFFFFF,
+        enchant_card_for_wire(max(0, int(getattr(item, "enchant_index", 0) or 0))) & 0xFFFFFFFF,
     )
     row[ITEM_ENTRY_ENCHANT_UPGRADE_COUNT_OFFSET] = (
         max(0, int(getattr(item, "enchant_upgrade_count", 0) or 0)) & 0xFF
@@ -628,7 +631,7 @@ def _pack_common_inventory_entry108(item: InventoryItemLike) -> bytes:
     struct.pack_into("<I", row, 22, marker)
     # Stage3 0x019E0298 copies entry+0x38 to the item expiration field.
     # The inventory tooltip compares this absolute Unix time against client time.
-    struct.pack_into("<I", row, 0x38, expire)
+    struct.pack_into("<I", row, ITEM_EXPIRATION_OFFSET, expire)
     # Stage3 item_instance_from_entry108_19DF7A0 projects entry+76 into the
     # temporary attribute map at +120. sub_1B4F360 copies that map to the
     # runtime item at +4312, which sub_28A29C0 reads for DSTR 30249.
@@ -673,6 +676,8 @@ def _pack_common_inventory_entry108(item: InventoryItemLike) -> bytes:
         getattr(item, "extra_json", None),
     )
     apply_random_title_to_entry108(row, getattr(item, "extra_json", None))
+    if getattr(item, "item_kind", None) == "equipment":
+        apply_chronicle_to_entry108(row, getattr(item, "extra_json", None))
     return bytes(row)
 
 
@@ -813,6 +818,9 @@ def build_item_list_mode0(
     if len(rows) > 0xFFFF:
         raise ValueError("ITEM_LIST mode0 count exceeds u16")
     param = int(key if list_param16 is None else list_param16) & 0xFFFF
+    # Include callers that rebuild a full Main list with the legacy key=0.
+    if int(list_type) == 0:
+        param = MAIN_BAG_FULL_EXPANSION
     body = bytearray(struct.pack("<BHH", int(list_type) & 0xFF, param, len(rows)))
     for item in rows:
         body.extend(_pack_common_inventory_entry108(item))

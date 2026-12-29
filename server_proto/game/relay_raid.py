@@ -220,20 +220,69 @@ class RelayedRaidParties(OrdinaryParties):
             raise RaidError('raid town presence is already installed')
         self.town_presence = RaidTownPresence(self)
         service.native_lobby._town_presence = self.town_presence
+        self._known_routes = ()
         controller.add_provider(self.source_groups)
 
+    def _same_route(self, party, selections):
+        # A busy raid may continue an unchanged group, never introduce a
+        # provisional seat from a formation transaction. Party/Seat are frozen.
+        service = self.service
+        for seat, selection in zip(party.members, selections):
+            session = seat.session
+            row = service._raid_sessions.get(id(session))
+            if (row is None or row[0] is not session or row[1] is not party.entry
+                    or row[2:4] != (seat.character_id, seat.account_id)
+                    or row[4] is not seat.epoch or seat.epoch is None
+                    or service.current(seat.character_id) is not party.entry
+                    or selection[0].session is not session
+                    or selection[2:5] != (seat.account_id, {0:23, 1:32}.get(party.entry.raid_type), seat.character_id)
+                    or selection[6] is not seat.epoch):
+                return False
+        return self._parties.get((id(party.entry), party.group)) is party
+
     def source_groups(self):
-        with self.service._lock:
-            parties=tuple(self._parties.values())
-        directory=self.service.server.native_game_connections;rows=[]
-        for party in parties:
-            if len(party.members)<2:continue
-            try:selections=tuple(directory.chat_selection(seat.session) for seat in party.members)
-            except RaidError:continue
-            if all(s is not None for s in selections):
-                try:enabled=self.controller.rollout.group(s[2] for s in selections)
-                except RelayUnavailable:continue
-                if enabled:rows.append((('raid',*self.key(party)),selections))
+        # Database work and packet assembly can occupy the raid lock longer
+        # than a relay tick. Do not stall other groups behind the game thread.
+        # Never cache controller proofs, native endpoints or delivery receipts.
+        lock = self.service._lock
+        fresh = lock.acquire(False)
+        if fresh:
+            try:
+                candidates = tuple((p, None) for p in self._parties.values() if len(p.members) >= 2)
+            finally:
+                lock.release()
+        else:
+            candidates = self._known_routes
+        directory = self.service.server.native_game_connections
+        rows, confirmed = [], []
+        for party, previous in candidates:
+            try:
+                selections = tuple(directory.chat_selection(seat.session) for seat in party.members)
+            except RaidError:
+                continue
+            if any(s is None for s in selections):
+                continue
+            if (not fresh and selections != previous) or not self._same_route(party, selections):
+                continue
+            try:
+                enabled = self.controller.rollout.group(s[2] for s in selections)
+            except RelayUnavailable:
+                continue
+            if enabled and self._parties.get((id(party.entry), party.group)) is party:
+                rows.append((('raid', *self.key(party)), selections))
+                confirmed.append((party, selections))
+        # One writer: the relay controller. Forget any route that failed its
+        # live checks, including during a busy tick. Only a locked read can add.
+        self._known_routes = tuple(confirmed)
+        # Count decisions, not players or successful packet delivery. The
+        # existing Game-side health flush performs the I/O once per minute.
+        event = getattr(self.controller, '_rejoin_event', None)
+        if not fresh and event is not None:
+            event('raid_route_busy_tick')
+            if confirmed:
+                event('raid_route_busy_unchanged')
+            if len(confirmed) < len(candidates):
+                event('raid_route_busy_invalidated')
         return tuple(rows)
 
     def _relay_mode(self,actors):

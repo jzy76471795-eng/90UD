@@ -49,9 +49,9 @@ class NativeLobby:
         self._lock = RLock()
         self.self_profile = SentSelfProfile(self)
 
-    def _valid(self, actor, *, town=False):
+    def _valid(self, actor, *, town=False, owners=None):
         session = actor.session
-        cid, account, _record = self.service._selected_actor(session)
+        cid, account = self.service._verify_selected_owner(session, owners)
         if ((cid, account, getattr(session, 'selected_channel_id', None))
                 != (actor.character_id, actor.account_id, actor.channel_id)
                 or getattr(session, '_raid_selected_epoch', None) is not actor.epoch
@@ -61,11 +61,11 @@ class NativeLobby:
             raise RaidError('native actor selection, namespace or town ownership expired')
         return actor
 
-    def _own(self, session, *, town=True):
+    def _own(self, session, *, town=True, owners=None):
         actor = self._by_session.get(id(session))
         if actor is None or actor.session is not session:
             raise RaidError('actual selected USERINFO0 has not been sent to this connection')
-        self._valid(actor, town=town)
+        self._valid(actor, town=town, owners=owners)
         if self._actors.get((actor.channel_id, actor.character_id)) is not actor:
             raise RaidError('native actor UID is no longer owned by this selection')
         return actor
@@ -95,13 +95,17 @@ class NativeLobby:
             self._pending_self[id(session)] = (actor, packet)
             self.self_profile.prepare(actor, packet, body, 'selected-userinfo0')
 
-    def lookup(self, requester, actor_key, *, target_town=True):
+    def lookup(self, requester, actor_key, *, target_town=True, owners=None):
         with self._lock:
-            origin = self._own(requester)
+            origin = self._own(requester, owners=owners)
             actor = self._actors.get((origin.channel_id, actor_key))
             if actor is None:
                 raise RaidError('native actor key has no authenticated same-channel selected owner')
-            if self._own(actor.session, town=target_town) is not actor or actor.channel_id != origin.channel_id:
+            # _own(requester) already checked this exact actor with town=True.
+            if actor is origin:
+                return actor
+            if (self._own(actor.session, town=target_town, owners=owners) is not actor
+                    or actor.channel_id != origin.channel_id):
                 raise RaidError('native actor directory entry belongs to an expired channel selection')
             return actor
 
@@ -193,9 +197,9 @@ class NativeLobby:
             delivery = self.queue_peer(recipient, subject)
             return [] if delivery is None or delivery.sent else [self._encode_delivery(delivery)]
 
-    def _delivery_valid(self, delivery, *, town=True):
-        return (self._own(delivery.recipient.session, town=town) is delivery.recipient
-                and self._own(delivery.subject.session, town=town) is delivery.subject
+    def _delivery_valid(self, delivery, *, town=True, owners=None):
+        return (self._own(delivery.recipient.session, town=town, owners=owners) is delivery.recipient
+                and self._own(delivery.subject.session, town=town, owners=owners) is delivery.subject
                 and delivery.body is self._body_for(delivery.subject)
                 and delivery.recipient.channel_id == delivery.subject.channel_id)
 
@@ -270,11 +274,20 @@ class NativeLobby:
     def pending_packets(self, session):
         packets = self._recover_self_profile(session)
         with self._lock:
-            for key, delivery in tuple(self._deliveries.items()):
-                if delivery.recipient.session is not session:
-                    continue
+            deliveries = tuple((key, delivery) for key, delivery in self._deliveries.items()
+                               if delivery.recipient.session is session)
+            owners = None
+            if self.service.batch_sent_profile_owners and deliveries and all(
+                delivery.sent for _, delivery in deliveries
+            ):
+                owners = self.service._load_selected_owners(
+                    (session, *(delivery.subject.session for _, delivery in deliveries))
+                )
+            for key, delivery in deliveries:
                 try:
-                    valid = self._delivery_valid(delivery, town=False)
+                    valid = self._delivery_valid(
+                        delivery, town=False, owners=owners if delivery.sent else None,
+                    )
                 except RaidError:
                     valid = False
                 if not valid:
@@ -297,12 +310,22 @@ class NativeLobby:
             packets.extend(invites.pending_packets(session))
         return packets
 
-    def visible(self, recipient, subject):
+    def visible(self, recipient, subject, *, owners=None):
         with self._lock:
             try:
-                audience, actor = self._own(recipient), self._own(subject)
+                if recipient is subject:
+                    return self._own(recipient, owners=owners) is not None
+                # Directory identity only finds the candidate receipt. Validate
+                # both current owners once in _delivery_valid before use.
+                audience = self._by_session.get(id(recipient))
+                actor = self._by_session.get(id(subject))
+                if (audience is None or actor is None or audience.session is not recipient
+                        or actor.session is not subject):
+                    return False
                 delivery = self._deliveries.get((audience, actor))
-                return audience is actor or bool(delivery and delivery.sent and self._delivery_valid(delivery))
+                return bool(delivery and delivery.sent
+                            and delivery.recipient is audience and delivery.subject is actor
+                            and self._delivery_valid(delivery, owners=owners))
             except RaidError:
                 return False
 

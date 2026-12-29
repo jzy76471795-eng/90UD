@@ -16,10 +16,13 @@ Stage3 最小 body 装备行（item type>11 且 !=26、无 slot9 linked）：53B
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 import struct
 from typing import Any
 
 from game.character.character_db import EQUIP_TOP_QUALITY_SEED, current_equipment_durability
+from game.character.enchant_by_bead import enchant_card_for_wire
+from game.character.chronicle_projection import ChronicleOption, encode_chronicle_list, encode_chronicle_options
 from game.character.item_metadata import (
     AURA_ATTRIBUTE_EQUIP_SLOT,
     AURA_SKIN_EQUIP_SLOT,
@@ -36,7 +39,26 @@ _avatar_socket = load_chain("helper-avatar_socket.py")
 USERINFO1_EQUIP_ENTRY_MIN_SIZE = 53
 USERINFO1_AVATAR_ENTRY_MIN_SIZE = 61
 USERINFO1_CREATURE_ENTRY_MIN_SIZE = 57
+_USERINFO1_STOCK_TRAILER_SIZE = 29
 _USERINFO1_EMPTY_BLOB_SUFFIX_SIZE = 13
+
+
+def _stock_userinfo1_row_size(kind: int, avatar_extra: bytes) -> int:
+    if kind == 1:
+        return USERINFO1_EQUIP_ENTRY_MIN_SIZE + len(avatar_extra)
+    return USERINFO1_CREATURE_ENTRY_MIN_SIZE if kind == 2 else USERINFO1_EQUIP_ENTRY_MIN_SIZE
+
+
+def _userinfo1_chronicle_block(
+    extra_json: Any, chronicle_options: Sequence[ChronicleOption] | None, *, body_equipment: bool,
+) -> bytes:
+    if not body_equipment:
+        if chronicle_options:
+            raise ValueError("Chronicle options require a body equipment row")
+        return b"\x00"
+    if chronicle_options is not None:
+        return encode_chronicle_options(chronicle_options)
+    return encode_chronicle_list(extra_json)
 
 
 def pack_userinfo1_equip_entry_166aed0(
@@ -56,6 +78,7 @@ def pack_userinfo1_equip_entry_166aed0(
     creature_expire_time: int = 0,
     extra_json: Any = None,
     avatar_metadata: Any = None,
+    chronicle_options: Sequence[ChronicleOption] | None = None,
 ) -> bytes:
     """编码一条 Stage3 sub_166AED0 装备行（body 槽最小形）。
 
@@ -72,7 +95,8 @@ def pack_userinfo1_equip_entry_166aed0(
       u16 amplify_value
       # avatar item 时 1AAEB60/1AAEBB0 各读 u32len+blob
       # type==26 时多读 u32 creature_expire_time
-      u8  chronicle_count       # 1663B30；0
+      u8  chronicle_count       # 1663B30
+      (u32 + 4*u8) * count      # aura, job, grow, equipment type, option number
       u32 trailing              # v76
       u8  seal_count            # 1570E00；0
       10B fixed zeros           # v89,v65,v87,v67,v88,v58,v64,v66,v68
@@ -102,12 +126,12 @@ def pack_userinfo1_equip_entry_166aed0(
     body += struct.pack(
         "<IIBBH",
         int(clear_avatar) & 0xFFFFFFFF,
-        int(enchant) & 0xFFFFFFFF,
+        enchant_card_for_wire(int(enchant)) & 0xFFFFFFFF,
         int(enchant_upgrade) & 0xFF,
         int(amplify_type) & 0xFF,
         int(amplify_value) & 0xFFFF,
     )
-    avatar_extra_size = 0
+    avatar_extra = b""
     if is_avatar:
         avatar_extra = _avatar_socket.pack_avatar_extra_wire(
             item_id,
@@ -115,15 +139,16 @@ def pack_userinfo1_equip_entry_166aed0(
             metadata=avatar_metadata,
         )
         body += avatar_extra
-        avatar_extra_size = len(avatar_extra)
     if is_creature:
         # Stage3 sub_166AED0 reads the absolute creature expiration after the
         # common prefix. Permanent creatures use zero.
         body += struct.pack(
             "<I", max(0, int(creature_expire_time or 0)) & 0xFFFFFFFF
         )
-    # chronicle count + trailing
-    body += b"\x00"
+    chronicle_block = _userinfo1_chronicle_block(
+        extra_json, chronicle_options, body_equipment=not (is_avatar or is_creature),
+    )
+    body += chronicle_block
     body += struct.pack("<I", 0)
     # seal count empty
     body += b"\x00"
@@ -138,12 +163,8 @@ def pack_userinfo1_equip_entry_166aed0(
     body += struct.pack("<I", 0)
     body += b"\x00"
     body += struct.pack("<I", 0)
-    if is_avatar:
-        expected_size = USERINFO1_EQUIP_ENTRY_MIN_SIZE + avatar_extra_size
-    elif is_creature:
-        expected_size = USERINFO1_CREATURE_ENTRY_MIN_SIZE
-    else:
-        expected_size = USERINFO1_EQUIP_ENTRY_MIN_SIZE
+    kind = 1 if is_avatar else 2 if is_creature else 0
+    expected_size = _stock_userinfo1_row_size(kind, avatar_extra) + len(chronicle_block) - 1
     if table_id:
         expected_size += 4
     if len(body) != expected_size:
@@ -175,6 +196,7 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
             clear_avatar_id = int(entry.get("clear_avatar_id", 0) or 0) & 0xFFFFFFFF
             marker_16 = int(entry.get("marker_16", 0) or 0) & 0xFFFFFFFF
             extra_json = entry.get("extra_json")
+            chronicle_options = entry.get("chronicle_options")
         else:
             slot = int(getattr(entry, "slot", 0) or 0) & 0xFF
             item_id = int(getattr(entry, "item_id", 0) or 0) & 0xFFFFFFFF
@@ -184,6 +206,7 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
             clear_avatar_id = int(getattr(entry, "clear_avatar_id", 0) or 0) & 0xFFFFFFFF
             marker_16 = int(getattr(entry, "marker_16", 0) or 0) & 0xFFFFFFFF
             extra_json = getattr(entry, "extra_json", None)
+            chronicle_options = getattr(entry, "chronicle_options", None)
         if item_id <= 0:
             continue
         is_avatar = False
@@ -243,6 +266,7 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
                 amplify_value,
                 enchant,
                 enchant_upgrade,
+                chronicle_options,
                 extra_json,
                 meta,
             )
@@ -255,6 +279,8 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
     from native_core_loader import pack_userinfo1_rows
 
     wire_rows: list[tuple[Any, ...]] = []
+    chronicle_blocks: list[bytes] = []
+    random_keys: list[tuple[int, int]] = []
     avatar_n = 0
     clone_n = 0
     creature_n = 0
@@ -272,6 +298,7 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
         amplify_value,
         enchant,
         enchant_upgrade,
+        chronicle_options,
         extra_json,
         meta,
     ) in rows:
@@ -285,6 +312,10 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
                 extra_json,
                 metadata=meta,
             )
+        chronicle_blocks.append(_userinfo1_chronicle_block(
+            extra_json, chronicle_options, body_equipment=not (is_avatar or is_creature),
+        ))
+        random_keys.append(random_title_keys(extra_json))
         wire_rows.append(
             (
                 slot,
@@ -293,7 +324,7 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
                 0 if is_avatar else option_value,
                 option_value if is_avatar else dura,
                 clear_id,
-                enchant,
+                enchant_card_for_wire(enchant),
                 enchant_upgrade,
                 amplify_type,
                 amplify_value,
@@ -303,28 +334,24 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
             )
         )
     out = pack_userinfo1_rows(wire_rows)
-    random_keys = [random_title_keys(row[-2]) for row in rows]
-    if any(table_id for table_id, _ in random_keys):
+    if any(table_id for table_id, _ in random_keys) or any(len(block) > 1 for block in chronicle_blocks):
         rebuilt = bytearray(out[:1])
         cursor = 1
-        for row, (table_id, row_id) in zip(wire_rows, random_keys, strict=True):
-            kind, avatar_extra = row[-2:]
-            if kind == 1:
-                size = USERINFO1_EQUIP_ENTRY_MIN_SIZE + len(avatar_extra)
-            elif kind == 2:
-                size = USERINFO1_CREATURE_ENTRY_MIN_SIZE
-            else:
-                size = USERINFO1_EQUIP_ENTRY_MIN_SIZE
+        for row, (table_id, row_id), block in zip(wire_rows, random_keys, chronicle_blocks, strict=True):
+            size = _stock_userinfo1_row_size(row[11], row[12])
             end = cursor + size
+            entry_bytes = bytearray(out[cursor:end])
             if table_id:
-                raw_a = end - _USERINFO1_EMPTY_BLOB_SUFFIX_SIZE
-                if out[raw_a:raw_a + 4] != b"\x00" * 4:
+                raw_a = size - _USERINFO1_EMPTY_BLOB_SUFFIX_SIZE
+                if entry_bytes[raw_a:raw_a + 4] != b"\x00" * 4:
                     raise ValueError("USERINFO1 random title requires an empty rawA field")
-                rebuilt += out[cursor:raw_a]
-                rebuilt += struct.pack("<IHH", 4, table_id, row_id)
-                rebuilt += out[raw_a + 4:end]
-            else:
-                rebuilt += out[cursor:end]
+                entry_bytes[raw_a:raw_a + 4] = struct.pack("<IHH", 4, table_id, row_id)
+            if len(block) > 1:
+                start = size - _USERINFO1_STOCK_TRAILER_SIZE
+                if entry_bytes[start:start + 1] != b"\x00":
+                    raise ValueError("USERINFO1 expected an empty Chronicle count")
+                entry_bytes[start:start + 1] = block
+            rebuilt += entry_bytes
             cursor = end
         if cursor != len(out):
             raise ValueError("USERINFO1 equipment rows do not match the native layout")
@@ -332,13 +359,9 @@ def encode_userinfo1_equipment_list(entries: Any, *, record_layout=None) -> tupl
     if record_layout is not None:
         layout = []
         offset = 1  # The first byte is the native total row count.
-        for row, (table_id, _) in zip(wire_rows, random_keys, strict=True):
-            slot, kind = row[0], row[11]
-            length = USERINFO1_EQUIP_ENTRY_MIN_SIZE
-            if kind == 1:
-                length += len(row[12])
-            elif kind == 2:
-                length = USERINFO1_CREATURE_ENTRY_MIN_SIZE
+        for row, (table_id, _), block in zip(wire_rows, random_keys, chronicle_blocks, strict=True):
+            slot = row[0]
+            length = _stock_userinfo1_row_size(row[11], row[12]) + len(block) - 1
             if table_id:
                 length += 4  # Include the emitted random title result.
             layout.append((slot, offset, offset + length))

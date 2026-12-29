@@ -22,6 +22,9 @@ class Invitation:
     application: bool = False
     warming: bool = False
     recovery: object = None
+    applicant_pause: object = None
+    applicant_party: object = None
+    applicant_group: int | None = None
 
 @dataclass(eq=False)
 class Reply:
@@ -36,6 +39,9 @@ class SquadInvites:
         self.service = service
         self.clock = monotonic
         self.pending = {}
+        # One visible notice per client. Extra applications stay bound to
+        # their original sender, host and party generation until promoted.
+        self.waiting = {}
         self.replies = {}
         self.returns = {}
 
@@ -56,27 +62,37 @@ class SquadInvites:
     def actor(self, session):
         return self.service.native_lobby.lookup(session, session.selected_character_id)
 
-    def current(self, invite):
+    def current(self, invite, *, owners=None):
         lobby, entry = self.service.native_lobby, invite.entry
         if self.clock() >= invite.expires:
             raise RaidError('raid squad invitation expired')
         for actor in (invite.sender, invite.recipient):
-            if (lobby.lookup(actor.session, actor.character_id) is not actor
-                    or self.service.current(actor.character_id) is not entry):
+            if owners is None:
+                selected = lobby.lookup(actor.session, actor.character_id)
+            else:
+                # This is a self lookup, never a lookup of a remote UID.
+                # Require the same live actor, town, epoch and namespace.
+                with lobby._lock:
+                    selected = lobby._own(actor.session, owners=owners)
+            if selected is not actor or self.service.current(actor.character_id) is not entry:
                 raise RaidError('raid squad invitation selection or membership changed')
             self.service.require_session(entry, actor.session, actor.character_id, actor.account_id)
-            if entry.domain.battle is not None and entry.domain._admitted.get(actor.character_id) != entry.domain.member(actor.character_id):
+            member = entry.domain.member(actor.character_id)
+            if entry.domain.battle is not None and entry.domain._admitted.get(actor.character_id) != member:
                 raise RaidError('post-start squad requires this raid\'s admitted members')
         if invite.sender.channel_id != invite.recipient.channel_id:
             raise RaidError('raid squad invitation channel changed')
+        if invite.application and not self._same_applicant(invite):
+            raise RaidError('squad applicant left or was reassigned')
         host = invite.recipient if invite.application else invite.sender
         joiner = invite.sender if invite.application else invite.recipient
-        party = self.actual_party(host)
+        verified = entry if owners is not None else None
+        party = self.actual_party(host, verified=verified)
         if invite.recovery and not self._same_return(entry,party,invite.recovery):
             raise RaidError('recovery squad or battle changed')
         if (not self.same_party(party, invite.party)
                 or party is not None and (party.host_character_id != host.character_id or len(party.members) >= 4)
-                or self.recipient_in_squad(joiner)):
+                or self.recipient_in_squad(joiner, verified=verified)):
             raise RaidError('raid squad invitation actual membership changed')
         return invite
 
@@ -86,32 +102,83 @@ class SquadInvites:
             and first.entry is second.entry and (first.group, first.generation, first.party_id, first.host_character_id)
             == (second.group, second.generation, second.party_id, second.host_character_id))
 
-    def actual_party(self, actor):
-        party = self.directory().current(actor.session, auto=False)
+    def _party(self, actor, verified):
+        # prune() verified every seat under this same lock. Fresh lookups
+        # outside the batch must still validate the entire directory.
+        if verified is not None:
+            return self.directory()._existing(verified, actor.session)
+        return self.directory().current(actor.session, auto=False)
+
+    def actual_party(self, actor, *, verified=None):
+        party = self._party(actor, verified)
         return party if party is not None and party.group > 0 else None
 
-    def recipient_in_squad(self, actor):
+    def recipient_in_squad(self, actor, *, verified=None):
         # A numbered one-member party is still alone. Only acceptance may
         # move that owner; a notice or decline retains its existing party.
-        party = self.directory().current(actor.session, auto=False)
+        party = self._party(actor, verified)
         return party is not None and len(party.members) > 1
 
+    def _pause(self, actor):
+        return getattr(self.directory(), '_paused', {}).get(id(actor.session))
+
+    def _same_applicant(self, invite):
+        # Reject obsolete requests before counting reserved seats or sending
+        # a prompt. Use immutable party identity, including "no party". The
+        # normal owner/visibility checks still run on promotion and approval.
+        sender, entry = invite.sender, invite.entry
+        if (self._pause(sender) is not invite.applicant_pause
+                or getattr(sender.session, '_raid_selected_epoch', None) is not sender.epoch
+                or self.service.current(sender.character_id) is not entry
+                or not any(m.character_id == sender.character_id and m.group == invite.applicant_group
+                           for m in entry.domain.members)):
+            return False
+        current = next((p for p in self.directory()._parties.values()
+                        if p.entry is entry and p.group > 0 and
+                        any(seat.session is sender.session for seat in p.members)), None)
+        return current is invite.applicant_party
+
+    def _decline_unsent(self, invite, outcome):
+        sender = invite.sender
+        if (not invite.sent and sum(map(len, self.replies.values())) < 256
+                and self.service.native_lobby._by_session.get(id(sender.session)) is sender
+                and getattr(sender.session, '_raid_selected_epoch', None) is sender.epoch
+                and self.service.current(sender.character_id) is invite.entry):
+            self._event(outcome)
+            self.replies.setdefault(sender, deque()).append(Reply(
+                struct.pack('<HBI', invite.recipient.character_id, 0, 1), self.clock()+30,
+                target=invite.recipient.character_id, entry=invite.entry))
+
     def prune(self):
+        # Never share this snapshot with note_send or accept. Each of these
+        # rechecks its own invitation before changing visible/approved state.
+        owners = None
+        if self.pending or self.waiting:
+            invites = (*self.pending.values(), *self.waiting.values())
+            owners = self.directory()._prune(extra_sessions=(
+                actor.session for invite in invites for actor in (invite.sender, invite.recipient)))
         for actor, invite in tuple(self.pending.items()):
-            try:self.current(invite)
+            try:self.current(invite, owners=owners)
             except RaidError:
                 self.pending.pop(actor, None)
                 # A mode0 notice can remain unsent while transports warm.
                 # Complete the original request via the native decline layout.
-                if (not invite.sent and self.clock()>=invite.expires
-                        and sum(map(len,self.replies.values()))<256
-                        and self.service.native_lobby._by_session.get(id(invite.sender.session)) is invite.sender
-                        and getattr(invite.sender.session,'_raid_selected_epoch',None) is invite.sender.epoch
-                        and self.service.current(invite.sender.character_id) is invite.entry):
-                    self._event('expired_unsent')
-                    self.replies.setdefault(invite.sender,deque()).append(Reply(
-                        struct.pack('<HBI',invite.recipient.character_id,0,1),self.clock()+30,
-                        target=invite.recipient.character_id,entry=invite.entry))
+                if self.clock() >= invite.expires:
+                    self._decline_unsent(invite, 'expired_unsent')
+        for key, invite in tuple(self.waiting.items()):
+            recipient = invite.recipient
+            if recipient in self.pending:
+                if self.clock() < invite.expires and self._same_applicant(invite):
+                    continue
+                self.waiting.pop(key)
+                self._decline_unsent(invite, 'queued_application_invalidated')
+                continue
+            self.waiting.pop(key)
+            try:
+                self.current(invite, owners=owners)
+                self._activate(invite)
+            except RaidError:
+                self._decline_unsent(invite, 'queued_application_invalidated')
         for actor, replies in tuple(self.replies.items()):
             if (self.service.native_lobby._by_session.get(id(actor.session)) is not actor
                     or getattr(actor.session, '_raid_selected_epoch', None) is not actor.epoch):
@@ -121,6 +188,20 @@ class SquadInvites:
                                  and self.service.current(actor.character_id) is reply.entry)
                 if retained:self.replies[actor] = retained
                 else:self.replies.pop(actor, None)
+
+    def _activate(self, invite):
+        sender, recipient = invite.sender, invite.recipient
+        self.service.native_lobby.queue_peer(recipient.session, sender.session)
+        self.pending[recipient] = invite
+        directory = self.directory()
+        controller = getattr(directory, 'controller', None)
+        if controller is not None:
+            try:
+                relay_invitation = directory._relay_mode((sender, recipient))
+            except RaidError:
+                relay_invitation = False
+            if relay_invitation:
+                controller.notify_squad_invitation()
 
     def request(self, session, body):
         from game.normal_party import NormalParties
@@ -139,7 +220,7 @@ class SquadInvites:
                 raise RaidError('squad invitation requires two different members of the same raid')
             directory = self.directory()
             directory._prune()
-            party = self.actual_party(sender)
+            party = sender_party = self.actual_party(sender)
             target_party = self.actual_party(recipient)
             application = (target_party is not None and
                 (len(target_party.members) > 1 or party is None))
@@ -155,20 +236,33 @@ class SquadInvites:
                 raise RaidError('invited raid member already belongs to a squad')
             directory._town(session, party, additional_sessions=(recipient.session,))
             old = self.pending.get(recipient)
+            queued = False
             if old is not None:
                 try:self.current(old)
                 except RaidError:self.pending.pop(recipient, None)
                 else:
-                    if old.sender is sender:
+                    if old.sender is sender or (recipient, sender) in self.waiting:
                         return [self.service._packet(1, 10, b'\1')], 'raid squad invitation remains pending'
-                    raise RaidError('raid member already has a pending squad invitation')
-            if len(self.pending) >= 256:
+                    if not (application and old.application and self.same_party(old.party, party)):
+                        raise RaidError('raid member already has a pending squad invitation')
+                    reserved = 1 + sum(host is recipient for host, _ in self.waiting)
+                    if len(party.members) + reserved >= 4:
+                        raise RaidError('no unreserved squad application slot')
+                    queued = True
+            if len(self.pending) + len(self.waiting) >= 256:
                 raise RaidError('raid squad invitation queue is full')
             notice = struct.pack('<HBIHHHI', sender.character_id, 0, value, aux, 0, 0, value2)
             invite = Invitation(sender, recipient, entry, party, self.clock()+30, notice, application=application)
+            if application:
+                invite.applicant_pause = self._pause(sender)
+                invite.applicant_party = sender_party
+                invite.applicant_group = entry.domain.member(sender.character_id).group
             self.current(invite)
-            self.service.native_lobby.queue_peer(recipient.session, sender.session)
-            self.pending[recipient] = invite
+            if queued:
+                self.waiting[recipient, sender] = invite
+                self._event('application_queued_behind_notice')
+            else:
+                self._activate(invite)
             # Old timeout and explicit decline replies have no generation on the wire.
             if sender in self.replies:
                 rows=deque(r for r in self.replies[sender] if r.target!=target)
@@ -183,8 +277,8 @@ class SquadInvites:
             if self.returns:self.returns.clear()
             packets = []
             for actor, invite in tuple(self.pending.items()):
-                try:self.current(invite)
-                except RaidError:self.pending.pop(actor, None);continue
+                # prune() has validated every visible or promoted invitation
+                # under this same service lock. Revalidate at send and reply.
                 if actor.session is session and not invite.sent:
                     if not self.service.native_lobby.visible(session, invite.sender.session):
                         if not getattr(invite,'visibility_wait',False):

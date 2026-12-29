@@ -4383,6 +4383,7 @@ class GameServer:
             self.log(f"[ForceExp] register failed: {exc!r}")
         buffer = bytearray()
         first_packet_logged = False
+        trace_party_entry = os.environ.get('NINETYUS_PARTY_ENTRY_TIMING') == '1'
         ack_response_sent = False
         piv_response_sent = False
         db_userinfo_sent = False
@@ -4671,6 +4672,12 @@ class GameServer:
                         break
                     packet = bytes(buffer[: header.length])
                     del buffer[: header.length]
+                    scene_frame_at = None
+                    if trace_party_entry:
+                        scene_command = int(header.opcode) if int(header.flag_or_magic) == 1 else 0
+                        if scene_command in (0x000F, 0x0010, 0x0025, 0x002A, 0x002D, 0x0048):
+                            scene_frame_at = last_client_receive_at
+                        session_state._party_loading_frame_at = scene_frame_at if scene_command == 0x0025 else None
                     if (
                         not (
                             int(header.flag_or_magic) == 1
@@ -5691,6 +5698,7 @@ class GameServer:
                         )
                         if hotpath_request is not None:
                             hotpath_request.mark_route_start()
+                        scene_route_at = time.monotonic() if scene_frame_at is not None else None
                         try:
                             route = route_dynamic_game_packet(
                                 self,
@@ -5715,6 +5723,19 @@ class GameServer:
                         finally:
                             if hotpath_request is not None:
                                 hotpath_request.mark_route_end()
+                        if scene_route_at is not None:
+                            routed = time.monotonic()
+                            self.log(
+                                '[PartyRun/Timing] cid=%s dungeon=%s stage=scene_request opcode=%04X '
+                                'frame_to_route_ms=%.1f route_ms=%.1f immediate=%s seq=%s' % (
+                                    getattr(session_state, 'selected_character_id', 0),
+                                    getattr(session_state, 'selected_dungeon_id', 0),
+                                    scene_command, (scene_route_at - scene_frame_at) * 1000,
+                                    (routed - scene_route_at) * 1000,
+                                    len(route.response_packets) if route is not None and route.handled else 0,
+                                    header.sub_or_seq,
+                                )
+                            )
                         (
                             cold_charselect_dup_0008_guard_armed,
                             suppress_cold_charselect_dup_0008,
@@ -6213,7 +6234,25 @@ class GameServer:
                                 self._log_plain_wire_packet("send", response)
                             if hotpath_request is not None:
                                 hotpath_request.mark_first_send_start()
-                            send_raid_packet(self, session_state, client, response)
+                            if scene_frame_at is None:
+                                send_raid_packet(self, session_state, client, response)
+                            else:
+                                def scene_written(value):
+                                    if value is not response:
+                                        return
+                                    flag, opcode = _packet_key(value)
+                                    if (flag, opcode) in ((0, 0x1B), (0, 0x1C), (0, 0x1D), (0, 0x1E),
+                                                          (1, 0x25), (1, 0x2A), (1, 0x2D), (1, 0x48)):
+                                        self.log(
+                                            '[PartyRun/Timing] cid=%s dungeon=%s stage=scene_write opcode=%04X '
+                                            'reply=%d/%04X frame_to_write_ms=%.1f seq=%s' % (
+                                                getattr(session_state, 'selected_character_id', 0),
+                                                getattr(session_state, 'selected_dungeon_id', 0), scene_command,
+                                                flag, opcode, (time.monotonic() - scene_frame_at) * 1000,
+                                                header.sub_or_seq,
+                                            )
+                                        )
+                                send_raid_packet(self, session_state, client, response, on_sent=scene_written)
                             raid_lobby.note_send(self, session_state, response)
                             if hotpath_request is not None:
                                 hotpath_request.mark_first_send_end()

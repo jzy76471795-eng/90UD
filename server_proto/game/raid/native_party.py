@@ -211,6 +211,16 @@ class NativeParty:
         selected_members = (tuple((entry.domain.member(seat.character_id), seat.slot) for seat in party.members)
                             if party is not None else tuple((peer, peer.slot) for peer in entry.domain.members
                                                            if peer.group == member.group))
+        # Read owners once for this recipient only. The ordinary resolver
+        # independently revalidates the full party after the loop. Custom
+        # resolvers without that final check keep the original reads.
+        owners = None
+        if (party is not None and len(selected_members) > 1
+                and self.state_resolver is not None
+                and self.state_resolver == getattr(ordinary, 'resolve', None)):
+            batch = getattr(ordinary, '_owner_batch', None)
+            if callable(batch):
+                owners = batch(actor.session for actor in owned[1])
         for peer, ordinary_slot in selected_members:
             frozen = [value for value in service._raid_sessions.values()
                       if value[1] is entry and value[2] == peer.character_id]
@@ -218,14 +228,17 @@ class NativeParty:
                 raise RaidError('native party member has no unique owned live selection')
             selected, _entry, cid, aid, _epoch = frozen[0]
             service.require_session(entry, selected, cid, aid)
-            subject = service.native_lobby.lookup(session, cid)
+            subject = (service.native_lobby.lookup(session, cid, owners=owners)
+                       if owners is not None else service.native_lobby.lookup(session, cid))
             if getattr(selected, '_raid_native_approval_pending', None) is not None:
                 raise NativePublicationPending('native approval delivery is still pending')
             if not 0 <= ordinary_slot < capacity:
                 raise RaidError('native party member has no valid stable slot')
             actors.append(subject)
             rows.append((ordinary_slot, peer.character_id))
-            if not service.native_lobby.visible(session, selected):
+            visible = (service.native_lobby.visible(session, selected, owners=owners)
+                       if owners is not None else service.native_lobby.visible(session, selected))
+            if not visible:
                 service.native_lobby.queue_peer(session, selected)
                 waiting = True
         if waiting:

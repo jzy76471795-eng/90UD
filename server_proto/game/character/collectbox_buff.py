@@ -15,6 +15,7 @@ from game.character.avatar_closet_repository import (
 from game.character.buff_skill_levels import equipment_skill_levels
 from game.character.character_stats import decode_grow_type
 from game.character.item_metadata import AURA_ATTRIBUTE_EQUIP_SLOT, resolve_item_metadata
+from game.shop.premium_contract_index import get_active_premium_effects
 
 
 CATALOG_PATH = Path(BASE_DIR) / 'data/resources/collectbox_buff.json'
@@ -356,6 +357,23 @@ def registered_buff_loadout(worn, registered):
     return loadout, ()
 
 
+def buff_equipment_gate_level(repo, account_id, level, *, session=None):
+    """Use the same authenticated account premium gate as regular equipment."""
+    effects = get_active_premium_effects(repo, int(account_id), session=session)
+    return min(255, max(1, int(level)) + max(0, int(effects.equipment_level_reduction)))
+
+
+@dataclass(frozen=True)
+class BuffSnapshot:
+    role: dict
+    levels: dict[int, int]
+    allowed: dict[int, str]
+    skill: int | None
+    items: dict[int, BuffItem]
+    worn: dict[int, BuffItem]
+    choices: list
+
+
 class BuffRegistration:
     def __init__(self, repo, catalog: Catalog):
         self.repo = repo
@@ -374,13 +392,15 @@ class BuffRegistration:
             'SELECT skill_id, MAX(level) FROM character_skills WHERE character_id=? '
             'AND page_index=? AND level>0 GROUP BY skill_id', (character_id, page)))
 
-    def _eligible(self, conn, character_id, role):
+    def _eligible(self, conn, character_id, role, *, levels=None):
         if role['level'] < BUFF_MIN_LEVEL:
             return {}
         job = role['job']
         grow, _ = decode_grow_type(role['grow_type'])
         allowed = self.catalog.skills.get((job, grow), {})
-        return {skill: allowed[skill] for skill in self.learned_levels(conn, character_id) if skill in allowed}
+        if levels is None:
+            levels = self.learned_levels(conn, character_id)
+        return {skill: allowed[skill] for skill in levels if skill in allowed}
 
     def selected_skill(self, conn, character_id, allowed):
         # Older characters may have two selections. The first saved page takes priority.
@@ -400,7 +420,7 @@ class BuffRegistration:
                 conn.execute('INSERT INTO character_buff_registration_pages VALUES (?, ?, ?)',
                              (character_id, BUFF_PAGE, skill))
 
-    def register(self, character_id, account_id, page, list_type, slot_index, item_id, *, expected_uid=None):
+    def register(self, character_id, account_id, page, list_type, slot_index, item_id, *, expected_uid=None, session=None):
         if page != BUFF_PAGE:
             raise FeatureError('BUFF 登记只接受技能页。')
         if list_type not in (*INVENTORY_LISTS, WORN_LIST):
@@ -426,7 +446,9 @@ class BuffRegistration:
             metadata = resolve_item_metadata(item_id)
             target = slot_index if list_type == WORN_LIST else metadata.equipment_slot()
             if not metadata.is_equipment or target not in BUFF_SLOTS or not metadata.can_equip(
-                    job=role['job'], level=role['level'], equip_slot=target)[0]:
+                    job=role['job'],
+                    level=buff_equipment_gate_level(self.repo, account_id, role['level'], session=session),
+                    equip_slot=target)[0]:
                 raise FeatureError('该角色或装备部位无法登记此装备。')
             extra = _extra(row)
             if extra is None:
@@ -467,19 +489,35 @@ class BuffRegistration:
             conn.execute('DELETE FROM character_buff_registration_slots WHERE character_id=? AND skill=? AND slot=?',
                          (character_id, skill, target))
 
-    def _resolve(self, conn, character_id, skill):
-        rows = conn.execute('SELECT slot, item_token, item_id FROM character_buff_registration_slots '
+    def _bindings(self, conn, character_id, skill):
+        if skill is None:
+            return []
+        return conn.execute('SELECT slot, item_token, item_id FROM character_buff_registration_slots '
                             'WHERE character_id=? AND skill=? ORDER BY slot', (character_id, skill)).fetchall()
+
+    def _sources(self, conn, character_id, *, with_choices=False):
+        # Keep all token sources (including the closet) for collision detection.
+        # Only the physical inventory and equipment can appear in the picker.
+        selectable = ("list_type IN (0, 1, 7) AND item_kind IN ('equipment', 'avatar', 'pet')"
+                      if with_choices else '0')
+        return conn.execute(
+            'SELECT list_type, slot_index, item_template_id AS item_id, expire_time, extra_json, '
+            f'option_value, item_uid, {selectable} AS selectable '
+            "FROM character_items WHERE owner_scope='character' AND owner_id=? "
+            'AND character_id=? AND list_type IN (0, 1, 7, ?) AND stack_count=1 '
+            'UNION ALL SELECT 3, slot, item_id, expire_time, extra_json, option_value, NULL, 1 '
+            'FROM character_equipped_entries WHERE character_id=?',
+            (character_id, character_id, AVATAR_CLOSET_LIST_TYPE, character_id))
+
+    def _resolve(self, conn, character_id, skill):
+        rows = self._bindings(conn, character_id, skill)
         if not rows:
             return {}
-        items = conn.execute('SELECT list_type, slot_index, item_template_id AS item_id, expire_time, extra_json, option_value, item_uid '
-                             "FROM character_items WHERE owner_scope='character' AND owner_id=? "
-                             'AND character_id=? AND list_type IN (0, 1, 7, ?) AND stack_count=1 '
-                             'UNION ALL SELECT 3, slot, item_id, expire_time, extra_json, option_value, NULL '
-                             'FROM character_equipped_entries WHERE character_id=?',
-                             (character_id, character_id, AVATAR_CLOSET_LIST_TYPE, character_id))
+        return self._match_items(rows, self._sources(conn, character_id), int(time()))
+
+    @staticmethod
+    def _match_items(rows, items, now):
         sources, collisions = {}, set()
-        now = int(time())
         for item in items:
             extra = _extra(item) or {}
             token = extra.get(ITEM_TOKEN)
@@ -504,6 +542,39 @@ class BuffRegistration:
                                                   source['option_value'], source['extra_json'],
                                                   int(source['item_uid'] or 0))
         return found
+
+    def snapshot(self, character_id, account_id, *, with_choices=False, for_projection=False):
+        """Materialize one consistent view, releasing the connection before PVF and premium lookups."""
+        self.repo._ensure_schema()
+        with self.repo.open(read_snapshot=True) as conn:
+            if not conn.in_transaction:
+                conn.execute('BEGIN')
+            role = dict(require_actor(conn, character_id, account_id))
+            levels = self.learned_levels(conn, character_id) if role['level'] >= BUFF_MIN_LEVEL else {}
+            allowed = self._eligible(conn, character_id, role, levels=levels)
+            skill = self.selected_skill(conn, character_id, allowed)
+            if with_choices and skill is None:
+                raise FeatureError('请先选一个角色已学习的 BUFF 技能。')
+            bindings = self._bindings(conn, character_id, skill)
+            if not bindings and not with_choices:
+                worn = self.worn_items(conn, character_id) if allowed and not for_projection else {}
+                return BuffSnapshot(role, levels, allowed, skill, {}, worn, [])
+
+            now = int(time())
+            rows = self._sources(conn, character_id, with_choices=with_choices).fetchall()
+            items = self._match_items(bindings, rows, now) if bindings else {}
+            worn, choices = {}, []
+            for row in rows:
+                if 0 < row['expire_time'] <= now:
+                    continue
+                slot = row['slot_index']
+                if row['list_type'] == WORN_LIST and slot in BUFF_SLOTS and row['expire_time'] >= 0:
+                    worn[slot] = BuffItem(row['item_id'], WORN_LIST, slot, slot,
+                                          row['option_value'], row['extra_json'])
+                if with_choices and row['selectable']:
+                    choices.append(row)
+            choices.sort(key=lambda row: (row['list_type'], row['slot_index']))
+            return BuffSnapshot(role, levels, allowed, skill, items, worn, choices)
 
     def state(self, character_id, account_id):
         self.repo._ensure_schema()
@@ -534,11 +605,16 @@ class BuffRegistration:
         if not allowed:
             return {}, {}
         worn = self.worn_items(conn, character_id)
+        return self.loadout_levels(role, allowed, *pages[BUFF_PAGE], worn)
+
+    @staticmethod
+    def loadout_levels(role, allowed, skill, registered, worn):
+        if not allowed:
+            return {}, {}
         job = role['job']
         grow, _ = decode_grow_type(role['grow_type'])
         worn_levels = equipment_skill_levels(worn, job, grow, allowed)
         equipped_levels = dict(worn_levels)
-        skill, registered = pages[BUFF_PAGE]
         if not registered:
             return equipped_levels, worn_levels
         loadout, extra_items = registered_buff_loadout(worn, registered)

@@ -11,6 +11,19 @@ from game.party_media_policy import stable_scene
 from game.party_probe_policy import detached_room, detached_town, raid_preflight
 from login.party_relay_client import RelayUnavailable,RelayBindingRejected,RelayRollout
 
+COORD_PROBE_PROFILE = 'small-v1'
+COORD_PROBE_SIZES = (64, 512)
+COORD_PROBE_MAX_AGE_MS = 2000
+
+
+def _compatible_edge(row):
+    return row.get('peer_only') is True and row.get('coord_probe_profile') == COORD_PROBE_PROFILE
+
+
+def _compatible_coordinator(status):
+    return status.get('direct_party_peer_only') is True and status.get('coord_probe_profile') == COORD_PROBE_PROFILE
+
+
 class RelayWarming(RelayUnavailable):
     """The current authenticated selection may become ready on a later pump."""
 
@@ -75,9 +88,8 @@ class RelayController:
         self.rollout=RelayRollout(getattr(getattr(control,'config',None),'rollout_accounts',None))
         self._lock=threading.RLock();self._providers=[];self._attempts={};self._groups={}
         self._bound={};self._rejected={};self._boot='';self._version=0;self._epoch=0
-        self._status={};self._status_at=0;self._published={};self._published_at=0;self._view=0
+        self._status={};self._status_at=0;self._published={};self._published_at=0;self._view=0;self._squad_views={}
         self._relay_evidence={}
-        self._roster_grace={}
         self._probe_preflight={};self._ordinary_preflight={};self._solo_since={}
         self._town_since={};self._media_since={}
         self._next_scene_sample=0
@@ -138,7 +150,10 @@ class RelayController:
         if not 2<=len(actors)<=4 or len({a.member for a in actors})!=len(actors) or len({a.channel for a in actors})!=1:
             raise RelayUnavailable('invalid same-channel relay preparation')
         with self._lock:
-            if not self._boot or self.clock()-self._published_at>1.25:raise RelayUnavailable('relay authority not initialized')
+            if not self._boot or self.clock()-self._published_at>1.25 or self.clock()-self._status_at>1.25:
+                raise RelayUnavailable('relay authority not initialized')
+            if any(a.boot != self._boot or not _compatible_edge(self._status.get(a.member, {})) for a in actors):
+                raise RelayUnavailable('party relay protocol mismatch; update the launcher and reconnect')
             self._prune_attempts(self.clock())
             if len(self._attempts)>=4096:raise RelayUnavailable('relay attempt history bound')
             members={a.member for a in actors}
@@ -205,6 +220,30 @@ class RelayController:
         finally:
             if lock is not None:lock.release()
 
+    def _installed_view(self,actor):
+        # Caller holds the controller lock. Never carry a table across ACKs.
+        return self._squad_views.get(actor.member,self._view)
+
+    @staticmethod
+    def _ack_views(ack,members):
+        # Old coordinators use one global installation barrier. A negotiated
+        # table must be complete, bounded and unanimous within each squad.
+        if 'squad_views' not in ack:
+            return {}
+        rows,ceiling=ack['squad_views'],ack['route_view']
+        if (type(rows) is not dict or len(rows)!=len(members)
+                or type(ceiling) is not int or not 0<=ceiling<2**64):
+            raise RelayUnavailable('invalid squad installation table')
+        result={};groups={}
+        for row in members:
+            key=(row['scope'],row['epoch'])
+            value=rows.get(str(row['id']))
+            if (type(value) is not int or not 0<value<=ceiling
+                    or groups.setdefault(key,value)!=value):
+                raise RelayUnavailable('inconsistent squad installation view')
+            result[row['id']]=value
+        return result
+
     def group_proof(self,selections):
         """Cached bilateral native proof; never perform HTTP on a Game pump."""
         actors=tuple(sorted((self.capture(s) for s in selections),key=lambda a:a.member))
@@ -232,7 +271,7 @@ class RelayController:
                     and (sessions[a.member].get('transport',{}).get('scope'),
                          sessions[a.member].get('transport',{}).get('epoch'))!=established
                     for a in actors):continue
-            if any(not self._native_ready(a,sessions.get(a.member,{}),installed=self._view,established=established) for a in actors):continue
+            if any(not self._native_ready(a,sessions.get(a.member,{}),installed=self._installed_view(a)) for a in actors):continue
             if len(actors)>1:
                 connected=True
                 for actor in actors:
@@ -245,38 +284,38 @@ class RelayController:
         return result
 
     def _native_context_ready(self,actor,status,*,installed=None,context=None):
-        if status.get('control_alive') is False:return False
+        if not _compatible_edge(status) or status.get('control_alive') is not True:return False
         if status.get('transport',{}).get('failed'):return False
         if status.get('closed') or not status.get('connected') or status.get('binding')!=actor.binding():return False
         now=int(time.time()*1000);at=status.get('native_report_at_ms',0)
         n=status.get('native',{})
         if not 0<=now-at<=1250 or n.get('character_id')!=actor.actor or not 0<n.get('socket',0)<0xffffffff or not 0<n.get('native_port',0)<=65535 or n.get('context_generation',0)<=0:return False
-        if installed is not None and n.get('installed_route_view')!=installed:return False
+        if installed is not None:
+            receipt=n.get('installed_route_view')
+            if type(receipt) is not int or receipt!=installed:return False
+            if actor.member in self._squad_views:
+                # The status page predates the ACK. It must describe the
+                # exact installed squad, including after a roster change.
+                row=self._published.get(actor.member)
+                path=status.get('transport') or {}
+                if (not row or type(path.get('scope')) is not int or type(path.get('epoch')) is not int
+                        or (path['scope'],path['epoch'])!=(row['scope'],row['epoch'])):
+                    return False
         return context is None or n.get('context_generation') == context
 
-    @staticmethod
-    def _large_probe_age_limit(status,established):
-        path=status.get('transport') or {}
-        mode=path.get('mode')
-        budget=(established is not None and mode in ('udp', 'wss')
-                and (path.get('scope'),path.get('epoch'))==established
-                and status.get(f'{mode}_probe_budget') is True)
-        return 12000 if budget and mode == 'udp' and status.get('udp_extended_budget') is True else 6000 if budget else 2000
-
-    def _native_ready(self,actor,status,*,installed=None,context=None,established=None):
+    def _native_ready(self,actor,status,*,installed=None,context=None):
         if not self._native_context_ready(actor, status, installed=installed, context=context):
             return False
         verified=status['native'].get('verified_sizes_age_ms') or {}
-        large_age=self._large_probe_age_limit(status,established)
-        for size in (64,512,8192):
+        for size in COORD_PROBE_SIZES:
             age=verified.get(str(size),verified.get(size))
-            if type(age) is not int or not 0<=age<=(large_age if size==8192 else 2000):
+            if type(age) is not int or not 0<=age<=COORD_PROBE_MAX_AGE_MS:
                 return False
         return True
 
     def _awaiting_initial_wss_proof(self, attempt, actor, status):
         path = status.get('transport', {})
-        # A newly selected WSS path may need its own full proof after UDP
+        # A newly selected WSS path may need its own small probes after UDP
         # prewarm. Stay PREPARING within the original deadline and context.
         return (attempt.state == 'PREPARING' and path.get('mode') == 'wss'
                 and (path.get('scope'), path.get('epoch')) == (attempt.scope, attempt.epoch)
@@ -300,23 +339,30 @@ class RelayController:
         with self._lock:
             if self._recovery_overlap({x.member for x in actors}):raise RelayWarming('party control recovering')
             if self.clock()-self._status_at>1.25 or self.clock()-self._published_at>1.25:raise RelayUnavailable('relay authority evidence expired')
-            status=self._status;published=self._published;view=self._view
+            status=self._status;published=self._published
+            for actor in actors:
+                if actor.boot != self._boot:
+                    raise RelayUnavailable(f'relay authority changed for cid={actor.actor}')
+                if actor.member in status and not _compatible_edge(status[actor.member]):
+                    raise RelayUnavailable('party relay protocol mismatch; update the launcher and reconnect')
             if invitation:
                 idle=[a for a in actors if status.get(a.member,{}).get('idle_probe') is True]
                 if idle:
-                    expires=self.clock()+4
+                    now=self.clock()
                     plans=self._ordinary_preflight if ordinary else self._probe_preflight
+                    added=False
                     for actor in idle:
-                        plans[actor.member]=(actor,expires)
-                    self._wake.set()
+                        pending=plans.get(actor.member)
+                        if pending and pending[0]==actor and now<pending[1]:
+                            continue
+                        plans[actor.member]=(actor,now+4)
+                        added=True
+                    if added:
+                        self._wake.set()
                     raise RelayWarming('relay is checking the transport for this invitation')
             for actor in actors:
                 row = status.get(actor.member, {})
-                if actor.boot != self._boot:
-                    raise RelayUnavailable(f'relay authority changed for cid={actor.actor}')
-                prior=published.get(actor.member)
-                established=(prior['scope'],prior['epoch']) if prior and prior['active'] else None
-                if self._native_ready(actor, row, installed=None if invitation else view, established=established):
+                if self._native_ready(actor, row, installed=None if invitation else self._installed_view(actor)):
                     continue
                 native = row.get('native') or {}
                 if row.get('closed') or row.get('transport', {}).get('failed'):
@@ -327,9 +373,9 @@ class RelayController:
                     reason = 'native character mismatch'
                 else:
                     ages = native.get('verified_sizes_age_ms') or {}
-                    missing = [str(size) for size in (64,512,8192)
+                    missing = [str(size) for size in COORD_PROBE_SIZES
                                if type(ages.get(str(size), ages.get(size))) is not int
-                               or not 0 <= ages.get(str(size), ages.get(size)) <= 2000]
+                               or not 0 <= ages.get(str(size), ages.get(size)) <= COORD_PROBE_MAX_AGE_MS]
                     age = int(time.time()*1000) - (row.get('native_report_at_ms') or 0)
                     if not row.get('connected') or not row.get('binding'):
                         reason = 'awaiting connection or binding'
@@ -356,7 +402,7 @@ class RelayController:
             a=self._attempts.get(attempt_id)
             if a is None or a.state!='READY' or a.actors!=actors or self.clock()>=a.deadline:return False
             if self.clock()-self._status_at>1.25 or self.clock()-self._published_at>1.25:return False
-            if any(not self._native_ready(x,self._status.get(x.member,{}),installed=self._view,context=a.contexts.get(x.member)) for x in actors):return False
+            if any(not self._native_ready(x,self._status.get(x.member,{}),installed=self._installed_view(x),context=a.contexts.get(x.member)) for x in actors):return False
             if any(a.paths.get(x.member)!=self._status.get(x.member,{}).get('transport',{}) for x in actors):return False
             a.state='CONNECTING';a.native_deadline=self.clock()+18;a.released=True
             return True
@@ -399,10 +445,14 @@ class RelayController:
         # A bounded page prevents many logged-in solo users from making a
         # single status document exceed the private client's response cap.
         result=self.control.request('POST','/v1/control/status',{'member_ids':[]})
+        if not _compatible_coordinator(result):
+            raise RelayUnavailable('party relay coordinator protocol mismatch')
         result['sessions']=[]
         ordered=sorted(members)
         for offset in range(0,len(ordered),16):
             page=self.control.request('POST','/v1/control/status',{'member_ids':ordered[offset:offset+16]})
+            if not _compatible_coordinator(page):
+                raise RelayUnavailable('party relay coordinator protocol changed while reading status')
             if page['boot']!=result['boot'] or page['authority']['version']!=result['authority']['version']:
                 raise RelayUnavailable('authority changed while reading status pages')
             result['sessions'].extend(page['sessions'])
@@ -444,46 +494,6 @@ class RelayController:
     def _native_identity(row):
         return tuple(row.get('native',{}).get(k) for k in
                      ('character_id','context_generation','socket','native_port'))
-
-    def _remember_probe_gap(self, current, sessions, proof):
-        # Keep a reference to the last proved roster only if the single
-        # mismatch is an ageing large probe. Never refresh its timestamp or
-        # expose this to group_proof, endpoints, route hints or publication.
-        now=self.clock()
-        held={}
-        for key,last in {**self._roster_grace,**self._relay_evidence}.items():
-            if (len(key)<2 or key in proof or not 0<=now-last.at<1.25
-                    or any(m not in current or m not in self._published for m in key)):
-                continue
-            actors=tuple(current[m] for m in key)
-            boot,scope,epoch,tokens=last.stamp
-            if boot!=self._boot or tokens!=tuple((a.member,a.token) for a in actors):continue
-            probe_late=False
-            for actor in actors:
-                m=actor.member
-                wire=self._published[m]
-                row=sessions[m]
-                path=row.get('transport') or {}
-                native=row.get('native') or {}
-                ages=native.get('verified_sizes_age_ms') or {}
-                if ((wire['scope'],wire['epoch'])!=(scope,epoch)
-                        or (path.get('scope'),path.get('epoch'))!=(scope,epoch)
-                        or path.get('mode') not in ('udp','wss')
-                        or row.get('control_alive') is not True or row.get('peer_only') is not True
-                        or not self._native_context_ready(actor,row,installed=self._view)
-                        or self._native_identity(row)!=self._native_identity(self._status.get(m,{}))):
-                    break
-                sizes=[ages.get(str(k),ages.get(k)) for k in (64,512,8192)]
-                large=self._large_probe_age_limit(row,(scope,epoch))
-                if any(type(age) is not int or not 0<=age<=limit
-                       for age,limit in zip(sizes,(2000,2000,large+1250))):break
-                probe_late=probe_late or sizes[-1]>large
-                peers={p['key']:p for p in native.get('peers') or ()}
-                if any(b!=actor and (peers.get(b.key,{}).get('state')!=0
-                       or peers[b.key].get('incoming_confirmed') is not True) for b in actors):break
-            else:
-                if probe_late:held[key]=last
-        self._roster_grace=held
 
     def _combat_membership_stamp(self,a,source):
         # Metadata only. Never acquire gameplay locks beneath the control
@@ -530,7 +540,7 @@ class RelayController:
         # Keep a game roster only. Detached members are never added to valid,
         # so their route is removed in this very snapshot, even during grace.
         if (not a.released or source is None or a.party_source!=source or len(failed)>1
-                or status.get('direct_party_peer_only') is not True
+                or not _compatible_coordinator(status)
                 or a.recovering and (now>=a.recovery_until or not set(failed)<=set(a.recovering))):
             return False
         key=tuple(sorted(x.member for x in a.actors))
@@ -540,21 +550,18 @@ class RelayController:
             return False
         if not a.recovering:
             previous=self._relay_evidence.get(key)
-            probe_gap=previous is None
-            if probe_gap:previous=self._roster_grace.get(key)
-            if probe_gap and previous and now>=previous.at+1.25:return False
             if (not failed or previous is None or not 0<=now-previous.at<=1.25
                     or previous.stamp[:3]!=(self._boot,a.scope,a.epoch)):
                 return False
             before=self._status.get(failed[0],{})
-            if before.get('peer_only') is not True or before.get('control_alive') is not True:return False
+            if not _compatible_edge(before) or before.get('control_alive') is not True:return False
             prior=self._native_identity(before)
         for actor in a.actors:
             m=actor.member
             row=sessions.get(m,{})
             if (m not in game_selected or current.get(m)!=actor or m in self._rejected
                     or self._bound.get(m)!=actor.binding() or row.get('binding')!=actor.binding()
-                    or row.get('peer_only') is not True or row.get('control_alive') is not True
+                    or not _compatible_edge(row) or row.get('control_alive') is not True
                     or row.get('closed') is not False or row.get('transport',{}).get('failed')):
                 return False
             if m in failed and row.get('connected') is not False:return False
@@ -567,15 +574,10 @@ class RelayController:
             a.recovering=failed
             a.recovery_native=prior
             a.recovery_until=now+1.25
-            if probe_gap:
-                a.recovery_until=min(a.recovery_until,previous.at+1.25)
-                self._roster_grace.pop(key,None)
-                self._rejoin_event('rejoin_probe_gap')
-            else:
-                a.recovery_room=self._combat_membership_stamp(a,source)
-                if a.recovery_room:
-                    a.recovery_until=now+5.
-                    self._rejoin_event('rejoin_boss_held' if a.recovery_room[0] else 'rejoin_room_held')
+            a.recovery_room=self._combat_membership_stamp(a,source)
+            if a.recovery_room:
+                a.recovery_until=now+5.
+                self._rejoin_event('rejoin_boss_held' if a.recovery_room[0] else 'rejoin_room_held')
             self._relay_evidence.pop(key,None)
         return True
 
@@ -762,12 +764,13 @@ class RelayController:
                     # old roster or revoke the same member's subsequent group.
                     if a.state=='RETIRED':continue
                     a.state='ABORTED';a.reason='relay_restarted'
-                self._groups={};self._bound={};self._rejected={};self._published={};self._probe_preflight={};self._ordinary_preflight={};self._solo_since={}
+                self._groups={};self._bound={};self._rejected={};self._published={};self._squad_views={};self._probe_preflight={};self._ordinary_preflight={};self._solo_since={}
             self._boot=boot;self._epoch=max(self._epoch,authority.get('max_epoch',0));self._version=max(self._version,authority['version'])
         # A dead/replaced edge cannot bind. Omit only that session instead of
         # repeatedly failing the global heartbeat for unrelated live teams.
         admissible={member for member,a in current.items() if a.boot==boot
-            and sessions.get(member,{}).get('control_alive') is not False
+            and _compatible_edge(sessions.get(member,{}))
+            and sessions[member].get('control_alive') is True
             and not sessions.get(member,{}).get('closed',True)
             and not sessions.get(member,{}).get('transport',{}).get('failed',False)
             and sessions.get(member,{}).get('connected') is True
@@ -789,7 +792,8 @@ class RelayController:
                 retained=[r for member,r in self._published.items() if member not in removed
                     and member in admissible]
                 self._version+=1;version=self._version
-            self.control.publish(boot,version,retained,[])
+            fence=self.control.publish(boot,version,retained,[])
+            self._ack_views(fence,retained)
             for actor in changed:
                 try:self.control.request('POST','/v1/control/bind',{'member_id':actor.member,'binding':actor.binding()})
                 except RelayBindingRejected:
@@ -803,10 +807,11 @@ class RelayController:
         now=self.clock()
         valid={member for member,a in current.items() if member in admissible
             and member not in self._rejected and self._bound.get(member)==a.binding()
-            and sessions.get(member,{}).get('connected') is True
-            and not sessions.get(member,{}).get('closed',True)
-            and sessions.get(member,{}).get('control_alive') is not False
-            and not sessions.get(member,{}).get('transport',{}).get('failed',False)
+            and _compatible_edge(sessions.get(member,{}))
+            and sessions[member].get('connected') is True
+            and not sessions[member].get('closed',True)
+            and sessions[member].get('control_alive') is True
+            and not sessions[member].get('transport',{}).get('failed',False)
             and sessions[member].get('binding')==a.binding() and self.current(a)}
         game_selected={a.member for a in candidates+[x for attempt in attempts for x in attempt.actors]
             if self._game_selected(a)}
@@ -999,20 +1004,40 @@ class RelayController:
         else:
             self._town_since.clear();self._media_since.clear();self._solo_since.clear()
             ack=self.control.publish(boot,version,members,pending)
+        views=self._ack_views(ack,members)
         with self._lock:
+            if self._view and self._view!=ack['route_view']:
+                # Count unchanged squads once per global transition. Do not
+                # persist identities, route numbers, or raw client reports.
+                prior={};updated={}
+                for row in self._published.values():
+                    prior.setdefault((row['scope'],row['epoch']),set()).add(row['id'])
+                for row in members:
+                    updated.setdefault((row['scope'],row['epoch']),set()).add(row['id'])
+                for key,ids in updated.items():
+                    if prior.get(key)==ids and len(ids)>1:
+                        stable=all(views.get(i,ack['route_view'])==
+                                   self._squad_views.get(i,self._view) for i in ids)
+                        self._rejoin_event('unchanged_squad_kept' if stable else 'unchanged_squad_reinstalled')
+            self._squad_views=views
             self._published={r['id']:r for r in members};self._published_at=self.clock();self._view=ack['route_view']
             active={member:a for member,a in current.items() if member in valid}
             proof=self._evidence_snapshot(active,members,sessions)
-            self._remember_probe_gap(active,sessions,proof)
+            for ids,previous in self._relay_evidence.items():
+                if len(ids)<2 or ids in proof:continue
+                if all(i in self._published and
+                       (self._published[i]['scope'],self._published[i]['epoch'])==previous.stamp[1:3]
+                       for i in ids):
+                    self._rejoin_event('active_squad_proof_lost')
             self._status=sessions;self._status_at=self.clock()
             self._relay_evidence=proof
             for a in self._attempts.values():
                 if a.state=='ABORTED':
                     a.revoke_acked=not any(r['scope']==a.scope and r['epoch']==a.epoch for r in members)
                 if not a.activated or a.state not in ('PREPARING','READY','CONNECTING'):continue
-                installed=all(self._native_ready(x,sessions.get(x.member,{}),installed=self._view,context=a.contexts.get(x.member)) for x in a.actors)
+                installed=all(self._native_ready(x,sessions.get(x.member,{}),installed=self._installed_view(x),context=a.contexts.get(x.member)) for x in a.actors)
                 if a.state=='PREPARING' and installed:
-                    a.state='READY';a.view=self._view
+                    a.state='READY';a.view=self._installed_view(a.actors[0])
                     a.paths={x.member:dict(sessions[x.member].get('transport',{})) for x in a.actors}
                 if a.state=='CONNECTING' and installed:
                     connected=True
@@ -1033,6 +1058,9 @@ class RelayController:
             for reason,n in probe_sample.items():
                 counts[reason]=min(2147483647,counts.get(reason,0)+n)
             self._raid_probe_counts=counts
+
+    def notify_squad_invitation(self):
+        self._wake.set()
 
     def start(self):
         if self._thread is not None:raise RuntimeError('relay authority already started')

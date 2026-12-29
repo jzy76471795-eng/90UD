@@ -1,4 +1,5 @@
 {
+  "source_pvf": "E:\\Game\\DNF\\Study\\server_proto\\resources\\pvf\\USDOF_client_script_readable_20260705.pvf",
   "source_lst": "n_quest/quest.lst",
   "logic": "s4a12-ComputeAcceptableQuests-lite (no answer flags)",
   "jobs": {
@@ -811,6 +812,78 @@
         3112
       ],
       "count": 34
+    }
+  },
+  "meta_sample": {
+    "101": {
+      "path": "n_quest/silvercrown/epic_1_silvercrown_1.qst",
+      "name": "Blue Guardian Vetala",
+      "grade": "[epic]",
+      "level": [
+        1,
+        99
+      ],
+      "job": "[all]"
+    },
+    "177": {
+      "path": "n_quest/Expertjob/lv2_archemist_05.qst",
+      "name": "[Special Job] For Alchemy - White",
+      "grade": "[daily]",
+      "level": [
+        1,
+        99
+      ],
+      "job": "[all]"
+    },
+    "178": {
+      "path": "n_quest/Expertjob/lv2_enchanter_01.qst",
+      "name": "[Special Job] Low Grade Elemental Crystal",
+      "grade": "[daily]",
+      "level": [
+        1,
+        99
+      ],
+      "job": "[all]"
+    },
+    "179": {
+      "path": "n_quest/Expertjob/lv6_enchanter_01.qst",
+      "name": "[Special Job] Superlative Grade Elemental Crystal",
+      "grade": "[daily]",
+      "level": [
+        1,
+        99
+      ],
+      "job": "[all]"
+    },
+    "180": {
+      "path": "n_quest/Expertjob/lv2_doll_controller01.qst",
+      "name": "[Special Job] Ethereal Animate Spirit",
+      "grade": "[daily]",
+      "level": [
+        1,
+        99
+      ],
+      "job": "[all]"
+    },
+    "1016": {
+      "path": "n_quest/ElvenGard/Lorien/sq.qst",
+      "name": "Seria Kirmin",
+      "grade": "[epic]",
+      "level": [
+        1,
+        99
+      ],
+      "job": "[all]"
+    },
+    "3104": {
+      "path": "n_quest/StoryBook/story_book5.qst",
+      "name": "Blue Guardian",
+      "grade": "[side]",
+      "level": [
+        1,
+        99
+      ],
+      "job": "[all]"
     }
   }
 }

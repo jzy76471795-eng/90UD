@@ -27,13 +27,16 @@ def _entry_int(entry: Any, name: str, default: int = 0) -> int:
         return int(default)
 
 
-def _load_current_character(repo: Any, character_id: int, account_hint: int) -> Any:
+def load_owned_character(repo: Any, account_id: int, character_id: int) -> Any:
+    """Read only the actor bound to the current account, including on legacy repositories."""
     cid = int(character_id)
-    if int(account_hint or 0) > 0:
-        for row in repo.list_by_account(int(account_hint)):
-            if _entry_int(row, "character_id") == cid:
-                return row
-    for row in repo.list_all_alive():
+    aid = int(account_id)
+    if cid <= 0 or aid <= 0:
+        return None
+    lookup = getattr(repo, "get_owned_character", None)
+    if callable(lookup):
+        return lookup(aid, cid)
+    for row in repo.list_by_account(aid):
         if _entry_int(row, "character_id") == cid:
             return row
     return None
@@ -82,10 +85,15 @@ def build_preselect_weapon_avatar_userinfo1(
 
     try:
         repo = server._repo()
-        account_id = int(repo.get_account_id_for_character(character_id) or 0)
-        if account_id <= 0:
-            account_id = int(getattr(server, "account_id", 1) or 1)
-        current = _load_current_character(repo, character_id, account_id)
+        account_id = _entry_int(server, "account_id")
+        if not account_id or account_id != int(repo.get_account_id_for_character(character_id) or 0):
+            return None, "preselect_userinfo1=skip_character_missing"
+        # The current selector already loaded this character. Recheck progression
+        # and worn items below without rebuilding the same roster snapshot.
+        current = character
+        if (_entry_int(current, "character_id") != character_id
+                or _entry_int(current, "account_id") != account_id):
+            current = load_owned_character(repo, account_id, character_id)
         if current is None:
             return None, "preselect_userinfo1=skip_character_missing"
 
@@ -164,4 +172,5 @@ def build_preselect_weapon_avatar_userinfo1(
 __all__ = [
     "WEAPON_AVATAR_SLOT",
     "build_preselect_weapon_avatar_userinfo1",
+    "load_owned_character",
 ]

@@ -6,6 +6,7 @@ import random
 import re
 import threading
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Mapping
 
 from game.character.item_metadata import resolve_item_metadata
@@ -435,15 +436,16 @@ def warmup_enchant_by_bead_index(cache: Any = None) -> dict[str, Any]:
 
 
 def clear_enchant_by_bead_index() -> None:
-    global _BEAD_RULES
+    global _BEAD_RULES, _LOTUS_WIRE_CARD
     with _LOCK:
         _BEAD_RULES = None
+        _LOTUS_WIRE_CARD = None
         _LAZY_RESOLVED_IDS.clear()
 
 
 def install_enchant_by_bead_index(records: Mapping[int, EnchantBeadRule]) -> None:
     """Install an already parsed index, primarily for deterministic tests."""
-    global _BEAD_RULES
+    global _BEAD_RULES, _LOTUS_WIRE_CARD
     normalized: dict[int, EnchantBeadRule] = {}
     for raw_item_id, rule in records.items():
         item_id = int(raw_item_id) & 0xFFFFFFFF
@@ -452,8 +454,10 @@ def install_enchant_by_bead_index(records: Mapping[int, EnchantBeadRule]) -> Non
         if int(rule.item_id) != item_id or int(rule.card_item_id) <= 0:
             raise ValueError("enchant bead rule identity mismatch")
         normalized[item_id] = rule
+    lotus_wire_card = _compatible_lotus_wire_card(normalized)
     with _LOCK:
         _BEAD_RULES = normalized
+        _LOTUS_WIRE_CARD = lotus_wire_card
         _LAZY_RESOLVED_IDS.clear()
 
 
@@ -521,6 +525,106 @@ def get_enchant_bead_rule(item_id: int) -> EnchantBeadRule | None:
             _BEAD_RULES = {}
         _BEAD_RULES[bead_item_id] = rule
         return rule
+
+
+# Preserve the canonical card in storage. The paired PVF provides a
+# client-visible display record carrying the same exact effect.
+_SNOW_LILY_SAVED_CARD = 10008651
+_SNOW_LILY_DISPLAY_CARD = 10092558
+_SNOW_LILY_BEADS = frozenset((10008557, 490735256, 490003767, 490007139))
+
+
+def snow_lily_card_for_wire(card_id: int) -> int:
+    if card_id == _SNOW_LILY_SAVED_CARD:
+        rule = get_enchant_bead_rule(490007139)
+        if rule is not None and rule.card_item_id == _SNOW_LILY_DISPLAY_CARD:
+            return _SNOW_LILY_DISPLAY_CARD
+    return card_id
+
+
+def snow_lily_card_for_storage(bead_id: int, card_id: int) -> int:
+    if bead_id in _SNOW_LILY_BEADS and card_id == _SNOW_LILY_DISPLAY_CARD:
+        return _SNOW_LILY_SAVED_CARD
+    return card_id
+
+
+# These two card records represent the same enchantment. The current client
+# resolves the newer card, while previously enchanted gear stores the old ID.
+_LOTUS_BEAD = 2600295
+_LOTUS_STORED_CARD = 3601
+_LOTUS_CLIENT_BEAD = 10089648
+_LOTUS_CLIENT_CARD = 10089649
+_LOTUS_WIRE_CARD = None
+
+_BLACK_FIN_STORED_CARD = 3712
+_BLACK_FIN_DISPLAY_CARD = 491800002
+
+
+@lru_cache(maxsize=1)
+def _black_fin_wire_card(reader: Any) -> int:
+    """Resolve the client alias only while it duplicates the saved card exactly."""
+    try:
+        paths = _parse_lst_id_path_map(reader.read_text(STACKABLE_LIST_PATH))
+        source = paths.get(_BLACK_FIN_STORED_CARD)
+        display = paths.get(_BLACK_FIN_DISPLAY_CARD)
+        if source and display:
+            source_raw = reader.read_raw(f"stackable/{source}")
+            display_raw = reader.read_raw(f"stackable/{display}")
+            if source_raw and source_raw == display_raw:
+                return _BLACK_FIN_DISPLAY_CARD
+    except (OSError, KeyError, ValueError):
+        return _BLACK_FIN_STORED_CARD
+    return _BLACK_FIN_STORED_CARD
+
+
+def _compatible_lotus_wire_card(records: Mapping[int, EnchantBeadRule]) -> int:
+    source = records.get(_LOTUS_BEAD)
+    display = records.get(_LOTUS_CLIENT_BEAD)
+    if source is None or display is None:
+        return _LOTUS_STORED_CARD
+    if (source.card_item_id, display.card_item_id) != (_LOTUS_STORED_CARD, _LOTUS_CLIENT_CARD):
+        return _LOTUS_STORED_CARD
+    if (
+        source.target_item_ids != display.target_item_ids
+        or source.card.allowed_equipment_types != display.card.allowed_equipment_types
+        or source.card.upgrade_counts != display.card.upgrade_counts
+    ):
+        return _LOTUS_STORED_CARD
+
+    def table(rule: EnchantBeadRule) -> tuple[str, ...]:
+        text = pvf_runtime.read_text(rule.card.source_path)
+        _, opened, tail = text.partition("[enchant table]")
+        body, closed, _ = tail.partition("[/enchant table]")
+        if not opened or not closed:
+            return ()
+        return tuple(line.strip() for line in body.splitlines() if line.strip())
+
+    try:
+        source_table, display_table = table(source), table(display)
+    except (OSError, KeyError, ValueError):
+        return _LOTUS_STORED_CARD
+    if source_table and source_table == display_table:
+        return _LOTUS_CLIENT_CARD
+    return _LOTUS_STORED_CARD
+
+
+def enchant_card_for_wire(card_id: int) -> int:
+    global _LOTUS_WIRE_CARD
+    if card_id == _BLACK_FIN_STORED_CARD:
+        return _black_fin_wire_card(pvf_runtime.get_or_open_shared_reader())
+    if card_id != _LOTUS_STORED_CARD:
+        return snow_lily_card_for_wire(card_id)
+    with _LOCK:
+        if _LOTUS_WIRE_CARD is None:
+            # Core startup defers the full enchant index. Existing gear can
+            # need a compatible card before the first jewel has been used.
+            records = {
+                bead_id: rule
+                for bead_id in (_LOTUS_BEAD, _LOTUS_CLIENT_BEAD)
+                if (rule := get_enchant_bead_rule(bead_id)) is not None
+            }
+            _LOTUS_WIRE_CARD = _compatible_lotus_wire_card(records)
+        return _LOTUS_WIRE_CARD
 
 
 def resolve_enchant_by_bead(
@@ -696,6 +800,7 @@ __all__ = [
     "EnchantCardRule",
     "EnchantResolution",
     "clear_enchant_by_bead_index",
+    "enchant_card_for_wire",
     "get_enchant_bead_rule",
     "install_enchant_by_bead_index",
     "merge_enchant_state",
@@ -704,5 +809,6 @@ __all__ = [
     "parse_enchant_state",
     "parse_enchant_upgrade_count",
     "resolve_enchant_by_bead",
+    "snow_lily_card_for_storage",
     "warmup_enchant_by_bead_index",
 ]

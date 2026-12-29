@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Tuple
@@ -180,7 +181,7 @@ def _select_endpoint(
         and candidate.map_index not in excluded
         and candidate.map_type != "boss" and "boss" not in candidate.filename
         for candidate in candidates
-    ) if require_greed_match and role == "room" and greed_code and greed_code != "aa" else False
+    ) if require_greed_match and role in {"start", "room"} and greed_code and greed_code != "aa" else False
     ranked: list[tuple[int, int, _MapCandidate, str]] = []
     for candidate in candidates:
         coordinate_match = cell in candidate.path_cells
@@ -387,6 +388,9 @@ def warmup_another_arad_index() -> dict[str, int]:
                         cell=cell,
                         greed_code=cell_greed.get(cell, ""),
                         fallback_map_index=int(exact_maps.get(cell, 0)),
+                        # IcePalace Start/Room filenames have their horizontal
+                        # coordinates reversed; DGN/MAP greed is authoritative.
+                        require_greed_match=normalized_dgn_path == "dungeon/act5/icepalace.dgn",
                     )
                     if endpoint is not None:
                         reserved_endpoint_maps.add(int(endpoint.map_index))
@@ -419,7 +423,9 @@ def warmup_another_arad_index() -> dict[str, int]:
                     greed_code=greed_code,
                     fallback_map_index=int(exact_maps.get(cell, 0)),
                     excluded_map_indices=reserved_endpoint_maps,
-                    require_greed_match=normalized_dgn_path == "dungeon/act5/whiteland.dgn",
+                    require_greed_match=normalized_dgn_path in {
+                        "dungeon/act5/whiteland.dgn", "dungeon/act5/icepalace.dgn"
+                    },
                 )
                 if endpoint is None:
                     continue
@@ -643,6 +649,70 @@ def validate_another_arad_selection(
         ),
         "ok",
     )
+
+
+def another_arad_daily_limit() -> int:
+    text = pvf_runtime.read_text("etc/crackofdimensionlist.etc")
+    match = re.search(r"(?im)^\[daily enter count\][ \t]*\n[ \t]*(\d+)[ \t]*\n\[/daily enter count\]", text)
+    if match is None or not 1 <= int(match[1]) <= 255:
+        raise ValueError("invalid Another Arad daily entry limit")
+    return int(match[1])
+
+
+def _another_arad_service_day() -> int:
+    from game.character.fatigue_flow import RESET_UTC_OFFSET_SECONDS
+
+    return int(time.time() + RESET_UTC_OFFSET_SECONDS) // 86400
+
+
+def read_another_arad_used_entries(repo: Any, *, account_id: int, character_id: int, limit: int) -> int | None:
+    """Read today's committed character count for the native selector."""
+    with repo.open() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(q.entries, 0) FROM characters AS c "
+            "LEFT JOIN character_another_arad_entries AS q "
+            "ON q.character_id = c.character_id AND q.day_number = ? "
+            "WHERE c.character_id = ? AND c.account_id = ? AND c.delete_flag = 0",
+            (_another_arad_service_day(), character_id, account_id),
+        ).fetchone()
+    return min(limit, max(0, int(row[0]))) if row is not None else None
+
+
+def build_another_arad_daily_info(used: int) -> bytes:
+    # S0/0279 reads two u32s. The selector subtracts the second from the PVF
+    # limit. The first field retains its native default of zero.
+    return b"\x00\x00\x00\x00" + used.to_bytes(4, "little")
+
+
+def record_another_arad_entry(conn: Any, *, account_id: int, character_id: int, limit: int) -> int | None:
+    """Reserve one entry on the same transaction that prepares the first room."""
+    lock = " FOR UPDATE" if getattr(conn, "dialect", None) == "mysql" else ""
+    owner = conn.execute(
+        "SELECT account_id FROM characters WHERE character_id = ? AND delete_flag = 0" + lock,
+        (character_id,),
+    ).fetchone()
+    if owner is None or int(owner[0]) != account_id:
+        raise ValueError("Another Arad character owner mismatch")
+
+    day = _another_arad_service_day()
+    row = conn.execute(
+        "SELECT entries FROM character_another_arad_entries WHERE character_id = ? AND day_number = ?" + lock,
+        (character_id, day),
+    ).fetchone()
+    used = int(row[0]) if row else 0
+    if used >= limit:
+        return None
+    if row is None:
+        conn.execute(
+            "INSERT INTO character_another_arad_entries (character_id, day_number, entries) VALUES (?, ?, 1)",
+            (character_id, day),
+        )
+    else:
+        conn.execute(
+            "UPDATE character_another_arad_entries SET entries = entries + 1 WHERE character_id = ? AND day_number = ?",
+            (character_id, day),
+        )
+    return limit - used - 1
 
 
 def matched_monster_level(character_level: int) -> int:

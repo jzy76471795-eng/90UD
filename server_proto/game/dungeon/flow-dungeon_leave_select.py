@@ -72,6 +72,23 @@ def _env_int(name: str, default: int = 0) -> int:
         return default
 
 
+class _ReturnEquipment:
+    """One live equipment read for appearance, slot creation and the bar update."""
+
+    def __init__(self, repo: Any, cid: int) -> None:
+        self.repo = repo
+        self.cid = cid
+        self.rows = None
+
+    def list_equipped_items(self, character_id: int):
+        if character_id != self.cid:
+            raise ValueError("equipment owner changed during town return")
+        if self.rows is None:
+            # A failed appearance read must still allow the bar update to retry.
+            self.rows = self.repo.list_equipped_items(character_id)
+        return self.rows
+
+
 class DungeonLeaveSelectService:
     def __init__(self, server: Any) -> None:
         self.server = server
@@ -108,19 +125,15 @@ class DungeonLeaveSelectService:
             return self.server._raw_response(flag, opcode, body), "raw"
         return self.server._codec_response(flag, opcode, body), "codec"
 
-    def _load_character_record(self, cid: int | None) -> Any | None:
+    def _load_character_record(self, repo: Any, cid: int) -> Any | None:
         """完整 CharacterRecord（含 equipped_entries / name_bytes），供 USERINFO 用。"""
-        if cid is None or int(cid) <= 0:
-            return None
-        repo = getattr(self.server, "character_repo", None)
-        if repo is None:
-            try:
-                repo = self.server._repo()
-            except Exception:
-                repo = None
-        if repo is None:
-            return None
         account_id = int(getattr(self.server, "account_id", 1) or 1)
+        load_owned = getattr(repo, "get_owned_character", None)
+        if callable(load_owned):
+            try:
+                return load_owned(account_id, cid)
+            except Exception:
+                return None
         try:
             for row in repo.list_by_account(account_id):
                 if int(getattr(row, "character_id", -1) or -1) == int(cid):
@@ -174,7 +187,7 @@ class DungeonLeaveSelectService:
             notes.append("equip_resync=skip no_repo")
             return
 
-        rec = self._load_character_record(int(cid))
+        rec = self._load_character_record(repo, int(cid))
         if rec is None:
             notes.append("equip_resync=skip no_record cid=%s" % cid)
             return
@@ -203,12 +216,13 @@ class DungeonLeaveSelectService:
             except Exception as exc:
                 notes.append("000D_MAIN_err=%r" % (exc,))
 
+        live_equipment = _ReturnEquipment(repo, int(cid))
         equip_helper = load_chain("helper-userinfo_equipment.py")
         equipment, equip_note = equip_helper.resolve_enter_room_equipment(
             rec,
             enabled=True,
             backfill_from_pvf=False,
-            repo=repo,
+            repo=live_equipment,
         )
 
         # 1) USERINFO0：外观 19B（S4A12 回城 subtype0）
@@ -262,19 +276,21 @@ class DungeonLeaveSelectService:
         if _env_bool("USDOF_GAME_DUNGEON_LEAVE_SEND_USERINFO1", True):
             try:
                 exp = int(getattr(rec, "exp", 0) or 0) & 0xFFFFFFFF
-                level = max(1, int(getattr(rec, "level", 1) or 1))
-                try:
-                    exp_db, lv_db = repo.get_character_exp_level(int(cid))
-                    exp = int(exp_db or 0) & 0xFFFFFFFF
-                    if int(lv_db or 0) > 0:
-                        level = max(1, int(lv_db))
-                        try:
-                            rec.level = level
+                growth = {}
+                if callable(getattr(repo, "get_owned_character", None)):
+                    # The owned record was fetched after settlement and cleanup.
+                    from game.character.character_db import STAGE3_LEVEL90_EXP_CAP
+                    exp = min(exp, STAGE3_LEVEL90_EXP_CAP)
+                    growth = dict(grow_type=rec.grow_type, level=rec.level)
+                else:
+                    try:
+                        exp_db, lv_db = repo.get_character_exp_level(int(cid))
+                        exp = int(exp_db or 0) & 0xFFFFFFFF
+                        if int(lv_db or 0) > 0:
+                            rec.level = max(1, int(lv_db))
                             rec.exp = exp
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
                 skills: tuple = ()
                 skill_n = 0
@@ -287,6 +303,7 @@ class DungeonLeaveSelectService:
                             int(cid),
                             int(getattr(rec, "job", 0) or 0),
                             seed_if_empty=False,
+                            **growth,
                         )
                         skills = tuple(skill_list or ())
                         skill_n = len(skills)
@@ -349,7 +366,7 @@ class DungeonLeaveSelectService:
             try:
                 bar_helper = load_chain("helper-equip_itemlist.py")
                 equip_body, equip_n, equip_bar_note = (
-                    bar_helper.build_equipment_bar_update_000e_body(repo, int(cid))
+                    bar_helper.build_equipment_bar_update_000e_body(live_equipment, int(cid))
                 )
                 if equip_body:
                     pkt, used = self._emit(0, 0x000E, equip_body, "codec")

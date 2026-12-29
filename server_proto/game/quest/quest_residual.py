@@ -622,6 +622,13 @@ def match_hunt_kill_channel(
         return None
 
     if type_tag == "hunt enemy":
+        # The r4 ground-drop weapon crates keep the authored 8956
+        # objective for Supply Cut. Only normalize the quest comparison;
+        # combat, building identity and pickup must retain the full map ID.
+        if (int(getattr(meta, "quest_id", 0) or 0) == 15194
+                and int(dungeon_id) == 84 and int(enemy_type) == 3
+                and 173360 <= mon <= 173414):
+            mon = 8956
         # dungeon, difficulty, enemyCode, enemyType, count  — stride 5
         stride = 5
         for ch, off in enumerate(range(0, len(values) - stride + 1, stride)):

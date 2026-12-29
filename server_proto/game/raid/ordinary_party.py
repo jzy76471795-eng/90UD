@@ -5,6 +5,7 @@ This directory owns membership; a raid group is eligibility, not membership.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import os
 import struct
 from time import monotonic
 
@@ -52,6 +53,15 @@ class OrdinaryParties:
     def __init__(self, service):
         self.service = service
         self._parties, self._paused, self._history = {}, {}, {}
+        # Off unless explicitly selected at construction. Never persist this
+        # accelerator or use it as authority for an owner, epoch or ticket.
+        self._index_mode = os.getenv('USDOF_P1_PARTY_INDEX', '1')
+        self._party_by_session = {}
+        self._by_raid = {}
+        self._audit_keys = ()
+        self._audit_pos = self._audit_calls = self._write_depth = 0
+        self._audit_due = 0.0
+        self._index_counts = dict(hit=0, miss=0, mismatch=0, audit=0, shadow=0)
         self._sequence, self._generation, self._used_ids = 0, 0, set()
         if not hasattr(service, '_ordinary_party_id_history'):
             service._ordinary_party_id_history = {value[1] for value in service.native_party._ids.values()}
@@ -69,13 +79,17 @@ class OrdinaryParties:
     def key(party):
         return id(party.entry), party.group, party.generation, party.revision
 
-    def _selection(self, session):
-        cid, aid, _record = self.service._selected_actor(session)
+    def _selection(self, session, *, owners=None):
+        # _own below verifies the live DB owner, including deletion. The
+        # session fields alone are never sufficient to return a seat.
+        cid, aid = self.service._selected_identity(session)
         entry = self.service.current(cid)
         if entry is None:
             raise RaidError('ordinary party requires current owned raid membership')
         epoch = self.service.require_session(entry, session, cid, aid)
-        actor = self.service.native_lobby._own(session, town=False)
+        lobby = self.service.native_lobby
+        actor = (lobby._own(session, town=False) if owners is None else
+                 lobby._own(session, town=False, owners=owners))
         if actor.character_id != cid or actor.account_id != aid:
             raise RaidError('ordinary party requires its actual selected actor')
         group = entry.domain.member(cid).group
@@ -126,6 +140,7 @@ class OrdinaryParties:
                 self._replace_members(party, retained)
 
     def _replace_members(self, party, members):
+        self._invalidate_index()
         party.entry.domain._revoke_ordinary_run(self, self.key(party))
         members = tuple(sorted(members, key=lambda seat: seat.slot))
         key = (id(party.entry), party.group)
@@ -139,12 +154,105 @@ class OrdinaryParties:
         self._parties[key] = updated
         return updated
 
-    def _prune(self):
-        for party in tuple(self._parties.values()):
+    def _owner_batch(self, sessions):
+        # A snapshot is local to this one check, never cached across sends,
+        # joins or approval attempts. Keep each read within the repo limit.
+        load = getattr(self.service, '_load_selected_owners', None)
+        if not callable(load):
+            return None
+        sessions = tuple({id(s): s for s in sessions}.values())
+        owners = {}
+        for index in range(0, len(sessions), 128):
+            try:
+                batch = load(sessions[index:index+128])
+            except Exception:
+                # Batch reads are optional. Do not turn a batch failure
+                # into an empty owner set or discard any seats. A failed
+                # individual verification still propagates as before.
+                return None
+            if batch is None:
+                return None  # Existing per-owner verification remains mandatory.
+            owners.update(batch)
+        return owners
+
+    def _checked_selection(self, session, owners):
+        if owners is None:
+            return self._selection(session)
+        return self._selection(session, owners=owners)
+
+    def _invalidate_index(self):
+        self._party_by_session.clear()
+        self._by_raid.clear()
+        self._audit_keys = ()
+
+    def _index_after_full_check(self):
+        # Parties and seats are immutable. Publish a complete view only
+        # after the original cleanup, never during a transaction.
+        lookup, raids = {}, {}
+        for party in self._parties.values():
+            raids.setdefault(id(party.entry), []).append(party)
+            for seat in party.members:
+                key = id(seat.session)
+                if key in lookup:
+                    self._index_counts['mismatch'] += 1
+                    self._invalidate_index()
+                    return
+                lookup[key] = party
+        self._party_by_session = lookup
+        self._by_raid = {k: tuple(v) for k, v in raids.items()}
+        self._audit_keys = tuple(self._parties)
+        self._audit_pos = self._audit_calls = 0
+        self._audit_due = monotonic() + 0.5
+
+    def _index_candidate(self, session):
+        party = self._party_by_session.get(id(session))
+        if party is None:
+            self._index_counts['miss'] += 1
+            return None
+        if (len(self._audit_keys) != len(self._parties)
+                or self._parties.get((id(party.entry), party.group)) is not party
+                or party not in self._by_raid.get(id(party.entry), ())
+                or any(self._parties.get((id(p.entry), p.group)) is not p
+                       for p in self._by_raid[id(party.entry)])
+                or not any(seat.session is session for seat in party.members)):
+            self._index_counts['mismatch'] += 1
+            self._invalidate_index()
+            return None
+        return party
+
+    def _scope_for_read(self, party):
+        # display_group and manager capacity checks see the whole raid.
+        # A stale seat in another group must disappear on the same read.
+        related = self._by_raid[id(party.entry)]
+        # One unrelated squad at most. Advance even under continuous activity.
+        # No extra timer thread, database connection, or work on idle servers.
+        size = len(self._audit_keys)
+        if size > len(related):
+            self._audit_calls += 1
+            now = monotonic()
+            if self._audit_calls >= 16 or now >= self._audit_due:
+                self._audit_calls = 0
+                self._audit_due = now + 0.5
+                key = self._audit_keys[self._audit_pos]
+                self._audit_pos = (self._audit_pos + 1) % size
+                other = self._parties.get(key)
+                if other is not None and other.entry is not party.entry:
+                    self._index_counts['audit'] += 1
+                    return related + (other,)
+        return related
+
+    def _prune(self, *, extra_sessions=()):
+        return self._check_parties(tuple(self._parties.values()), extra_sessions)
+
+    def _check_parties(self, parties, extra_sessions):
+        sessions = [seat.session for party in parties for seat in party.members]
+        sessions.extend(extra_sessions)
+        owners = self._owner_batch(sessions)
+        for party in parties:
             retained = []
             for seat in party.members:
                 try:
-                    entry, cid, aid, epoch, group, _actor = self._selection(seat.session)
+                    entry, cid, aid, epoch, group, _actor = self._checked_selection(seat.session, owners)
                     valid = (entry is party.entry and (cid, aid, group) ==
                         (seat.character_id, seat.account_id, seat.eligibility_group) and epoch is seat.epoch)
                 except RaidError:
@@ -166,11 +274,19 @@ class OrdinaryParties:
         for key, entry in tuple(self._history.items()):
             if active.get(key) is not entry:
                 self._history.pop(key, None)
+        return owners
+
+    def _existing(self, entry, session):
+        # Only for an authenticated selection immediately after _prune under
+        # the same service lock. No automatic membership creation here.
+        return next((party for party in self._parties.values() if party.entry is entry
+                     and any(seat.session is session for seat in party.members)), None)
 
     def _actors(self, party):
         actors = []
+        owners = self._owner_batch(seat.session for seat in party.members)
         for seat in party.members:
-            entry, cid, aid, epoch, group, actor = self._selection(seat.session)
+            entry, cid, aid, epoch, group, actor = self._checked_selection(seat.session, owners)
             if (entry is not party.entry or epoch is not seat.epoch or
                     (cid, aid, group) != (seat.character_id, seat.account_id, seat.eligibility_group)):
                 raise RaidError('ordinary membership selection expired')
@@ -241,6 +357,7 @@ class OrdinaryParties:
         party = self._parties.get(key)
         if party is None:
             party = self._new(entry, -cid, (session,), enforce_group=False)
+            self._invalidate_index()
             self._parties[key] = party
             self._history[id(entry)] = entry
         self._paused.pop(id(session), None)
@@ -248,11 +365,31 @@ class OrdinaryParties:
 
     def current(self, session, *, auto=True):
         with self.service._lock:
-            self._prune()
-            entry, cid, _aid, _epoch, group, _actor = self._selection(session)
-            for existing in self._parties.values():
-                if existing.entry is entry and any(seat.session is session for seat in existing.members):
-                    return existing
+            indexed = not self._write_depth and self._index_mode in ('shadow', '1')
+            hint = self._index_candidate(session) if indexed else None
+            if hint is not None and self._index_mode == '1':
+                owners = self._check_parties(self._scope_for_read(hint), (session,))
+                # A removed seat, a revoked selection or an audit repair
+                # invalidates the entire view. Fall back before auto-formation.
+                if self._party_by_session.get(id(session)) is hint:
+                    entry, cid, aid, epoch, group, _actor = self._checked_selection(session, owners)
+                    if (entry is hint.entry and any(
+                            seat.session is session and seat.epoch is epoch
+                            and (seat.character_id, seat.account_id, seat.eligibility_group)
+                            == (cid, aid, group) for seat in hint.members)):
+                        self._index_counts['hit'] += 1
+                        return hint
+                self._index_counts['mismatch'] += 1
+                self._invalidate_index()
+            owners = self._prune(extra_sessions=(session,))
+            entry, cid, _aid, _epoch, group, _actor = self._checked_selection(session, owners)
+            existing = self._existing(entry, session)
+            if indexed:
+                if self._index_mode == 'shadow' and hint is not None:
+                    self._index_counts['shadow' if existing is hint else 'mismatch'] += 1
+                self._index_after_full_check()
+            if existing is not None:
+                return existing
             party = self._parties.get((id(entry), group))
             if not auto or not self.uses(entry):
                 return None
@@ -273,6 +410,7 @@ class OrdinaryParties:
                     revision=party.revision + 1)
                 self._facts(self._actors(proposed))
                 party.entry.domain._revoke_ordinary_run(self, self.key(party))
+                self._invalidate_index()
                 self._parties[(id(entry), party.group)] = proposed
                 return proposed
             sessions = []
@@ -293,6 +431,7 @@ class OrdinaryParties:
             if any(getattr(candidate, 'in_dungeon_run', False) for candidate in sessions):
                 raise RaidError('ordinary formation cannot alter an active run')
             party = self._new(entry, group, sessions)
+            self._invalidate_index()
             self._parties[(id(entry), group)] = party
             self._history[id(entry)] = entry
             return party
@@ -562,6 +701,10 @@ class OrdinaryParties:
             self._generation, set(self._used_ids), dict(native._pending), dict(native._ids), native._sequence,
             dict(self.service._lobby_pending), set(self.service._ordinary_party_id_history), dict(native._join_replays),
             dict(native._clears))
+        # Writes include direct party creation by SquadInvites. During
+        # nested edits only the authoritative table is visible to current().
+        self._invalidate_index()
+        self._write_depth += 1
         try:
             yield
         except Exception:
@@ -569,6 +712,8 @@ class OrdinaryParties:
              self._used_ids, native._pending, native._ids, native._sequence, self.service._lobby_pending,
              self.service._ordinary_party_id_history, native._join_replays, native._clears) = before
             raise
+        finally:
+            self._write_depth -= 1
 
     def _town(self, session, party=None, *, additional_sessions=()):
         self.service._actor(session)

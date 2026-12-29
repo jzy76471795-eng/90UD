@@ -570,7 +570,7 @@ class RaidRunBridge:
         return True
 
     def note_send(self, session, binding, flag, opcode, *, request_opcode, room_state=None,
-                  loading_cycle=None):
+                  loading_cycle=None, enter_move=False):
         """Call after sendall succeeded, with the originating C1 opcode.
 
         001D additionally carries its real cached room object. Packet construction
@@ -593,7 +593,8 @@ class RaidRunBridge:
                         record.sent_rooms.add(room_key)
                     record.entry_sent.add(key)
                 elif key == (0, 0x001D) and request_opcode == 0x002D and group.accepted:
-                    record.sent_rooms.add(self._room(session, room_state))
+                    room_key = self._room(session, room_state)
+                    record.sent_rooms.add(room_key)
                 else:
                     raise BridgeError("entry/map send came from an unrelated request")
                 if key == (0, 0x001D):
@@ -604,6 +605,10 @@ class RaidRunBridge:
                     record.loading_cycle += 1
                     record.loading_requested = False
                     record.loading_sent.clear()
+                    if enter_move and request_opcode == 0x002D:
+                        # A move receipt and the associated room journal entry
+                        # are one operation under the same bridge lock.
+                        self._enter_checked_room(record, group, room_key)
             elif key in _LOADING:
                 if request_opcode != 0x0025 or not record.loading_requested or record.entry_sent != _ENTRY:
                     raise BridgeError("loading response has no owned loading request")
@@ -631,14 +636,18 @@ class RaidRunBridge:
             record = self._record(session, binding)
             group = self._check(record, finish_heart=shared_death)
             key = self._room(session, room_state)
-            if not group.accepted or key not in record.sent_rooms:
-                raise BridgeError("room event requires committed run and actual START_MAP send")
-            if key in record.entered_rooms:
-                return False
-            owner = binding.owner
-            record.raid.enter_map(binding.ticket.run_id, owner.character_id, owner.account_id, key[3], self._clock())
-            record.entered_rooms.add(key)
-            return True
+            return self._enter_checked_room(record, group, key)
+
+    def _enter_checked_room(self, record, group, key):
+        if not group.accepted or key not in record.sent_rooms:
+            raise BridgeError("room event requires committed run and actual START_MAP send")
+        if key in record.entered_rooms:
+            return False
+        binding = record.binding
+        owner = binding.owner
+        record.raid.enter_map(binding.ticket.run_id, owner.character_id, owner.account_id, key[3], self._clock())
+        record.entered_rooms.add(key)
+        return True
 
     def accept_volcano_boss_death(self, session, binding, actor_row):
         """Sample the barrier before the ordinary DIE handler mutates the boss."""

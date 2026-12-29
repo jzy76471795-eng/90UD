@@ -44,6 +44,13 @@ CN_RAID_MATERIAL_BONUSES = {
 ANTON_TEAM_DRAWER_SYMBOL = 0x52445731
 
 
+class AdmissionReadinessError(RaidError):
+    """Raised only at the last pre-inventory gate, never after a debit."""
+    def __init__(self, cause=None):
+        super().__init__('complete native multiplayer preparation required before admission')
+        self.cause = cause
+
+
 @dataclass
 class RunData:
     configuration: BattleConfiguration
@@ -157,7 +164,9 @@ class RaidBattleAdapter:
 
     def _selected_peer_owner(self, session):
         # The bridge authenticates each frozen peer independently of the current caller.
-        cid, account, _record = self.service._selected_actor(session)
+        # No combat model is consumed here. Verify the current database owner on
+        # every invocation, including receipts delivered on a different thread.
+        cid, account = self.service._verify_selected_owner(session, None)
         entry = self.service.current(cid)
         if entry is None:
             raise RaidError('selected owner has no frozen raid membership')
@@ -165,7 +174,9 @@ class RaidBattleAdapter:
         return OwnerIdentity(cid, str(account), int(session.selected_channel_id), epoch)
 
     def _entry(self, session):
-        cid, account, _record = self.service._actor(session)
+        cid, account = self.service._verify_selected_owner(session, None)
+        if account != int(self.service.server.account_id):
+            raise RaidError('authenticated selected raid actor unavailable')
         channel = getattr(session, 'selected_channel_id', None)
         owner = None
         if self.owner_resolver is not None:
@@ -295,15 +306,29 @@ class RaidBattleAdapter:
             return self.native_session_prepared(entry, session)
         return self.native_prepared is None or self.native_prepared(entry)
 
-    def selector_dungeon_ids(self, session):
+    def _selector_context(self, session):
+        """None means an ordinary channel; a raid channel can have no battle."""
         if getattr(session, 'selected_channel_id', None) not in (23, 32):
             return None
         raid = self.raid_for_session(session)
         if raid is None or raid.battle is None:
-            return ()
+            return None, None
         now = self.clock()
         raid.advance_clock(now)
-        battle = raid.battle
+        return raid.battle, now
+
+    def in_raid_channel(self, session):
+        # Inside an already guarded scene we still authenticate the session
+        # and advance time. Do not rebuild the lobby's selectable map list.
+        return self._selector_context(session) is not None
+
+    def selector_dungeon_ids(self, session):
+        context = self._selector_context(session)
+        if context is None:
+            return None
+        battle, now = context
+        if battle is None:
+            return ()
         if (battle.status != 'active' or not battle.enter_after <= now < battle.deadline
                 or not self._prepared_for(self.service.current(session.selected_character_id), session)):
             return ()
@@ -803,9 +828,14 @@ class RaidBattleAdapter:
                 packets.append(self.codec(1, C_START_RAID, b'\x01'))
                 session.raid_phase = entry.domain.battle.phase
                 return packets, 'owned leader continued the actual second phase; no additional entry debit'
-            if (self.native_prepared is not None and len(entry.domain.members) > 1
-                    and not self.native_prepared(entry)):
-                raise RaidError('complete native multiplayer preparation required before admission')
+            if self.native_prepared is not None and len(entry.domain.members) > 1:
+                directory = getattr(self.service, 'ordinary_party', None)
+                # The callback only returns bool. Never reuse another check's diagnostic.
+                if directory is not None:
+                    directory._preparation_failure = None
+                if not self.native_prepared(entry):
+                    failure = getattr(directory, '_preparation_failure', None)
+                    raise AdmissionReadinessError(failure[2] if failure and failure[0] is entry else None)
             configuration = self._configuration(entry)
             config = self._configs[entry.raid_type]
             for member in entry.domain.members:

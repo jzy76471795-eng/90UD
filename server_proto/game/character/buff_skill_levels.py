@@ -80,6 +80,12 @@ def _item_levels(item_id):
         return (), (), frozenset()
     text = equipment_property_text(pvf_runtime.read_text(meta.source_path), meta.equipment_slot())
     direct, ranges = _skill_options(text)
+    # This book describes its first line manually as EX/TP only. Do not
+    # subtract it from a normal BUFF. Keep the 48-50 and 85 lines intact.
+    if item_id == 100341668 and '[is skill explain by manual]' in text:
+        ranges = tuple(rule[:-1] + ('tp_only',)
+                       if rule == ('all', 0, 1, 80, 1, False, False) else rule
+                       for rule in ranges)
     partsets = (set_id for set_id in parse_ints(extract_section(text, 'part set index')) if set_id > 0)
     return direct, ranges, frozenset(meta.set_item_ids).union(partsets)
 
@@ -313,6 +319,6 @@ def equipment_skill_levels(items, job, grow, skills, *, extra_items=(), include_
                     amount for _, _, low, high, amount, active_only, exclude_tp in matching
                     if low <= data.required_level <= high
                     and (not active_only or data.is_active)
-                    and not (exclude_tp and data.is_tp_skill)
+                    and (data.is_tp_skill if exclude_tp == 'tp_only' else not (exclude_tp and data.is_tp_skill))
                 )
     return dict(totals)

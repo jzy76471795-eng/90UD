@@ -6,6 +6,7 @@ I/O. Public world identities are shared; progression and loot remain private.
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
+from os import getenv
 from threading import RLock, local
 from time import monotonic
 from uuid import uuid4
@@ -62,6 +63,7 @@ class Cycle:
     queued_at: float = field(default_factory=monotonic)
     life_revisions: dict = field(default_factory=dict)
     member_life_reports: dict = field(default_factory=dict)
+    loading_timing: dict = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -89,6 +91,7 @@ class NormalPartyRuns:
     # must use the normal server writer for both ordinary and raid actors.
     equipment_profile_port = None
     profile_shadow = None
+    _next_run_sweep = 0.0
     def __init__(self, parties):
         self.parties, self.server = parties, parties.server
         self._lock, self._scope = RLock(), local()
@@ -98,6 +101,7 @@ class NormalPartyRuns:
         self.profile_builder = build_profiles
         self.equipment_profile_port = None
         self.profile_shadow = None
+        self.trace_entry_timing = getenv('NINETYUS_PARTY_ENTRY_TIMING') == '1'
         import os
         if os.environ.get('NINETYUS_PROFILE_SHADOW')=='1':
             from game.character.profile_shadow import ProfileShadow
@@ -183,7 +187,7 @@ class NormalPartyRuns:
             for room in cycles:
                 for values in (room.preparing, room.staged, room.sent, room.loaded, room.projected):
                     values.discard(c)
-                for values in (room.prepared, room.profiles, room.loading_tails):
+                for values in (room.prepared, room.profiles, room.loading_tails, room.loading_timing):
                     values.pop(c, None)
             run.deaths.pop(c, None)
             self._jobs.pop(c, None)
@@ -283,6 +287,10 @@ class NormalPartyRuns:
                 if getattr(session,'_pending_room',None) and member.selection[0] not in cycle.sent:
                     return [],'reentry waits for actual START_MAP write'
                 if member.selection[0] not in cycle.loaded:
+                    if self.trace_entry_timing:
+                        frame_at = getattr(session, '_party_loading_frame_at', None)
+                        session._party_loading_frame_at = None
+                        cycle.loading_timing.setdefault(member.selection[0], (frame_at, monotonic()))
                     self._queue(member, 'loading', run, cycle, body)
                 return [], 'ordinary shared loading queued on the actual member thread'
             if getattr(getattr(session,'_pending_room',None),'live',False):
@@ -378,12 +386,19 @@ class NormalPartyRuns:
         return all(bool(r.get('killed')) for r in getattr(session,'dungeon_room_mons',())
                    if r.get('is_blocking',True))
 
-    def _maintain(self):
-        for run in tuple({id(r):r for _,r in self._runs.values()}.values()):
+    def _closing_cleanup_pending(self, run):
+        return False
+
+    def _maintain(self, *, completed_run=None):
+        runs = ((completed_run,) if completed_run is not None else
+                tuple({id(r):r for _,r in self._runs.values()}.values()))
+        for run in runs:
             if not run.active:
                 continue
             cycle = run.cycle
             if not self._valid(run):
+                if self._closing_cleanup_pending(run):
+                    continue
                 self._cancel(run,'shared membership or selected connection changed')
             elif cycle.projected != self._connections(run) and self.parties.clock() >= cycle.expires:
                 self._cancel(run,'shared scene preparation/loading expired')
@@ -405,12 +420,49 @@ class NormalPartyRuns:
                     for m in members:
                         self._queue(m,'prepare',run,run.cycle)
 
+    def _scene_jobs(self, session, connection, jobs):
+        """Finish a ready handoff on the same owner without another outer poll.
+
+        Never pull a prepare retry, cross a scene change or overtake other work.
+        All existing send/ACK/room barriers still apply inside each handler.
+        """
+        yield from jobs
+        if len(jobs) != 1 or not self.inline_raid_handoffs:
+            return
+        owner, kind, run, cycle, _ = jobs[0]
+        following = {'prepare': 'stage', 'stage': 'send', 'loading': 'release_loading'}
+        while kind in following:
+            with self._metadata():
+                pending = self._jobs.get(connection)
+                if (not pending or len(pending) != 1 or pending[0][0] is not owner
+                        or pending[0][1] != following[kind] or pending[0][2] is not run
+                        or pending[0][3] is not cycle or run.cycle is not cycle
+                        or not run.active or run.departed or self.parties.clock() >= cycle.expires
+                        or self.server.account_id != getattr(session, 'account_id', None)
+                        or getattr(session, '_pending_room', None)
+                        or id(session) in self.parties.returns.pending
+                        or not self._scene(run, owner) or not self._valid(run)):
+                    return
+                job = self._jobs.pop(connection)[0]
+                kind = job[1]
+            yield job
+
+    inline_raid_handoffs = False
+
     def pump(self, session, client):
         if self.server.account_id != getattr(session,'account_id',None):
             return
         with self._metadata():
-            self._maintain()
             run = self._current(session)
+            # Every owner tick checks its own scene immediately. Even a town
+            # tick can sweep stalled teams, once per scheduler per 250 ms.
+            if self._runs:
+                now = self.parties.clock()
+                if now >= self._next_run_sweep:
+                    self._maintain()
+                    self._next_run_sweep = now + 0.25
+                elif run is not None:
+                    self._maintain(completed_run=run)
             if run is None:
                 return
             member = self._member(run,session)
@@ -418,7 +470,7 @@ class NormalPartyRuns:
             if connection.client is not client:
                 raise RaidError('ordinary shared delivery socket ownership mismatch')
             jobs = self._jobs.pop(connection,())
-        for m,kind,run,cycle,body in jobs:
+        for m,kind,run,cycle,body in self._scene_jobs(session, connection, jobs):
             with self._metadata():
                 if not self._owned(run,m):
                     continue
@@ -463,6 +515,7 @@ class NormalPartyRuns:
 
     def _prepare(self,m,run,cycle,client):
         preparation_started = monotonic()
+        native_finished = profiles_started = profiles_finished = None
         c,s = m.selection[0],m.session
         with self._metadata():
             if not self._valid(run):
@@ -482,6 +535,8 @@ class NormalPartyRuns:
                 packets,native_note = self.server._handle_select_dungeon_0010(cycle.body,session=s)
             else:
                 packets,native_note = self.server._handle_move_map_002d(cycle.body,session=s)
+            if self.trace_entry_timing:
+                native_finished = monotonic()
             keys = {self.packet_key(p) for p in packets}
             accepted = ((0,0x1d) in keys and getattr(s,'in_dungeon_run',False) and
                 int(getattr(s,'selected_dungeon_id',0) or 0) == run.dungeon_id and
@@ -506,10 +561,14 @@ class NormalPartyRuns:
                             client.sendall(p)
                 raise RaidError('native member admission did not commit the shared scene: '+str(native_note))
             room = SharedRunWorld.room_key(s)
+            if native_finished is not None:
+                profiles_started = monotonic()
             if self.equipment_profile_port is None and self.profile_shadow is None:
                 profiles = self.profile_builder(self.server,m)
             else:
                 profiles = self.profile_builder(self.server,m,record_equipment_layout=True)
+            if profiles_started is not None:
+                profiles_finished = monotonic()
             with self._metadata():
                 if c in run.departed:
                     return
@@ -530,10 +589,14 @@ class NormalPartyRuns:
                 if getattr(s,'in_dungeon_run',False):
                     run.generations.setdefault(c,getattr(s,'dungeon_run_generation',None))
             logger = getattr(self.server,'log',None)
-            if cycle.kind == 'entry' and callable(logger):
-                logger('[PartyRun/Timing] cid=%s dungeon=%s stage=prepare elapsed_ms=%.1f queued_ms=%.1f' %
+            if (cycle.kind == 'entry' or self.trace_entry_timing) and callable(logger):
+                logger('[PartyRun/Timing] cid=%s dungeon=%s stage=prepare elapsed_ms=%.1f queued_ms=%.1f cycle=%s' %
                        (m.character_id,run.dungeon_id,(monotonic()-preparation_started)*1000,
-                        (preparation_started-cycle.queued_at)*1000))
+                        (preparation_started-cycle.queued_at)*1000,cycle.kind))
+                if profiles_finished is not None:
+                    logger('[PartyRun/Timing] cid=%s dungeon=%s stage=entry_work cycle=%s native_ms=%.1f profile_ms=%.1f' %
+                           (m.character_id, run.dungeon_id, cycle.kind, (native_finished-preparation_started)*1000,
+                            (profiles_finished-profiles_started)*1000))
 
     def _send_combat_profile(self, member, run, cycle, client, combat):
         def deliver(native):
@@ -585,9 +648,9 @@ class NormalPartyRuns:
             ready(pending,m.session)
         for packet in packets[split:]:client.sendall(packet)
         logger = getattr(self.server,'log',None)
-        if cycle.kind == 'entry' and callable(logger):
-            logger('[PartyRun/Timing] cid=%s dungeon=%s stage=start_map since_queue_ms=%.1f' %
-                   (m.character_id,run.dungeon_id,(monotonic()-cycle.queued_at)*1000))
+        if (cycle.kind == 'entry' or self.trace_entry_timing) and callable(logger):
+            logger('[PartyRun/Timing] cid=%s dungeon=%s stage=start_map since_queue_ms=%.1f cycle=%s' %
+                   (m.character_id,run.dungeon_id,(monotonic()-cycle.queued_at)*1000,cycle.kind))
         with self._metadata():
             if self._owned(run,m) and run.active and run.cycle is cycle:
                 cycle.sent.add(m.selection[0])
@@ -600,7 +663,10 @@ class NormalPartyRuns:
             if cycle.sent != self._connections(run):
                 self._queue(m,'loading',run,cycle,body);return
             if not self._scene(run,m):return
+            timing = cycle.loading_timing.get(c)
+        handler_start = monotonic() if timing else None
         packets,_ = self.server._handle_finish_loading_0025(body,session=m.session)
+        handler_end = monotonic() if timing else None
         acks = tuple(p for p in packets if self.packet_key(p) == (1,0x25))
         tails = tuple(p for p in packets if self.packet_key(p) != (1,0x25))
         if len(acks) != 1 or not any(self.packet_key(p) == (0,0x1e) for p in tails):
@@ -608,9 +674,12 @@ class NormalPartyRuns:
         with self._metadata():
             if not self._scene(run,m) or run.cycle is not cycle:return
         for packet in acks:client.sendall(packet)
+        ack_written = monotonic() if timing else None
         with self._metadata():
             if not self._scene(run,m) or run.cycle is not cycle:return
             cycle.loading_tails[c] = tails
+            if timing:
+                cycle.loading_timing[c] = (*timing, handler_start, handler_end, ack_written)
             self._advance(run,cycle)
 
     def _release_loading(self,m,run,cycle,client):
@@ -620,11 +689,20 @@ class NormalPartyRuns:
                     or cycle.sent != self._connections(run)
                     or set(cycle.loading_tails) != self._connections(run)):return
             packets = cycle.loading_tails[c]
+            timing = cycle.loading_timing.get(c)
         for packet in packets:client.sendall(packet)
         logger = getattr(self.server,'log',None)
-        if cycle.kind == 'entry' and callable(logger):
-            logger('[PartyRun/Timing] cid=%s dungeon=%s stage=loading_release since_queue_ms=%.1f' %
-                   (m.character_id,run.dungeon_id,(monotonic()-cycle.queued_at)*1000))
+        if (cycle.kind == 'entry' or self.trace_entry_timing) and callable(logger):
+            released = monotonic()
+            logger('[PartyRun/Timing] cid=%s dungeon=%s stage=loading_release since_queue_ms=%.1f cycle=%s' %
+                   (m.character_id,run.dungeon_id,(released-cycle.queued_at)*1000,cycle.kind))
+            if timing:
+                frame_at, queued, began, finished, acked = timing
+                dispatch = 'unknown' if frame_at is None else '%.1f' % ((queued-frame_at)*1000)
+                logger('[PartyRun/Timing] cid=%s dungeon=%s stage=loading_work '
+                       'frame_to_queue_ms=%s wait_ms=%.1f handler_ms=%.1f ack_ms=%.1f release_wait_and_write_ms=%.1f cycle=%s' %
+                       (m.character_id, run.dungeon_id, dispatch, (began-queued)*1000,
+                            (finished-began)*1000, (acked-finished)*1000, (released-acked)*1000, cycle.kind))
         with self._metadata():
             if not self._scene(run,m) or run.cycle is not cycle:return
             cycle.loaded.add(c)
@@ -835,22 +913,56 @@ class NormalPartyRuns:
             events = run.deaths.get(m.selection[0], {})
             pending = tuple(events.items())
         for identity, (_, cycle, row, adventure_key) in pending:
+            delivered = False
+            room = None
             try:
                 with self._metadata():
-                    if (not self._scene(run, m) or run.cycle is not cycle or row.get('killed')
+                    if (not run.active or not self._scene(run, m) or run.cycle is not cycle or row.get('killed')
                             or SharedRunWorld.room_key(session) != identity.room_key
                             or run.world.actor_identity(session, m.identity, row) is not identity):
                         continue
+                    room = getattr(session, 'dungeon_room_states', {}).get(identity.room_key)
                 # The recipient's native handler owns its XP, quests and drops.
                 self._scope.death = (session, run, m, row, identity, adventure_key)
                 packets, _ = self.server._handle_die_monster_0027(b'', session=session)
+                with self._metadata():
+                    if not self._same_death_room(run, m, cycle, identity.room_key, room):
+                        continue
+                    if (not row.get('killed') and row.get('is_blocking', True)
+                            and not getattr(session, 'dungeon_clear_phase', 0)
+                            and any(actor is row for actor in session.dungeon_room_mons)
+                            and run.world.actor_identity(session, m.identity, row, missing_ok=True) is identity):
+                        # The callback returned without clearing this owned row.
+                        # Its other effects are unknown, so do not replay it.
+                        self._cancel(run, 'shared blocking death was not committed')
+                        continue
                 for packet in packets:
                     client.sendall(packet)
+                delivered = True
+            except OSError:
+                # A partial callback or socket write is never replayed.
+                with self._metadata():
+                    if room is not None and self._same_death_room(run, m, cycle, identity.room_key, room):
+                        try:
+                            owned = run.world.actor_identity(session, m.identity, row, missing_ok=True)
+                        except RaidError:
+                            owned = None
+                        if owned is identity:
+                            self._cancel(run, 'shared death delivery failed')
+                raise
             finally:
                 self._scope.death = None
                 # Keep the door barrier in place until this delivery finishes.
                 with self._metadata():
                     events.pop(identity, None)
+                    if delivered and run.move_intent is not None and not any(run.deaths.values()):
+                        self._maintain(completed_run=run)
+
+    def _same_death_room(self, run, member, cycle, room_key, room):
+        session = member.session
+        return (run.active and run.cycle is cycle and self._scene(run, member)
+                and SharedRunWorld.room_key(session) == room_key
+                and getattr(session, 'dungeon_room_states', {}).get(room_key) is room)
 
     def death_event(self,session):
         value = getattr(self._scope,'death',None)

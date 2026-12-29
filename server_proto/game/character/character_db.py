@@ -29,6 +29,7 @@ from game.character.guild_medal_upgrade import (
 from game.character.initial_equipment import get_userinfo_job_base_for_job
 from game.character.item_metadata import (
     AURA_SKIN_EQUIP_SLOT,
+    MAIN_BAG_FULL_EXPANSION,
     GUILD_MEDAL_EQUIP_SLOT,
     GUILD_MEDAL_INVENTORY_LIST_TYPE,
     ItemMetadata,
@@ -2905,7 +2906,8 @@ class CharacterRepository:
             for item_id in item_ids:
                 metadata = resolve_item_metadata(item_id)
                 activation = classify_system_reward(metadata)
-                if activation is None or activation.kind == SYSTEM_REWARD_PREMIUM:
+                # Main has no further unlocks. Retain existing vouchers in place.
+                if activation is None or activation.kind in (SYSTEM_REWARD_PREMIUM, SYSTEM_REWARD_MAIN_EXPANSION):
                     continue
                 activation_by_item[item_id] = activation
             if not activation_by_item:
@@ -2971,15 +2973,10 @@ class CharacterRepository:
                         )
                         detail.update({"before": before_value, "after": after_value})
                     elif activation.kind in {
-                        SYSTEM_REWARD_MAIN_EXPANSION,
                         SYSTEM_REWARD_AVATAR_EXPANSION,
                         SYSTEM_REWARD_PERSONAL_SAFE,
                     }:
-                        if activation.kind == SYSTEM_REWARD_MAIN_EXPANSION:
-                            list_type = self.INVENTORY_LIST_MAIN
-                            default_value = self.DEFAULT_MAIN_LIST_PARAM16
-                            maximum_value = self.MAX_MAIN_LIST_PARAM16
-                        elif activation.kind == SYSTEM_REWARD_AVATAR_EXPANSION:
+                        if activation.kind == SYSTEM_REWARD_AVATAR_EXPANSION:
                             list_type = self.INVENTORY_LIST_AVATAR
                             default_value = self.DEFAULT_AVATAR_LIST_PARAM16
                             maximum_value = self.MAX_AVATAR_LIST_PARAM16
@@ -4436,12 +4433,35 @@ class CharacterRepository:
         now_unix: int | None = None,
         maintain_inventory: bool = True,
     ) -> list[CharacterRecord]:
+        return self._load_character_records(
+            int(account_id), None, now_unix=now_unix, maintain_inventory=maintain_inventory,
+        )
+
+    def get_owned_character(
+        self, account_id: int, character_id: int, *, now_unix: int | None = None,
+    ) -> CharacterRecord | None:
+        """Use the roster's full equipment and maintenance rules for one active character."""
+        rows = self._load_character_records(
+            int(account_id), int(character_id), now_unix=now_unix, maintain_inventory=True,
+        )
+        return rows[0] if rows else None
+
+    def _load_character_records(
+        self, account_id: int, target_id: int | None, *, now_unix: int | None,
+        maintain_inventory: bool,
+    ) -> list[CharacterRecord]:
         now = int(time.time()) if now_unix is None else max(0, int(now_unix))
+        scope = "c.account_id = ? AND c.delete_flag = 0"
+        bindings = (account_id,)
+        if target_id is not None:
+            scope += " AND c.character_id = ?"
+            bindings = (account_id, target_id)
+        first_index = 0
         with ExitStack() as scopes:
             conn = scopes.enter_context(self.open(read_snapshot=True))
             if maintain_inventory:
                 maintenance = conn.execute(
-                    """
+                    f"""
                     SELECT c.character_id, pet.item_id,
                            (EXISTS (SELECT 1 FROM character_items i
                                     WHERE i.character_id = c.character_id
@@ -4452,10 +4472,12 @@ class CharacterRepository:
                     FROM characters c
                     LEFT JOIN character_equipped_entries pet
                       ON pet.character_id = c.character_id AND pet.slot = 26
-                    WHERE c.account_id = ? AND c.delete_flag = 0
+                    WHERE {scope}
                     """,
-                    (now, now, int(account_id)),
+                    (now, now, *bindings),
                 ).fetchall()
+                if target_id is not None and not maintenance:
+                    return []
                 repair_ids = [
                     int(row[0]) for row in maintenance
                     if row[1] is not None and self._hatched_pet_output(int(row[1]))
@@ -4469,22 +4491,64 @@ class CharacterRepository:
                     for expired_id in expired_ids:
                         self._purge_expired_items_tx(conn, expired_id, now)
             name_type = "BINARY" if getattr(conn, "dialect", None) == "mysql" else "BLOB"
+            # A targeted read can fetch its unique keyed entry in the same snapshot.
+            # Full rosters and legacy name-based slots still use the ordered lookups.
+            roster_fields = roster_join = ""
+            if target_id is not None:
+                roster_fields = (
+                    ", r.entry_index, r.slot_index, r.name AS roster_name, "
+                    "r.name_bytes AS roster_name_bytes, r.body_after_name"
+                )
+                roster_join = " LEFT JOIN account_character_entries r ON r.entry_index = c.character_id"
             rows = conn.execute(
                 f"""
-                SELECT character_id, account_id, CAST(name AS {name_type}) AS name_blob, name_bytes,
+                SELECT character_id, account_id, CAST(c.name AS {name_type}) AS name_blob, c.name_bytes,
                        job, grow_type, level, exp, expertise_exp, ex_equip_slot_stat,
                        pvp_grade, pvp_rating_grade, user_state, visibility_bits,
-                       (SELECT w.gold FROM character_wallets w WHERE w.character_id=characters.character_id) AS gold, coin, town_id, area_id, pos_x, pos_y, direction, area_state,
-                       appearance_blob, tutorial_state
-                FROM characters
-                WHERE account_id = ? AND delete_flag = 0
+                       (SELECT w.gold FROM character_wallets w WHERE w.character_id=c.character_id) AS gold, coin, town_id, area_id, pos_x, pos_y, direction, area_state,
+                       appearance_blob, tutorial_state{roster_fields}
+                FROM characters c{roster_join}
+                WHERE {scope}
                 ORDER BY character_id
                 """,
-                (int(account_id),),
+                bindings,
             ).fetchall()
-            entry_rows = conn.execute(
-                "SELECT entry_index, slot_index, name, name_bytes, body_after_name FROM account_character_entries ORDER BY entry_index"
-            ).fetchall()
+            if not rows:
+                return []
+            entry_sql = (
+                "SELECT entry_index, slot_index, name, name_bytes, body_after_name "
+                "FROM account_character_entries"
+            )
+            if target_id is None:
+                entry_rows = conn.execute(entry_sql + " ORDER BY entry_index").fetchall()
+            else:
+                row = rows[0]
+                if row["entry_index"] is not None:
+                    entry_rows = [{
+                        "entry_index": row["entry_index"], "slot_index": row["slot_index"],
+                        "name": row["roster_name"], "name_bytes": row["roster_name_bytes"],
+                        "body_after_name": row["body_after_name"],
+                    }]
+                else:
+                    # Legacy slots may be keyed by name, or implicit in the live roster order.
+                    raw_name = _coerce_blob(rows[0]["name_bytes"]) or _coerce_blob(rows[0]["name_blob"])
+                    name = _decode_name_bytes(raw_name)
+                    candidates = {name.encode("utf-8"), raw_name or b""}
+                    for codec in ("cp936", "latin-1"):
+                        try:
+                            candidates.add(name.encode(codec))
+                        except UnicodeEncodeError:
+                            continue
+                    placeholders = ", ".join("?" for _ in candidates)
+                    entry_rows = conn.execute(
+                        entry_sql + f" WHERE CAST(name AS {name_type}) IN ({placeholders}) "
+                        f"OR name_bytes IN ({placeholders}) ORDER BY entry_index",
+                        (*candidates, *candidates),
+                    ).fetchall()
+                    first_index = int(conn.execute(
+                        "SELECT COUNT(*) FROM characters WHERE account_id = ? "
+                        "AND delete_flag = 0 AND character_id < ?", bindings,
+                    ).fetchone()[0])
             owned_appearance = owned_appearance_sql("e.character_id", "e.clear_avatar_id")
             equipped_rows = conn.execute(
                 f"""
@@ -4503,10 +4567,10 @@ class CharacterRepository:
                   ON e.slot = 26
                  AND pc.character_id = e.character_id
                  AND pc.creature_key = e.marker_16
-                WHERE c.account_id = ? AND c.delete_flag = 0
+                WHERE {scope}
                 ORDER BY e.character_id, e.slot
                 """,
-                (now, now, int(account_id)),
+                (now, now, *bindings),
             ).fetchall()
 
         body_by_name: dict[str, bytes] = {}
@@ -4571,7 +4635,7 @@ class CharacterRepository:
                 )
 
         result: list[CharacterRecord] = []
-        for index, row in enumerate(rows):
+        for index, row in enumerate(rows, start=first_index):
             name_bytes = _coerce_blob(row["name_bytes"]) or _coerce_blob(row["name_blob"]) or b""
             name = _decode_name_bytes(name_bytes)
             character_id = int(row["character_id"])
@@ -6391,6 +6455,23 @@ class CharacterRepository:
             max(0, min(STAGE3_EXPERTISE_EXP_CAP, int(row["expertise_exp"] or 0))),
         )
 
+    def get_character_owners(self, character_ids: Sequence[int]) -> dict[int, int] | None:
+        """Read owners for one observer view, or defer an oversized view."""
+        ids = tuple(sorted(set(character_ids)))
+        if not ids:
+            return {}
+        if len(ids) > 128:
+            return None
+        self._ensure_schema()
+        placeholders = ", ".join("?" for _ in ids)
+        with self._open_single_read() as conn:
+            rows = conn.execute(
+                "SELECT character_id, account_id FROM characters "
+                f"WHERE delete_flag = 0 AND character_id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        return {int(row["character_id"]): int(row["account_id"]) for row in rows}
+
     def get_character_combat_projection(
         self,
         character_id: int,
@@ -7766,12 +7847,13 @@ class CharacterRepository:
     INVENTORY_LIST_PET = 7
     INVENTORY_LIST_ACCOUNT_CARGO = 12
     INVENTORY_LIST_GUILD_MEDAL = GUILD_MEDAL_INVENTORY_LIST_TYPE
-    # Main starts at stage zero and supports two paid expansion tiers.
+    # Preserve historical paid tiers on disk. Effective Main capacity is full
+    # for both existing and new characters, independently of the stored tier.
     DEFAULT_MAIN_LIST_PARAM16 = 0
     BASE_AVATAR_SLOT_COUNT = 105
     DEFAULT_PERSONAL_CARGO_LIST_PARAM16 = 8
     # Soft caps（拓展券路径共用；Main 硬顶 16，禁止再写 56）
-    MAX_MAIN_LIST_PARAM16 = 16
+    MAX_MAIN_LIST_PARAM16 = MAIN_BAG_FULL_EXPANSION
     MAX_AVATAR_LIST_PARAM16 = 105
     DEFAULT_AVATAR_LIST_PARAM16 = MAX_AVATAR_LIST_PARAM16
     MAX_PERSONAL_CARGO_LIST_PARAM16 = 200
@@ -8571,6 +8653,8 @@ class CharacterRepository:
         self.ensure_container_state(int(character_id))
         cid = int(character_id)
         lt = int(list_type)
+        if lt == self.INVENTORY_LIST_MAIN:
+            return self.MAX_MAIN_LIST_PARAM16
         with self.open() as conn:
             row = conn.execute(
                 "SELECT list_param16 FROM character_container_state "
@@ -8578,8 +8662,6 @@ class CharacterRepository:
                 (cid, lt),
             ).fetchone()
         if row is None:
-            if lt == self.INVENTORY_LIST_MAIN:
-                return int(self.DEFAULT_MAIN_LIST_PARAM16)
             if lt == self.INVENTORY_LIST_AVATAR:
                 return int(self.DEFAULT_AVATAR_LIST_PARAM16)
             if lt == self.INVENTORY_LIST_PERSONAL_CARGO:
@@ -8599,7 +8681,7 @@ class CharacterRepository:
         lt = int(list_type)
         val = max(0, int(list_param16)) & 0xFFFF
         if lt == self.INVENTORY_LIST_MAIN:
-            val = min(val, self.MAX_MAIN_LIST_PARAM16)
+            return False, "main_bag_already_full", self.MAX_MAIN_LIST_PARAM16
         elif lt == self.INVENTORY_LIST_AVATAR:
             val = min(val, self.MAX_AVATAR_LIST_PARAM16)
         elif lt == self.INVENTORY_LIST_PERSONAL_CARGO:
@@ -11663,16 +11745,7 @@ class CharacterRepository:
             if aid > 0:
                 wallet = self._currency_wallet_tx(conn, cid)
                 self._project_account_wallet_tx(conn, cid, wallet)
-            param_row = conn.execute(
-                "SELECT list_param16 FROM character_container_state "
-                "WHERE character_id = ? AND list_type = ?",
-                (cid, self.INVENTORY_LIST_MAIN),
-            ).fetchone()
-            list_param = (
-                int(param_row[0] or 0) & 0xFFFF
-                if param_row is not None
-                else int(self.DEFAULT_MAIN_LIST_PARAM16)
-            )
+            list_param = self.MAX_MAIN_LIST_PARAM16
             item_rows = conn.execute(
                 "SELECT slot_index, item_template_id, stack_count, durability, "
                 "instance_value, item_kind, seal_flag, expire_time, extra_json, "
@@ -12019,8 +12092,8 @@ class CharacterRepository:
         """Legacy equipment/main bag free-slot range.
 
         Prefer resolve_item_slot_range()/grant_inventory_item auto-routing.
-        Physical equipment grant range stays 9..64. list_param16 is client-visible
-        expansion only; Stage3 base UI is 40 and param starts at 0 until expand items.
+        Physical equipment grant range stays 9..64. Stage3 shows 40 base
+        slots plus the full 16-slot expansion for every character.
         """
         self.ensure_container_state(int(character_id))
         return 9, 64
@@ -12182,6 +12255,14 @@ class CharacterRepository:
             return False, "metadata_item_mismatch", {}
         if meta.item_kind not in {"equipment", "stackable"}:
             return False, "item_metadata_unavailable kind=%s" % meta.item_kind, {}
+        if cera_cost or total_gold_cost or mileage_cost:
+            # Also protect alternate catalogs that route expansion tickets
+            # through ordinary settlement instead of the dedicated tier shop.
+            activation = classify_system_reward(meta)
+            if iid in (2660296, 2660297, 2683675) or (
+                activation is not None and activation.kind == SYSTEM_REWARD_MAIN_EXPANSION
+            ):
+                return False, "main_bag_already_full", {}
 
         is_pet = bool(getattr(meta, "is_pet_inventory_item", False))
         is_avatar = bool(getattr(meta, "is_avatar", False)) and not is_pet
@@ -12313,16 +12394,7 @@ class CharacterRepository:
                     )
                     self._project_account_wallet_tx(conn, cid, wallet)
                     purchase_count_after = record_limited_purchase()
-                    main_state = conn.execute(
-                        "SELECT list_param16 FROM character_container_state "
-                        "WHERE character_id = ? AND list_type = ?",
-                        (cid, self.INVENTORY_LIST_MAIN),
-                    ).fetchone()
-                    main_param16 = (
-                        int(main_state[0] or 0)
-                        if main_state is not None
-                        else self.DEFAULT_MAIN_LIST_PARAM16
-                    )
+                    main_param16 = self.MAX_MAIN_LIST_PARAM16
                     cera_after = cera_before - cera_cost
                     return True, "ok revive_coin=%d" % revive_after, {
                         "account_id": aid,
@@ -12366,16 +12438,7 @@ class CharacterRepository:
                         (cube_before + quantity, aid),
                     )
                     purchase_count_after = record_limited_purchase()
-                    main_state = conn.execute(
-                        "SELECT list_param16 FROM character_container_state "
-                        "WHERE character_id = ? AND list_type = ?",
-                        (cid, self.INVENTORY_LIST_MAIN),
-                    ).fetchone()
-                    main_param16 = (
-                        int(main_state[0] or 0)
-                        if main_state is not None
-                        else self.DEFAULT_MAIN_LIST_PARAM16
-                    )
+                    main_param16 = self.MAX_MAIN_LIST_PARAM16
                     cera_after = cera_before - cera_cost
                     return True, "ok cube slot=%d" % cube_slot, {
                         "account_id": aid,
@@ -12408,7 +12471,7 @@ class CharacterRepository:
                     slot_start = 0
                     slot_end = self.BASE_AVATAR_SLOT_COUNT + list_param16 - 1
                 else:
-                    list_param16 = 0
+                    list_param16 = self.MAX_MAIN_LIST_PARAM16 if list_type == self.INVENTORY_LIST_MAIN else 0
                     slot_start, slot_end = meta.slot_range()
                     slot_start, slot_end = int(slot_start), int(slot_end)
                     if slot_end < slot_start:
@@ -12838,6 +12901,10 @@ class CharacterRepository:
             activation = (
                 classify_system_reward(metadata) if activate_system_rewards else None
             )
+            if activation is not None and activation.kind == SYSTEM_REWARD_MAIN_EXPANSION:
+                # Preserve a bundled ticket as a real item. Normal placement
+                # preflight still rejects the whole package if it cannot fit.
+                activation = None
             normalized_grants.append((spec, metadata, activation))
 
         try:
@@ -13125,15 +13192,10 @@ class CharacterRepository:
                         continue
 
                     if activation is not None and activation.kind in {
-                        SYSTEM_REWARD_MAIN_EXPANSION,
                         SYSTEM_REWARD_AVATAR_EXPANSION,
                         SYSTEM_REWARD_PERSONAL_SAFE,
                     }:
-                        if activation.kind == SYSTEM_REWARD_MAIN_EXPANSION:
-                            target_list_type = self.INVENTORY_LIST_MAIN
-                            default_value = self.DEFAULT_MAIN_LIST_PARAM16
-                            maximum_value = self.MAX_MAIN_LIST_PARAM16
-                        elif activation.kind == SYSTEM_REWARD_AVATAR_EXPANSION:
+                        if activation.kind == SYSTEM_REWARD_AVATAR_EXPANSION:
                             target_list_type = self.INVENTORY_LIST_AVATAR
                             default_value = self.DEFAULT_AVATAR_LIST_PARAM16
                             maximum_value = self.MAX_AVATAR_LIST_PARAM16
@@ -21652,7 +21714,7 @@ class CharacterRepository:
                 level=int(level) & 0xFF,
             )
         # S4A12 EnsureContainerState: seed Main/Avatar/Cargo expansion params.
-        self.ensure_container_state(int(new_id))
+        self.ensure_container_state(int(new_id), main_list_param16=self.MAX_MAIN_LIST_PARAM16)
         records = [r for r in self.list_by_account(account_id) if r.character_id == new_id]
         if records:
             return records[0]
@@ -23150,6 +23212,14 @@ class CharacterRepository:
                     entries INTEGER NOT NULL CHECK (entries > 0),
                     PRIMARY KEY (account_id, tower_kind, entry_day),
                     FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS character_another_arad_entries (
+                    character_id INTEGER NOT NULL,
+                    day_number INTEGER NOT NULL,
+                    entries INTEGER NOT NULL CHECK (entries > 0),
+                    PRIMARY KEY (character_id, day_number),
+                    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS character_license_dungeon_entries (

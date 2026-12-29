@@ -1,4 +1,5 @@
 {
+  "source_pvf": "E:/Game/DNF/Study/server_proto/resources/pvf/USDOF_client_script_readable_20260705.pvf",
   "rule": "s4a12 Town.GetCeraRoomInfo design; data from USDOF client PVF only; first [area] with `[gate]` supplies area_id/pos",
   "fallback": {
     "area_id": 0,

@@ -69,13 +69,39 @@ def install_game(game):
     def is_current(context):
         return any(entry["context"] is context for entry in live_contexts())
 
+    def connection_snapshot(entry):
+        context = entry["context"]
+        session = context.session
+        in_dungeon = bool(getattr(session, "in_dungeon_run", False))
+        row = {
+            "account_id": entry["account_id"],
+            "character_id": int(getattr(session, "selected_character_id", 0) or 0),
+            "session_epoch": context.generation,
+            "connected_at": entry["connected_at"],
+            "remote_ip": entry["remote_ip"],
+            "in_dungeon": in_dungeon,
+            "selected_channel_id": getattr(session, "selected_channel_id", None),
+        }
+        if in_dungeon:
+            row["dungeon_id"] = getattr(session, "selected_dungeon_id", None)
+            row["dungeon_run_generation"] = getattr(session, "dungeon_run_generation", None)
+            row["clear_phase"] = getattr(session, "dungeon_clear_phase", None)
+            row["loading_finished"] = bool(getattr(session, "dungeon_finish_loading", False))
+            x = getattr(session, "dungeon_cell_x", None)
+            y = getattr(session, "dungeon_cell_y", None)
+            if type(x) is int and type(y) is int:
+                row["cell"] = {"x": x, "y": y}
+            actors = tuple(getattr(session, "dungeon_room_mons", None) or ())
+            row["alive_blocking_count"] = sum(
+                bool(actor.get("is_blocking", True)) and not actor.get("killed")
+                for actor in actors if isinstance(actor, dict)
+            )
+        return row
+
     def snapshot():
         document = original_snapshot()
         document["all_connections_complete"] = True
-        document["connections"] = [{"account_id": entry["account_id"],
-            "character_id": int(getattr(entry["context"].session, "selected_character_id", 0) or 0),
-            "session_epoch": entry["context"].generation, "connected_at": entry["connected_at"], "remote_ip": entry["remote_ip"]}
-            for entry in live_contexts()]
+        document["connections"] = [connection_snapshot(entry) for entry in live_contexts()]
         document["management_adapter_version"] = 1
         return document
 
@@ -218,4 +244,3 @@ def install_game(game):
     game.submit_control_command = submit
     game._manager_target_guard = True
     game._manager_disconnect = kick
-

@@ -141,7 +141,22 @@ class NativeConnectionDirectory:
                                   ('party', lambda: forget(self.server, connection.session)),
                                   ('town', lambda: forget_town(self.server, connection.session))):
             try:
-                callback()
+                runs = getattr(self.server, 'raid_squad_runs', None) if label == 'raid' else None
+                event = None
+                if getattr(runs, '_close_events', False) is True:
+                    try:
+                        from .squad_close import ClosingRoom
+                        event = ClosingRoom.begin(runs, connection)
+                    except Exception:
+                        # An optional observer must never suppress socket cleanup.
+                        event = None
+                succeeded = False
+                try:
+                    callback()
+                    succeeded = True
+                finally:
+                    if event is not None:
+                        event.finish(runs, succeeded)
             except Exception as exc:
                 log = getattr(self.server, 'log', None)
                 if callable(log):

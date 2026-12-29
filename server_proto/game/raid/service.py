@@ -2,6 +2,7 @@
 from collections import deque
 from dataclasses import dataclass, replace
 from math import isfinite
+from os import getenv
 from threading import RLock
 
 from game.initial_equipment import get_userinfo_job_base_for_job
@@ -35,6 +36,28 @@ class DirectoryEntry:
         return self.domain.family
 
 
+def _start_delay_reason(cause):
+    """Translate known recoverable readiness failures to player-free log labels."""
+    if not isinstance(cause, str):
+        return None
+    if cause in ('current bilateral native relay proof unavailable',
+                 'relay authority evidence expired', 'party control recovering',
+                 'same-generation relay routes not installed',
+                 'relay is checking the transport for this invitation'):
+        return 'relay_pending'
+    if cause.startswith('relay native capability not ready cid=') and (
+            cause.endswith((': native report missing or expired', ': awaiting native socket, context or route',
+                            ': awaiting connection or binding')) or ': awaiting probe sizes ' in cause):
+        return 'relay_pending'
+    if cause in ('current native raid roster and metadata await recipient delivery',
+                 'native approval delivery is still pending',
+                 'native same-group actor bodies await recipient delivery') or (
+            cause.startswith('member ') and cause.endswith((' still has a native party clear pending',
+                ' current native address/party snapshot has not been sent'))):
+        return 'publication_pending'
+    return None
+
+
 @dataclass(frozen=True)
 class DisconnectedMember:
     session: object
@@ -49,6 +72,7 @@ class DisconnectedMember:
 class RaidService:
     def __init__(self, server, *, join_profile_resolver=None, join_clock=None, party_state_resolver=None):
         self.server = server
+        self.batch_sent_profile_owners = getenv('NINETYUS_RAID_BATCH_SENT_PROFILE_OWNERS', '1') == '1'
         self.raids = {}
         self._membership = {}
         self._sequence = 0
@@ -332,13 +356,45 @@ class RaidService:
             raise RaidError('authenticated selected raid actor unavailable')
         return actor
 
-    def _selected_actor(self, session):
-        # Internal callers may inspect two already-authenticated sessions; do
-        # not resolve the joining account from the leader thread's TLS.
+    @staticmethod
+    def _selected_identity(session):
         cid = getattr(session, 'selected_character_id', None)
         account = getattr(session, 'account_id', None)
         if type(cid) is not int or type(account) is not int or not 1 <= cid <= 65534 or account <= 0:
             raise RaidError('selected raid actor unavailable; native UID mapping required for large CIDs')
+        return cid, account
+
+    def _load_selected_owners(self, sessions):
+        ids = set()
+        for session in sessions:
+            try:
+                cid, _account = self._selected_identity(session)
+            except RaidError:
+                continue
+            ids.add(cid)
+        if not ids:
+            return {}
+        reader = getattr(self.server._repo(), 'get_character_owners', None)
+        return reader(tuple(ids)) if callable(reader) else None
+
+    def _verify_selected_owner(self, session, owners):
+        cid, account = self._selected_identity(session)
+        if owners is None:
+            # This caller needs only current ownership. Keep one fresh read
+            # per check and skip materializing combat and pet data.
+            reader = getattr(self.server._repo(), 'get_character_owners', None)
+            if callable(reader):
+                owners = reader((cid,))
+        if owners is not None and owners.get(cid) == account:
+            return cid, account
+        # Confirm a missing or changed owner via the original path before a
+        # retained receipt is removed or a participant is omitted.
+        return self._selected_actor(session)[:2]
+
+    def _selected_actor(self, session):
+        # Internal callers may inspect two already-authenticated sessions; do
+        # not resolve the joining account from the leader thread's TLS.
+        cid, account = self._selected_identity(session)
         # Ownership is a hot-path read. Roster enumeration repairs pets and
         # expires items for every character, so it cannot run recursively
         # under the raid lock while relay delivery leases are being checked.
@@ -751,9 +807,31 @@ class RaidService:
         return tuple((m, tuple(row[4] for row in self._raid_sessions.values()
                                if row[1] is entry and row[2] == m.character_id)) for m in entry.domain.members)
 
+    def _start_parties(self, entry):
+        # Native invitations and leave requests need not change Member.group.
+        # Existing seats must survive; previously unformed manager-assigned
+        # seats may be published automatically in their requested group.
+        directory = getattr(self, 'ordinary_party', None)
+        paused = getattr(directory, '_paused', {})
+        pauses = frozenset(key for key, row in self._raid_sessions.items() if row[1] is entry and key in paused)
+        groups = {m.character_id:m.group for m in entry.domain.members}
+        seats = set()
+        for party in getattr(directory, '_parties', {}).values():
+            if party.entry is entry and party.group > 0:
+                for seat in party.members:
+                    groups[seat.character_id] = party.group
+                    seats.add((party.group, party.generation, party.host_character_id, seat.slot, seat.character_id))
+        return pauses, groups, seats
+
+    def _start_parties_changed(self, entry, session):
+        before = session._raid_start_parties
+        now = self._start_parties(entry)
+        return before[:2] != now[:2] or not before[2].issubset(now[2])
+
     def _wait_for_start_publication(self, entry, session, cause):
         from time import monotonic
         if getattr(session, '_raid_start_wait', None) is None:
+            session._raid_start_parties = self._start_parties(entry)
             session._raid_start_wait = (entry, session._raid_selected_epoch,
                 self._start_roster(entry), monotonic() + 10)
         return [], 'raid start waiting for current preparation: ' + str(cause)
@@ -773,7 +851,8 @@ class RaidService:
             if (monotonic() >= deadline or entry.domain.leader_id != session.selected_character_id
                     or not getattr(session, 'enter_seria_settled', False)
                     or getattr(session, 'in_dungeon_select', False) or getattr(session, 'in_dungeon_run', False)
-                    or self._start_roster(entry) != roster):
+                    or self._start_roster(entry) != roster
+                    or self._start_parties_changed(entry, session)):
                 session._raid_start_wait = None
                 return [self._packet(1, C_START_RAID, b'\0\x13'),
                         self._notice('队伍连接或编成发生变化，请确认队员状态后重新开战。')]
@@ -1014,32 +1093,54 @@ class RaidService:
             if opcode == C_SELECT_RAID_REWARD_CARD and self.battle_adapter is not None:
                 return self.battle_adapter.select_reward(entry, body, session)
             if opcode == C_START_RAID and self.battle_adapter is not None:
+                from .battle_adapter import AdmissionReadinessError
                 if entry.domain.battle is None and entry.native_actor_preparation and len(entry.domain.members) > 1:
                     parse_start_request(body)
                     if cid != entry.domain.leader_id:
                         raise RaidError('current leader required to prepare native raid peers')
+                    ordinary = getattr(self, 'ordinary_party', None)
+                    if ordinary is not None:
+                        ordinary._preparation_failure = None
                     try:
                         self.native_join.require_prepared_peers(entry)
                         self.native_party.require_prepared(entry)
                     except NativePublicationPending as exc:
-                        return self._wait_for_start_publication(entry, session, exc)
+                        return self._wait_for_start_publication(entry, session,
+                            _start_delay_reason(str(exc)) or 'publication_pending')
                     except RaidError as exc:
-                        ordinary = getattr(self, 'ordinary_party', None)
                         failure = getattr(ordinary, '_preparation_failure', None)
                         if failure is not None and failure[0] is entry:
                             cause = failure[2]
-                            if cause == 'current bilateral native relay proof unavailable':
-                                return self._wait_for_start_publication(entry, session, cause)
+                            reason = _start_delay_reason(cause)
+                            if reason:
+                                return self._wait_for_start_publication(entry, session, reason)
+                            session._raid_start_wait = None
                             if 'native character mismatch' in cause:
                                 import re
                                 match = re.search(r'cid=(\d+)', cause)
                                 target = int(match[1]) if match else failure[1]
                                 name = self._recovery_name(entry, target)
                                 return [self._packet(1, opcode, b'\0\x13'),
-                                    self._notice('%s的组队连接仍是旧角色，请重新选角后再开战。' % name)], 'raid start blocked by stale native character: '+cause
-                            raise RaidError('%s; squad_representative=%s cause=%s' % (exc, failure[1], failure[2])) from exc
+                                    self._notice('%s的组队连接仍是旧角色，请重新选角后再开战。' % name)], 'raid start blocked by stale native character'
+                            raise RaidError('raid start blocked by current squad state') from exc
+                        session._raid_start_wait = None
                         raise
-                result = self.battle_adapter.start(entry, body, session)
+                try:
+                    result = self.battle_adapter.start(entry, body, session)
+                except AdmissionReadinessError as exc:
+                    # Evidence can expire between publication and the final
+                    # admission check. Repeat the entire START on the existing
+                    # bounded wait, without retrying inventory or ledger errors.
+                    reason = _start_delay_reason(exc.cause)
+                    if (reason and entry.domain.battle is None and cid == entry.domain.leader_id
+                            and not getattr(session, 'in_dungeon_select', False)
+                            and getattr(session, 'enter_seria_settled', False)):
+                        return self._wait_for_start_publication(entry, session, 'admission_' + reason)
+                    session._raid_start_wait = None
+                    raise
+                except (RaidError, ValueError):
+                    session._raid_start_wait = None
+                    raise
                 session._raid_start_wait = None
                 return result
             raise RaidError('raid battle adapter has not passed its dependency gate')

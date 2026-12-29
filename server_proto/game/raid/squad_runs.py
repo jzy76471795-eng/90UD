@@ -8,6 +8,7 @@ resource factory, admission or socket write runs under this coordinator lock.
 from dataclasses import dataclass
 from threading import RLock
 from time import monotonic
+from os import getenv
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from game.normal_party_run import NormalPartyRuns, Participant, Run, Cycle, Tick
 from game.normal_party_profiles import build_profiles
 from .dungeon_adapter import HatcheryClosed, OwnerIdentity
 from .runtime import RaidError
+from .squad_entry_wait import EntryWait
 
 
 class _Server:
@@ -400,6 +402,11 @@ class _CompletedReturns:
 
 
 class RaidSquadRuns(NormalPartyRuns):
+    inline_raid_handoffs = True
+    _entry_wait = None
+    _close_events = False
+    _close_phases = False
+
     def __init__(self, hooks):
         self.hooks, self.service = hooks, hooks.battle.service
         self.original = self.service.server
@@ -407,7 +414,11 @@ class RaidSquadRuns(NormalPartyRuns):
         self.completed_returns = _CompletedReturns(self)
         self.expired_returns = _ExpiredReturns(self)
         self._entry_replays = {}
+        self._entry_wait = EntryWait.configured(self)
         self._party_updates = {}
+        self._guard_close = getenv('USDOF_P4_RAID_CLOSE_GUARD', '1') == '1'
+        self._close_events = self._guard_close and getenv('USDOF_P4_CLOSE_EVENT', '1') == '1'
+        self._close_phases = self._close_events and getenv('USDOF_P4_CLOSE_PHASES', '1') == '1'
         self.parties.returns = self.completed_returns
         if getattr(self.service.native_lobby, '_squad_returns', None) is not None:
             raise RaidError('raid squad return receipt observer already installed')
@@ -422,7 +433,138 @@ class RaidSquadRuns(NormalPartyRuns):
             alive = 0 if dead else None
         return revision, alive
 
+    def _scene_jobs(self, session, connection, jobs):
+        # A job may have been popped immediately before the close observer
+        # starts. Mark execution, or return the original job to its owner.
+        source = super()._scene_jobs(session, connection, jobs)
+        if not self._close_phases or not jobs:
+            yield from source
+            return
+        for job in source:
+            member, kind, run, cycle, body = job
+            if kind not in ('prepare', 'stage', 'send', 'loading', 'release_loading', 'project'):
+                yield job
+                continue
+            with self._metadata():
+                if not run.active or run.cycle is not cycle or not self._owned(run, member):
+                    continue
+                guard = getattr(run, '_close_guard', None)
+                if (getattr(run, '_closing_room', None) is not None
+                        or (guard and guard[0] not in run.departed and self.parties.clock() < guard[1])):
+                    self._queue(member, kind, run, cycle, body)
+                    continue
+                run._phase_busy = getattr(run, '_phase_busy', 0) + 1
+            try:
+                yield job
+            finally:
+                with self._metadata():
+                    run._phase_busy -= 1
+
+    def _closing_cleanup_pending(self, run):
+        # Never confer validity. Only postpone maintenance cancellation while
+        # one verified closed socket awaits cleanup in a fully projected idle room.
+        if not self._guard_close:
+            return False
+        try:
+            event = getattr(run, '_closing_room', None)
+            if event is not None:
+                return event.matches(self)
+            return self._single_close_in_room(run)
+        except (AttributeError, TypeError, IndexError, KeyError, ValueError, OSError, RaidError):
+            return False
+
+    def _single_close_in_room(self, run):
+        from .native_connection import NativeConnectionDirectory, _Connection
+        from .shared_world import SharedRunWorld
+        from .dungeon_adapter import RaidRunBridge, _Group, _Record, RunBinding
+        from .runtime import RunTicket
+        cycle, party = run.cycle, run.party
+        if (type(cycle) is not Cycle or cycle.kind not in ('entry', 'move')
+                or run.move_intent is not None or run.move_waiters or any(run.deaths.values())):
+            return False
+        phase = None
+        if (not cycle.committed or cycle.projected != self._connections(run)
+                or cycle.loaded != cycle.projected):
+            if not self._close_phases:
+                return False
+            from .squad_close_phase import ClosePhase
+            phase = ClosePhase.capture(self, run)
+            if phase is None:
+                return False
+        room = phase.room if phase else cycle.room
+        ordinary = self.service.ordinary_party
+        if (ordinary._parties.get((id(party.entry), party.group)) is not party
+                or self.service.raids.get(party.entry.domain.raid_key) is not party.entry):
+            return False
+        directory = self.original.native_game_connections
+        bridge = self.hooks.bridge
+        if type(directory) is not NativeConnectionDirectory or type(bridge) is not RaidRunBridge:
+            return False
+        closing, shared = None, None
+        for m in self._members(run):
+            c, s = m.selection[0], m.session
+            key = id(s)
+            frozen = self.service._raid_sessions.get(key)
+            record = bridge._records.get(key)
+            if type(record) is not _Record or record.retired or record.session is not s:
+                return False
+            binding = record.binding
+            ticket = binding.ticket
+            group = bridge._groups.get(ticket.run_id)
+            battle = party.entry.domain._battle
+            if (type(c) is not _Connection or type(group) is not _Group
+                    or type(binding) is not RunBinding or type(ticket) is not RunTicket
+                    or not group.accepted or group.cleared or group.ticket is not ticket
+                    or group.raid is not party.entry.domain or record.raid is not group.raid
+                    or group.records.get(m.character_id) is not record
+                    or (shared is not None and group is not shared)
+                    or ticket.instance_id != battle.instance_id or ticket.phase != battle.phase
+                    or battle.status != 'active' or ticket.dungeon_id != run.dungeon_id
+                    or s.selected_dungeon_id != ticket.dungeon_id or binding.owner != m.identity
+                    or binding.run_generation != run.generations.get(c)
+                    or SharedRunWorld.room_key(s) != room or room not in record.entered_rooms
+                    or (phase is None and self._jobs.get(c)) or self._current(s) is not run
+                    or frozen is None or frozen[0] is not s or frozen[1] is not party.entry
+                    or frozen[2:4] != (m.character_id, m.account_id)
+                    or frozen[4] is not m.identity.generation
+                    or self.service.current(m.character_id) is not party.entry
+                    or getattr(s, '_raid_selected_epoch', None) is not frozen[4]
+                    or getattr(s, 'selected_character_id', None) != m.character_id
+                    or getattr(s, 'account_id', None) != m.account_id
+                    or getattr(s, 'login_session_id', None) != c.login_session_id
+                    or getattr(s, 'selected_channel_id', None) != m.selection[3]
+                    or getattr(s, 'chat_selection_generation', 0) != m.selection[5]
+                    or getattr(s, 'dungeon_run_generation', None) != run.generations.get(c)
+                    or not getattr(s, 'in_dungeon_run', False)
+                    or not any(seat.session is s and seat.slot == m.slot and seat.epoch is frozen[4]
+                               for seat in party.members)):
+                return False
+            shared = group
+            if self._live(m):
+                continue
+            if (closing is not None or directory._retired.get(key) is not c
+                    or directory._connections.get(key) is not None):
+                return False
+            if c.closing is not True:
+                fd = c.client.fileno()
+                if (c.closing is not False or type(fd) is not int or fd >= 0
+                        or getattr(s, '_native_close_pending', None) is not c.owner):
+                    return False
+            closing = c
+        if closing is None or len(self._members(run)) < 2:
+            return False
+        now = self.parties.clock()
+        previous = getattr(run, '_close_guard', None)
+        if previous is None or previous[0] is not closing:
+            # The original 250 ms path is retained for standalone guard users.
+            # One deadline spans fd retirement, callback and final recheck.
+            run._close_guard = (closing, now + (1.0 if self._close_events else 0.25))
+        return now < run._close_guard[1]
+
     def _valid(self, run):
+        if self._close_events and getattr(run, '_closing_room', None) is not None:
+            # Maintenance can defer cancellation but cannot grant any new rights.
+            return False
         directory = getattr(self.service, 'ordinary_party', None)
         entry, party = run.party.entry, run.party
         current = directory._parties.get((id(entry), party.group)) if directory is not None else None
@@ -451,7 +593,16 @@ class RaidSquadRuns(NormalPartyRuns):
                     self._party_updates[key] = (run, current, host_changed)
         return valid
 
-    def _start(self, body, session):
+    def _start(self, body, session, *, returning=False):
+        # The 500 ms budget includes readiness checks. A ready party is never
+        # delayed or timed out by this optional publication wait.
+        started = (self.parties.clock() if self._entry_wait and not returning
+                   and self._entry_wait.delay == 0.5 else None)
+        retry = None
+        if self._entry_wait and not returning:
+            retry = self._entry_wait.duplicate(session, body)
+            if retry is True:
+                return [], 'raid squad entry already waiting for publication'
         if getattr(session, 'selected_channel_id', None) not in (23, 32):
             return None
         with self._metadata():
@@ -496,20 +647,49 @@ class RaidSquadRuns(NormalPartyRuns):
                 replay = (session, party, connections.chat_selection(session), raw)
                 if old is not None and old[:4] != replay:
                     raise RaidError('raid retry changed while waiting for actual squad departure')
-                if old is None:self._entry_replays[id(session)] = replay + (monotonic()+30,)
+                if old is None:
+                    queued_at = monotonic()
+                    self._entry_replays[id(session)] = replay + (queued_at + 30, queued_at)
                 return [], 'raid retry waits for every actual completed departure'
             raise RaidError('every raid squad member must leave its previous dungeon first')
+        if retry:
+            with self.service._lock:
+                if (party is not retry.party or not self._entry_wait._live(retry)
+                        or not ordinary.ready(session) or not self._entry_wait._published(retry)):
+                    raise RaidError('expired selection cannot resume an unfinished publication')
+                return self._reserve_entry(party, members, raw, dungeon)
         if not ordinary.ready(session):
+            if (self._entry_wait and not returning and id(session) not in self._entry_replays
+                    and self._entry_wait.defer(session, party, members, raw, dungeon, started=started)):
+                return [], 'raid squad entry waits for pending peer publication'
             raise RaidError('raid squad peer publication is not ready')
+        return self._reserve_entry(party, members, raw, dungeon)
+
+    def _reserve_entry(self, party, members, raw, dungeon):
         cycle = Cycle('entry', raw, monotonic()+30, first=members[0])
         run = Run(party, members, dungeon, None, Ticket(uuid4().hex, dungeon, members), cycle)
         # Serialize the final roster check and reservation with a manager edit.
         with self.service._lock, self._metadata():
             if not self._valid(run) or any(self._current(m.session) is not None for m in members):
                 raise RaidError('raid squad membership changed during entry preflight')
-            for member in members:
-                self._runs[id(member.session)] = (member.session, run)
-                self._queue(member, 'prepare', run, cycle)
+            # Reserve atomically on every path, including a fresh click just
+            # after expiry. No consumer can take a job until both locks exit.
+            sizes = {m.selection[0]: len(self._jobs.get(m.selection[0], ())) for m in members}
+            try:
+                for member in members:
+                    self._runs[id(member.session)] = (member.session, run)
+                    self._queue(member, 'prepare', run, cycle)
+            except Exception:
+                for member in members:
+                    if self._current(member.session) is run:
+                        self._runs.pop(id(member.session))
+                    conn = member.selection[0]
+                    rows = self._jobs.get(conn)
+                    if rows is not None and len(rows) > sizes[conn]:
+                        del rows[sizes[conn]:]
+                        if not rows:
+                            self._jobs.pop(conn)
+                raise
         return [], 'raid squad entry queued on each actual account connection'
 
     def _start_hatchery(self, body, session, current):
@@ -547,6 +727,8 @@ class RaidSquadRuns(NormalPartyRuns):
         return [], 'raid squad hatchery entry queued on each actual account connection'
 
     def route(self, opcode, body, session):
+        if self._entry_wait and opcode in (0x0f, 0x84):
+            self._entry_wait.forget(session)
         if opcode in (0x07, 0x57f):
             self.forget(session)
             return None
@@ -560,9 +742,29 @@ class RaidSquadRuns(NormalPartyRuns):
         result = self.completed_returns.route(opcode, body, session)
         if result is not None:
             return result
+        if self._close_phases and opcode == 0x25:
+            with self._metadata():
+                run = self._current(session)
+                event = getattr(run, '_closing_room', None)
+                if event is not None and event.phase is not None:
+                    member = self._member(run, session)
+                    if event.phase.moving or member.selection[0] in run.cycle.loading_tails:
+                        return [], 'raid close ignores duplicate or previous room loading'
+                return super().route(opcode, body, session)
+        if self._close_events and opcode == 0x2d:
+            # Make this check atomic with insertion into move_waiters. Never
+            # replay a door request against a different roster.
+            with self._metadata():
+                run = self._current(session)
+                if getattr(run, '_closing_room', None) is not None:
+                    self._member(run, session)
+                    return [self.server._codec_response(1, 0x2d, b'\0')], 'raid close in progress; native wait released'
+                return super().route(opcode, body, session)
         return super().route(opcode, body, session)
 
     def forget(self, session):
+        if self._entry_wait:
+            self._entry_wait.forget(session)
         self._entry_replays.pop(id(session), None)
         if self.expired_returns.pending.pop(id(session), None) is not None:
             self.expired_returns._event('session_forgotten')
@@ -574,18 +776,22 @@ class RaidSquadRuns(NormalPartyRuns):
             return
         self.expired_returns.pump(session, client)
         self.completed_returns.pump(session, client)
+        if self._entry_wait:
+            self._entry_wait.pump(session, client)
         replay = self._entry_replays.get(id(session))
         if replay is not None:
-            owner, party, selection, raw, deadline = replay
+            owner, party, selection, raw, deadline, queued_at = replay
             ordinary = self.service.ordinary_party
             if (owner is not session or monotonic() >= deadline
                     or self.original.native_game_connections.chat_selection(session) != selection
                     or ordinary.current(session, auto=False) is not party):
                 self._entry_replays.pop(id(session), None)
+                self._log_retry_wait(session, queued_at, 'expired_or_changed')
             elif (not any(getattr(seat.session, 'in_dungeon_run', False) for seat in party.members)
                     and ordinary.ready(session)):
                 self._entry_replays.pop(id(session), None)
-                packets, _note = self._start(raw, session)
+                self._log_retry_wait(session, queued_at, 'ready')
+                packets, _note = self._start(raw, session, returning=True)
                 for packet in packets:self._sender(self._member(self._current(session),session),client).sendall(packet)
         context = self.hatchery_departures(session)
         if context is not None:
@@ -594,6 +800,11 @@ class RaidSquadRuns(NormalPartyRuns):
         result = super().pump(session, client)
         self._publish_active_party(session, client)
         return result
+
+    def _log_retry_wait(self, session, queued_at, result):
+        if self.trace_entry_timing and callable(log := getattr(self.original, 'log', None)):
+            log('[PartyRun/Timing] cid=%s stage=raid_retry_wait elapsed_ms=%.1f result=%s' %
+                (session.selected_character_id, (monotonic() - queued_at) * 1000, result))
 
     def _publish_active_party(self, session, client):
         key = id(session)
