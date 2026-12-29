@@ -12,7 +12,7 @@
 
 90USDFO 将游戏服务端、玩家登录器和 GM 后台的明文源码放在同一仓库。搭建者可为自己的实例配置服务器地址、HTTPS 证书和管理权限。
 
-2026 年 12 月 29 日同步 12 月 28 日 r5 游戏服务端及普通队伍、攻坚小队修复。Windows 自建包内置 Python、GM 工具、空库初始化和公开的启动资源。下载安装见[自建指南](selfhost/README.md)。
+2026 年 12 月 29 日同步 12 月 28 日 r5 游戏服务端及普通队伍、攻坚小队修复。Windows 自建包默认使用独立 MySQL 空库，内置 Python、GM 工具和公开的启动资源。下载安装、外网配置和备份见 [Windows 自建教程](selfhost/README.md)。
 
 2026 年 12 月 22 日同步现役 1.5.40 RC9 源码，包含六频道配套、换线确认热修、称号宝珠和兽人英雄礼盒服务端修复，以及 RC9 的组队协调端和登录器更新事务。游戏运行资源和签名构建输入由部署实例提供。
 
@@ -38,7 +38,7 @@ flowchart LR
     Manager -->|内部控制接口| Server["Python 游戏服务端"]
     Client["游戏客户端"] -->|频道与游戏连接| Server
     Client -.->|组队连接| Relay["Go 组队中继"]
-    Server --> DB[("SQLite 游戏库")]
+    Server --> DB[("MySQL 游戏库")]
     Server --> PVF["配套 Script.pvf"]
 ```
 
@@ -46,7 +46,7 @@ flowchart LR
 
 ## 快速开始
 
-Windows 自建包已包含服务端和 GM 工具，首次启动会创建空游戏库。同一发布页提供配套 `Script.pvf` 和 `DFO.exe`。进游戏需要完整的匹配客户端资源和玩家登录器。启动命令、对外配置和登录器要求见[自建指南](selfhost/README.md)。
+Windows MySQL 自建包包含服务端、MySQL 和 GM 工具，首次启动会创建独立的空 MySQL 游戏库。同一发布页提供配套 `Script.pvf` 和 `DFO.exe`。进游戏需要完整的匹配客户端资源和玩家登录器。启动命令、对外配置和登录器要求见[自建指南](selfhost/README.md)。
 
 ### 1. 准备运行环境
 
@@ -63,7 +63,7 @@ python .\server_proto\start.py --help
 python .\server_proto\start.py --host 127.0.0.1 --control-host 127.0.0.1 --login-host 127.0.0.1
 ```
 
-如需从源码编译服务端原生模块，构建脚本分别位于 [核心模块](server_proto/native_core)、[PVF 解析](server_proto/pvf/native)和[会话启动模块](server_proto/start/native_launcher)。从源码手动启动时，需要准备运行资源，并指定已初始化的 SQLite 游戏库。源码也包含 MySQL 适配，使用该后端时需单独配置实例和连接凭据。
+如需从源码编译服务端原生模块，构建脚本分别位于 [核心模块](server_proto/native_core)、[PVF 解析](server_proto/pvf/native)和[会话启动模块](server_proto/start/native_launcher)。从源码手动启动时，需要准备运行资源和已初始化的游戏库。MySQL 使用 `--mysql-config` 指定本实例的连接配置，Windows 自建 ZIP 首次启动时会生成该配置。
 
 另开一个 PowerShell 窗口构建 GM，并在首次启动前生成本机配置。初始化会创建独立的管理令牌，默认监听 `127.0.0.1:17890`。
 
